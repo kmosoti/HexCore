@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod intervention;
 pub mod model;
 pub mod seam;
+pub mod surface;
 pub mod topology;
 pub mod verification;
 
