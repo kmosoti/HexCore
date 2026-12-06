@@ -6,6 +6,7 @@ version = 4
 name = "hexcore-cli"
 version = "0.1.0"
 dependencies = [
+ "hexcore-ports",
  "hexcore-runtime",
 ]
 
