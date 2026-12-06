@@ -6,6 +6,8 @@
 //! - `cargo xtask arch`: Verify 5 hexagonal dependency rules + negative ambient-effect probe.
 //! - `cargo xtask ci`: Fast lane (`fmt`, `clippy`, `arch`, workspace tests, governance, `zero_scripts`, PR gate).
 //! - `cargo xtask verify`: Slow lane (`wasm32` `no_std` check, workspace tests, `arch`, optional `cargo-deny`/`zizmor`).
+//! - `cargo xtask preflight-tag <tag>`: Validate SemVer release tag channel (`alpha`/`beta`/`rc`/`stable`) and version parity.
+//! - `cargo xtask package <tag> [--out <dir>]`: Build stripped release binary, scan for host-path leaks, emit `SHA256SUMS` and `RELEASE-MANIFEST.json`.
 //!
 //! Time complexity: O(F + B + C_ws), where F is repository files scanned,
 //! B is bytes read across docs/SVGs/metadata, and C_ws is workspace compilation/test cost.
@@ -13,6 +15,7 @@
 
 mod arch;
 mod json;
+mod release;
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -70,8 +73,12 @@ fn main() -> ExitCode {
         Some("arch") => run_arch_cmd(),
         Some("ci") => run_ci(),
         Some("verify") => run_verify(),
+        Some("preflight-tag") => run_preflight_tag_cmd(&mut args),
+        Some("package") => run_package_cmd(&mut args),
         other => {
-            eprintln!("xtask: unknown command {other:?}. Available commands: arch, ci, verify");
+            eprintln!(
+                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, preflight-tag, package"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -94,6 +101,37 @@ fn run_arch_cmd() -> Result<(), String> {
         scope,
     }];
     report_results("HexCore Architecture Fitness Receipt", &results)
+}
+
+fn run_preflight_tag_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let tag = args.next().ok_or_else(|| {
+        "usage: cargo xtask preflight-tag <vX.Y.Z[-alpha.N|-beta.N|-rc.N]>".to_string()
+    })?;
+    let root = repo_root()?;
+    release::preflight_tag(&root, &tag)?;
+    Ok(())
+}
+
+fn run_package_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let tag = args
+        .next()
+        .ok_or_else(|| "usage: cargo xtask package <tag> [--out <dir>]".to_string())?;
+    let root = repo_root()?;
+    let mut out_dir = root.join("dist");
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--out requires a directory path".to_string())?;
+                out_dir = PathBuf::from(val);
+            }
+            other => {
+                return Err(format!("unknown argument for package: {other}"));
+            }
+        }
+    }
+    release::package_release(&root, &tag, &out_dir)
 }
 
 fn run_ci() -> Result<(), String> {
