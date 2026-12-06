@@ -28,4 +28,5 @@ Judge changes by concrete failure mechanisms on the reviewed revision rather tha
 - Reward novel algorithmic or compile-time security designs that tighten asymptotic bounds or shrink the trusted computing base without sacrificing line-by-line readability.
 
 ## 5. Prose & Provenance Check
-- Run `lint_prose.py` on modified documentation and verify claims distinguish unverified external vendor metrics from locally reproduced HexCore evidence (`[confirmed by probe]`, `[verified in source]`, `[inferred / unverified]`).
+- Verify modified documentation states concrete mechanisms, invariants, and failure conditions without empty evaluators, and tags claims honestly (`[confirmed by probe]`, `[verified in source]`, `[inferred / unverified]`).
+- Run `cargo run --manifest-path xtask/Cargo.toml --locked -- ci` (or `cargo xtask ci` once the root workspace lands) to verify automated governance checks.

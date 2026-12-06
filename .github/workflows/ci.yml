@@ -18,87 +18,33 @@ jobs:
   ci:
     name: ci
     runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Verify repository governance, docs, SVG assets, and PR complexity analysis
+      - name: Set up Rust 1.100.1 toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: xtask
+          prefix-key: fast
+
+      - name: Check formatting and Clippy lints on xtask
+        run: |
+          cargo fmt --manifest-path xtask/Cargo.toml --check
+          cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run pure-Rust xtask governance and PR complexity checks
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import pathlib
-          import xml.etree.ElementTree as ET
-
-          root = pathlib.Path(".")
-          results = []
-
-          license_text = (root / "LICENSE").read_text(encoding="utf-8")
-          assert "Apache License" in license_text and "Version 2.0" in license_text, "LICENSE must be Apache-2.0"
-          results.append(("license", "passed", "Apache-2.0 text verified"))
-
-          toolchain = (root / "rust-toolchain.toml").read_text(encoding="utf-8")
-          assert 'channel = "1.100.1"' in toolchain, "rust-toolchain.toml must pin 1.100.1"
-          results.append(("toolchain", "passed", "rust-toolchain.toml pinned to 1.100.1"))
-
-          required_docs = [
-              "README.md",
-              "AGENTS.md",
-              "CONTRIBUTING.md",
-              "SECURITY.md",
-              ".agents/README.md",
-              ".agents/skills/jj-stack-and-pr/SKILL.md",
-              ".agents/skills/fakes-and-verification/SKILL.md",
-              ".agents/skills/boundary-review/SKILL.md",
-              "assets/logo/README.md",
-              "docs/philosophy.md",
-              "docs/research/00-rust-native-agentic-harness-synthesis.md",
-              "docs/architecture/01-sans-io-hexagonal-architecture.md",
-              "docs/architecture/02-delivery-sequence.md",
-          ]
-          for rel in required_docs:
-              p = root / rel
-              assert p.is_file() and p.stat().st_size > 0, f"Missing or empty required document: {rel}"
-          results.append(("required_docs", "passed", f"{len(required_docs)} documents present and non-empty"))
-
-          svgs = sorted((root / "assets/logo").glob("*.svg"))
-          assert len(svgs) >= 3, "Expected dark/light/mark SVG assets under assets/logo/"
-          for svg in svgs:
-              ET.parse(svg)
-              print(f"Verified SVG: {svg}")
-          results.append(("svg_parse", "passed", f"{len(svgs)} SVG assets parsed"))
-
-          event_name = os.environ.get("EVENT_NAME", "")
-          if event_name == "pull_request":
-              pr_body = os.environ.get("PR_BODY") or ""
-              heading = "## Time and Space Complexity"
-              assert heading in pr_body, f"PR description must include a '{heading}' section"
-              after = pr_body.split(heading, 1)[1]
-              section = after.split("\n## ", 1)[0].strip()
-              assert len(section) >= 20, f"'{heading}' section in PR description must not be empty"
-              assert "State worst-case and amortized bounds" not in section, (
-                  f"Replace template placeholder text in '{heading}' with concrete analysis or 'N/A (documentation-only)'"
-              )
-              results.append(("pr_complexity_gate", "passed", "PR Time and Space Complexity analysis verified"))
-          else:
-              results.append(("pr_complexity_gate", "skipped", f"Non-PR event ({event_name})"))
-
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              lines = [
-                  "### HexCore M0 Verification Receipt",
-                  "",
-                  "| Check | Status | Scope |",
-                  "| :--- | :--- | :--- |",
-              ]
-              for check, status, scope in results:
-                  lines.append(f"| `{check}` | `{status}` | {scope} |")
-              with open(summary_path, "a", encoding="utf-8") as fh:
-                  fh.write("\n".join(lines) + "\n")
-
-          print("All M0 repository governance, documentation, and PR complexity checks passed.")
-          PY
+        run: cargo run --manifest-path xtask/Cargo.toml --locked -- ci
