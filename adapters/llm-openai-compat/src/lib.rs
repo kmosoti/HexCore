@@ -35,7 +35,8 @@ use crate::json::{Json, push_json_str};
 pub const FIREWORKS_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
 
 /// Default Fireworks AI model identifier (override via `--model` or `hexcore config set`).
-pub const FIREWORKS_DEFAULT_MODEL: &str = "accounts/fireworks/models/deepseek-v4p1-flash-1017";
+pub const FIREWORKS_DEFAULT_MODEL: &str =
+    "accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b";
 
 /// Fireworks / OpenAI-compatible serverless execution tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -270,9 +271,13 @@ impl OpenAiCompatAdapter {
         let (_endpoint, is_loopback) =
             normalize_and_validate_endpoint(&config.base_url, config.api_key.is_some())?;
         let timeout = Duration::from_secs(config.timeout_secs.max(1));
+        let tls_cfg = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
         let mut builder = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(timeout));
+            .timeout_global(Some(timeout))
+            .tls_config(tls_cfg);
         if is_loopback {
             builder = builder.proxy(None);
         }

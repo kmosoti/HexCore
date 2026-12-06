@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 hexcore-ports = { workspace = true }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [lints]
 workspace = true
