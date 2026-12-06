@@ -150,7 +150,7 @@ pub fn to_structured_wire_prompt<A: Allocator>(
 
     if !ctx.zone3.steering_feedback.is_empty() {
         let joined = ctx.zone3.steering_feedback.join("\n");
-        if dialect.is_mid_turn_user_injection_safe() {
+        if dialect.is_mid_turn_user_injection_safe() || tools.is_empty() {
             messages.push(ProjectedMessage::User(joined));
         } else if let Some(ProjectedMessage::Tool { content, .. }) = messages.last_mut() {
             if !content.is_empty() {

@@ -553,7 +553,7 @@ where
             }
             "--convergence-policy" => {
                 let raw = iter.next().ok_or(
-                    "--convergence-policy requires `auto`, `tool-result-notice`, `tool-choice-none`, or `prose-user-notice`",
+                    "--convergence-policy requires `auto`, `two-stage-escalation`, `tool-result-notice`, `tool-choice-none`, or `prose-user-notice`",
                 )?;
                 let trimmed = raw.trim();
                 if trimmed == "auto" {
@@ -844,7 +844,7 @@ pub const fn usage_text() -> &'static str {
         "                     [--service-tier standard|spot|priority] [--budget-usd <usd>]\n",
         "                     [--bench-iters <n>]\n",
         "  hexcore farm [--manifest <jsonl>] [--repo <alias>=<dir>]... [--reports-dir <dir>]\n",
-        "               [--convergence-policy <auto|tool-result-notice|tool-choice-none|prose-user-notice>]\n",
+        "               [--convergence-policy <auto|two-stage-escalation|tool-result-notice|tool-choice-none|prose-user-notice>]\n",
         "               [--out <jsonl>] [--limit <n>] [--concurrency <n>] [--max-turns <n>]\n",
         "               [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric] [--llm-fake]\n",
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",

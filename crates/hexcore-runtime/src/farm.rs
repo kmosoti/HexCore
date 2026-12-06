@@ -395,6 +395,8 @@ struct TaskExecutionOutcome {
     correlation_id: String,
     run_id: String,
     status: &'static str,
+    vendor_tuning: &'static str,
+    convergence_policy: &'static str,
     turns: u64,
     tool_calls: u64,
     tokens: TokenBreakdown,
@@ -1373,7 +1375,10 @@ fn append_tool_result_notice(result_json: &mut String, notice: &str) {
     if let Some(prefix) = trimmed.strip_suffix('}') {
         let mut rebuilt = String::with_capacity(prefix.len() + notice.len() + 32);
         rebuilt.push_str(prefix);
-        rebuilt.push_str(",\"harness_notice\":");
+        if !prefix.trim_end().ends_with('{') {
+            rebuilt.push(',');
+        }
+        rebuilt.push_str("\"harness_notice\":");
         push_json_escaped(&mut rebuilt, notice);
         rebuilt.push('}');
         *result_json = rebuilt;
@@ -1381,6 +1386,28 @@ fn append_tool_result_notice(result_json: &mut String, notice: &str) {
         result_json.push_str("\n[Harness Notice: ");
         result_json.push_str(notice);
         result_json.push(']');
+    }
+}
+
+fn append_turn_budget_telemetry(result_json: &mut String, used_turns: usize, max_turns: usize) {
+    let remaining_tool_turns = max_turns.saturating_sub(used_turns).saturating_sub(1);
+    let snippet = format!(
+        "\"turn_budget\":{{\"used\":{used_turns},\"max\":{max_turns},\"remaining_tool_turns\":{remaining_tool_turns}}}"
+    );
+    let trimmed = result_json.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix('}') {
+        let mut rebuilt = String::with_capacity(prefix.len() + snippet.len() + 4);
+        rebuilt.push_str(prefix);
+        if !prefix.trim_end().ends_with('{') {
+            rebuilt.push(',');
+        }
+        rebuilt.push_str(&snippet);
+        rebuilt.push('}');
+        *result_json = rebuilt;
+    } else {
+        result_json.push_str(&format!(
+            "\n[Turn Budget: used={used_turns} max={max_turns} remaining_tool_turns={remaining_tool_turns}]"
+        ));
     }
 }
 
@@ -1633,6 +1660,8 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                 item,
                 correlation_id,
                 run_id,
+                dialect.vendor_tuning.as_str(),
+                convergence.as_str(),
                 format!("session prefix build failed: {e:?}"),
                 t_start.elapsed().as_millis(),
             );
@@ -1653,6 +1682,8 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
             item,
             correlation_id,
             run_id,
+            dialect.vendor_tuning.as_str(),
+            convergence.as_str(),
             err,
             t_start.elapsed().as_millis(),
         );
@@ -1721,10 +1752,24 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
         }
 
         let mut tail = VolatileTail::default();
-        if convergence == ConvergencePolicy::ProseUserNotice
-            && turn_idx + 1 == max_turns
-            && turn_idx > 0
-        {
+        let is_terminal_turn = turn_idx + 1 == max_turns && turn_idx > 0;
+        let use_vendor_tool_choice_none = is_terminal_turn
+            && match convergence {
+                ConvergencePolicy::ToolChoiceNone => true,
+                ConvergencePolicy::TwoStageEscalation => {
+                    dialect.honors_tool_choice_none && !dialect.tool_choice_mutates_prefix
+                }
+                ConvergencePolicy::ToolResultNotice | ConvergencePolicy::ProseUserNotice => false,
+            };
+        let detach_tools_for_synthesis = is_terminal_turn
+            && convergence == ConvergencePolicy::TwoStageEscalation
+            && !use_vendor_tool_choice_none
+            && dialect.supports_toolless_synthesis_turn;
+        let escalate_terminal_user = is_terminal_turn
+            && (convergence == ConvergencePolicy::ProseUserNotice
+                || (convergence == ConvergencePolicy::TwoStageEscalation
+                    && !use_vendor_tool_choice_none));
+        if escalate_terminal_user {
             tail.steering_feedback
                 .push(format!("[System Notice: {FINAL_TURN_NOTICE}]"));
         }
@@ -1744,18 +1789,20 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
             }
         };
 
-        let tool_choice = if convergence == ConvergencePolicy::ToolChoiceNone
-            && turn_idx + 1 == max_turns
-            && turn_idx > 0
-        {
+        let tool_choice = if use_vendor_tool_choice_none {
             ToolChoiceMode::None
         } else {
             ToolChoiceMode::Auto
         };
+        let turn_tools = if detach_tools_for_synthesis {
+            Vec::new()
+        } else {
+            tools.clone()
+        };
 
         let prompt = to_structured_wire_prompt(
             &ctx,
-            tools.clone(),
+            turn_tools,
             tool_choice,
             dialect,
             Some(run_id.to_owned()),
@@ -1940,6 +1987,7 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                     prefix_digest_changed: false,
                     prior_reasoning_present,
                     reasoning_preserved_in_payload: reasoning_preserved,
+                    tool_choice_none_requested: tool_choice == ToolChoiceMode::None,
                     ..TurnClassificationInput::default()
                 });
             let receipt = telemetry.record_turn(&TurnObservation {
@@ -1999,6 +2047,8 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
         let mut turn_execs = Vec::with_capacity(calls.len());
         let inject_notice_in_last_tool =
             convergence == ConvergencePolicy::ToolResultNotice && turn_idx + 2 == max_turns;
+        let inject_budget_in_last_tool =
+            convergence == ConvergencePolicy::TwoStageEscalation && turn_idx + 1 < max_turns;
 
         for (c_idx, ((tc_id, _, _), call)) in proposed.iter().zip(calls.iter()).enumerate() {
             if !seen_tool_sigs.insert((call.name.clone(), call.arguments_json.clone())) {
@@ -2072,6 +2122,8 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                     }
                     if inject_notice_in_last_tool && c_idx + 1 == calls.len() {
                         append_tool_result_notice(&mut res, FINAL_TURN_NOTICE);
+                    } else if inject_budget_in_last_tool && c_idx + 1 == calls.len() {
+                        append_turn_budget_telemetry(&mut res, turn_idx + 1, max_turns);
                     }
                     let _ = kernel_step_wrap(
                         &mut state,
@@ -2103,8 +2155,12 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                     )
                 }
             };
-            if policy_denied && inject_notice_in_last_tool && c_idx + 1 == calls.len() {
-                append_tool_result_notice(&mut result_json, FINAL_TURN_NOTICE);
+            if policy_denied && c_idx + 1 == calls.len() {
+                if inject_notice_in_last_tool {
+                    append_tool_result_notice(&mut result_json, FINAL_TURN_NOTICE);
+                } else if inject_budget_in_last_tool {
+                    append_turn_budget_telemetry(&mut result_json, turn_idx + 1, max_turns);
+                }
             }
 
             let tool_ns = tool_t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
@@ -2148,6 +2204,7 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                 reasoning_preserved_in_payload: reasoning_preserved,
                 policy_denied_count,
                 schema_validation_failed: schema_failed,
+                tool_choice_none_requested: tool_choice == ToolChoiceMode::None,
                 ..TurnClassificationInput::default()
             });
 
@@ -2234,6 +2291,8 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
         correlation_id: correlation_id.to_owned(),
         run_id: run_id.to_owned(),
         status,
+        vendor_tuning: dialect.vendor_tuning.as_str(),
+        convergence_policy: convergence.as_str(),
         turns,
         tool_calls: total_tool_calls,
         tokens: session_tokens,
@@ -2253,6 +2312,8 @@ fn failed_outcome(
     item: WorkItemSpec,
     correlation_id: &str,
     run_id: &str,
+    vendor_tuning: &'static str,
+    convergence_policy: &'static str,
     err: String,
     wall_ms: u128,
 ) -> TaskExecutionOutcome {
@@ -2261,6 +2322,8 @@ fn failed_outcome(
         correlation_id: correlation_id.to_owned(),
         run_id: run_id.to_owned(),
         status: "error",
+        vendor_tuning,
+        convergence_policy,
         turns: 0,
         tool_calls: 0,
         tokens: TokenBreakdown::default(),
@@ -2304,6 +2367,10 @@ fn serialize_outcome_jsonl(o: &TaskExecutionOutcome) -> String {
     push_json_escaped(&mut s, &o.run_id);
     s.push_str(",\"status\":");
     push_json_escaped(&mut s, o.status);
+    s.push_str(",\"vendor_tuning\":");
+    push_json_escaped(&mut s, o.vendor_tuning);
+    s.push_str(",\"convergence_policy\":");
+    push_json_escaped(&mut s, o.convergence_policy);
     let cost_usd = o.cost_nusd as f64 / 1_000_000_000.0;
     s.push_str(&format!(
         ",\"turns\":{},\"tool_calls\":{},\"tokens\":{{\"billed_input\":{},\"cached_read\":{},\"uncached_input\":{},\"billed_output\":{},\"reasoning_tokens\":{},\"visible_output_tokens\":{},\"conserved\":{}}},\"cache_hit_bps\":{},\"reasoning_share_bps\":{},\"verified_citations\":{},\"invalid_citations\":{},\"cost_usd\":{cost_usd:.6},\"wall_ms\":{},\"model_inefficiencies\":[",
@@ -2495,7 +2562,7 @@ where
     let dialect = if cfg.llm_fake {
         ModelDialect::generic_openai()
     } else {
-        ModelDialect::resolve_for_model(&cfg.model_id)
+        ModelDialect::resolve(&cfg.provider_label, &cfg.model_id)
     };
     let convergence = cfg
         .convergence_override
@@ -2557,7 +2624,15 @@ where
                             &model_label,
                             &tier_label,
                         ),
-                        Err(err) => failed_outcome(item, &correlation_id, &run_id, err, 0),
+                        Err(err) => failed_outcome(
+                            item,
+                            &correlation_id,
+                            &run_id,
+                            dialect.vendor_tuning.as_str(),
+                            convergence.as_str(),
+                            err,
+                            0,
+                        ),
                     };
 
                     if let Some(dir) = &reports_dir {
@@ -2863,6 +2938,134 @@ mod tests {
             ),
         });
         assert!(matches!(denied, GateDecision::Denied { .. }));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_stage_escalation_tracks_budget_mid_episode_and_detaches_tools_at_terminal_turn() {
+        let base =
+            std::env::temp_dir().join(format!("hexcore-rt-two-stage-{}", std::process::id()));
+        let repo_dir = base.join("sample_repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir");
+        fs::write(repo_dir.join("lib.rs"), "pub fn init() {}\n").expect("write");
+
+        let manifest_path = base.join("manifest.jsonl");
+        fs::write(
+            &manifest_path,
+            "{\"id\":\"TWO-1\",\"domain\":\"audit\",\"repo\":\"sample\",\"prompt\":\"Inspect lib.rs\",\"seed_paths\":[\"lib.rs\"]}\n",
+        )
+        .expect("manifest");
+
+        let out_path = base.join("out.jsonl");
+        let telemetry = Arc::new(TestTelemetry::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let obs_clone = Arc::clone(&observed);
+
+        let cfg = FarmRunConfig {
+            model_id: String::from("accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b"),
+            provider_label: String::from("https://api.fireworks.ai/inference/v1"),
+            service_tier_label: String::from("standard"),
+            max_output_tokens: 0,
+            convergence_override: None,
+            out_path: out_path.to_string_lossy().into_owned(),
+            manifest: Some(manifest_path.to_string_lossy().into_owned()),
+            repos: vec![(
+                String::from("sample"),
+                repo_dir.to_string_lossy().into_owned(),
+            )],
+            reports_dir: None,
+            limit: 1,
+            concurrency: 1,
+            max_turns: 3,
+            budget_usd: 1.0,
+            pricing: PricingSchedule::nemotron_3_5_lightning(),
+            llm_fake: false,
+        };
+
+        let summary = run_farm(
+            cfg,
+            move |_item| {
+                let t0 = vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("c1"),
+                        tool_name: String::from("list_directory"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"sample\",\"rel_path\":\".\"}",
+                        ),
+                    },
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 150,
+                        cached_input_tokens: 0,
+                        output_tokens: 20,
+                        reasoning_tokens: 5,
+                        pressure_tokens: 170,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ];
+                let t1 = vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("c2"),
+                        tool_name: String::from("read_file_slice"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"sample\",\"rel_path\":\"lib.rs\"}",
+                        ),
+                    },
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 250,
+                        cached_input_tokens: 140,
+                        output_tokens: 25,
+                        reasoning_tokens: 10,
+                        pressure_tokens: 275,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ];
+                let t2 = vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from("Verified sample:lib.rs.")),
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 340,
+                        cached_input_tokens: 140,
+                        output_tokens: 30,
+                        reasoning_tokens: 5,
+                        pressure_tokens: 370,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ];
+                Ok(ScriptedPort {
+                    steps: VecDeque::from([t0, t1, t2]),
+                    observed_prompts: Arc::clone(&obs_clone),
+                })
+            },
+            telemetry,
+        )
+        .expect("two stage farm");
+
+        assert_eq!(summary.completed, 1);
+        let prompts = observed.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+
+        // Turn 1: tools remain attached, Tool result includes turn_budget without User role breaks.
+        let t1_view = prompts[1].structured.as_ref().expect("t1 view");
+        assert!(!t1_view.tools.is_empty());
+        assert_eq!(t1_view.tool_choice, ToolChoiceMode::Auto);
+        assert!(matches!(
+            &t1_view.messages[3],
+            ProjectedMessage::Tool { content, .. } if content.contains("\"turn_budget\":{\"used\":1,\"max\":3,\"remaining_tool_turns\":1}")
+        ));
+
+        // Turn 2 (terminal turn 3 of 3): tools detached + authoritative User synthesis escalation.
+        let t2_view = prompts[2].structured.as_ref().expect("t2 view");
+        assert!(t2_view.tools.is_empty());
+        assert!(matches!(
+            t2_view.messages.last(),
+            Some(ProjectedMessage::User(msg)) if msg.contains("Final turn reached")
+        ));
+
+        let jsonl = fs::read_to_string(&out_path).expect("out jsonl");
+        assert!(jsonl.contains("\"vendor_tuning\":\"quantized-or-distilled\""));
+        assert!(jsonl.contains("\"convergence_policy\":\"two-stage-escalation\""));
 
         let _ = fs::remove_dir_all(&base);
     }

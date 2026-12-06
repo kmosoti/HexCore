@@ -6,7 +6,9 @@
 //! Zero HTTP client, TLS, async executor, or provider wire structs cross this
 //! module boundary.
 
-pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect, ReasoningWireMode};
+pub use hexcore_kernel::context::{
+    ConvergencePolicy, ModelDialect, ReasoningWireMode, VendorTuningClass,
+};
 
 /// Function-tool declaration passed in the deterministic Zone 1 tool prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
