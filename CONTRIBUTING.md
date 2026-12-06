@@ -27,6 +27,14 @@ Contributions must preserve two foundational invariants:
 1. **Inward dependency direction.** Pure inner crates (`hexcore-kernel`, `hexcore-core` in M0 docs prior to `#2`) have zero I/O dependencies and zero workspace dependencies on ports or adapters. Adapters depend on `hexcore-ports`; only the composition root wires adapters together.
 2. **Effect closure in the kernel.** State transitions inside the Sans-I/O kernel accept inputs and return deterministic `EffectCommand` values without touching clocks, filesystems, sockets, environment variables, randomness, or async executors.
 
+## Complexity, Minimalism, and Code Craft
+
+Every pull request (human or agentic) must include a `## Time and Space Complexity` analysis (enforced by CI on pull requests):
+
+- **Time and space complexity.** State worst-case and amortized time and memory bounds in terms of concrete input dimensions (for example, events `N`, payload bytes `B`, active handles `H`), including allocation, cloning, and eviction behavior. Documentation-only changes must explicitly record `N/A (documentation-only)`.
+- **Minimal, readable footprint.** Keep line and type counts small. Prefer direct Rust `1.100.1` primitives (`!`, `Allocator`, `DropGuard`, ZST proof tokens), explicit data layouts, and straight-line control flow over macros, speculative abstractions, or deep wrapper stacks.
+- **Novel, secure-by-construction solutions.** Pursue stronger algorithms and compile-time safety proofs where they reduce asymptotic cost, shrink attack surface, or eliminate runtime error states while remaining easy to read and audit line by line.
+
 ## Documentation and Evidence Standards
 
 - Write technical documentation in direct, mechanism-first prose: define explicit contracts, invariants, state ownership, and failure conditions rather than high-level labels.

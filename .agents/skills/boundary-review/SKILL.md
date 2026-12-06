@@ -22,5 +22,10 @@ Judge changes by concrete failure mechanisms on the reviewed revision rather tha
 - Confirm raw API keys, OAuth tokens, and signing credentials stay strictly outside `hexcore-kernel`, WASM script sandboxes, and OS tool sandboxes (substituted only at the Supervisor's L7 egress proxy).
 - Confirm interrupted mutating tools cannot blindly re-execute on crash recovery and stale workers lacking `ActiveLeaseProof` cannot append to transcripts.
 
-## 4. Prose & Provenance Check
+## 4. Asymptotic Complexity, Minimalism & Craft Audit
+- Reject any PR missing an explicit `## Time and Space Complexity` section naming worst-case and amortized time/memory bounds (`O(...)` over concrete dimensions such as events `N`, handles `H`, bytes `B`), or hiding `O(N^2)` scans / unbounded cloning behind nominal caps.
+- Challenge unnecessary line count, pass-through wrappers, procedural macros, or speculative trait indirection when straight-line control flow and Rust `1.100.1` stdlib primitives (`!`, `Allocator`, `DropGuard`, ZST proof tokens) solve the contract directly.
+- Reward novel algorithmic or compile-time security designs that tighten asymptotic bounds or shrink the trusted computing base without sacrificing line-by-line readability.
+
+## 5. Prose & Provenance Check
 - Run `lint_prose.py` on modified documentation and verify claims distinguish unverified external vendor metrics from locally reproduced HexCore evidence (`[confirmed by probe]`, `[verified in source]`, `[inferred / unverified]`).

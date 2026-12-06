@@ -19,7 +19,7 @@ HexCore enforces two structural laws:
 
 ## Repository Sequence
 
-1. [Engineering and Design Philosophy](docs/philosophy.md): Seven foundational engineering commitments governing units of work, Sans-I/O boundaries, reversible seams, context physics, zero-quota protocol fakes, physical containment, and five-state epistemic honesty.
+1. [Engineering and Design Philosophy](docs/philosophy.md): Eight foundational engineering commitments governing units of work, Sans-I/O boundaries, reversible seams, context physics, zero-quota protocol fakes, physical containment, five-state epistemic honesty, and asymptotic complexity with minimal readable craft.
 2. [Research Provenance](docs/research/00-rust-native-agentic-harness-synthesis.md): Upstream synthesis across NVIDIA NOOA/OpenShell, AWS Strands, OpenAI Codex CLI, Google Antigravity, DeepSeek Harness/Cordis, Pi (`1.0` and Durable), and discrete unit-of-work execution.
 3. [Sans-I/O Hexagonal Architecture](docs/architecture/01-sans-io-hexagonal-architecture.md): Normative Rust `1.100.1` architectural specification, nine-phase step lifecycle, Three-Zone Stratified Context physics, Day-Zero anti-patterns, and compile-time proof-token invariants.
 4. [Delivery Sequence (M0 Initiate)](docs/architecture/02-delivery-sequence.md): Ordered phase DAG mapping six Epics and child issues onto [M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1) (target `2026-12-31`) and the [HexCore — M0: Initiate Project](https://github.com/users/kmosoti/projects/11).
