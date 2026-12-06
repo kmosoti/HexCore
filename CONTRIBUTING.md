@@ -6,7 +6,7 @@ HexCore uses colocated Jujutsu (`jj`) over Git, targets Rust `1.100.1` (`rust-to
 
 HexCore protects `main` as an immutable history of verified releases and promotes changes through three tiers:
 
-1. **Feature development (`feature/*` or `fix/*` -> `develop`).** Rapid feature iteration and experimental testing land on `develop`. Force-pushes and branch deletion are blocked on `develop` so history stays intact, while lightweight direct integration keeps iteration fast.
+1. **Feature development (`feature/*` or `fix/*` -> `develop`).** Rapid feature iteration and experimental testing land on `develop`. Force-pushes and branch deletion are blocked on `develop` so history stays intact, while direct pushes without blocking review gates keep iteration fast.
 2. **Release candidates (`develop` -> `release/vX.Y-rc.N`).** When a milestone or release slice stabilizes, branch `release/vX.Y-rc.N` from `develop`, tag pre-releases as `vX.Y.Z-rc.N`, and run full verification evidence. Release branches require passing `ci` checks and `@kmosoti` code-owner approval.
 3. **Formalization (`release/vX.Y-rc.N` -> `main`).** Promote verified release candidates into `main` via pull request requiring linear history, resolved conversations, passing `ci`, and `@kmosoti` approval, then publish an immutable `vX.Y.Z` tag.
 
