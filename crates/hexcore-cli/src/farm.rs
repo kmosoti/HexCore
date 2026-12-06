@@ -732,7 +732,7 @@ pub fn farm_tool_specs(grounded: bool) -> Vec<ToolSpec> {
             ToolSpec {
                 name: String::from("search_repo"),
                 description: String::from(
-                    "Searches UTF-8 text files inside a registered `--repo` alias for a case-sensitive substring pattern, returning up to 50 `file:line: snippet` hits.",
+                    "Case-insensitive literal substring search (NOT regex; pass plain keywords or '|'-separated terms, up to 50 file:line hits).",
                 ),
                 parameters_json: String::from(
                     "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\"}},\"required\":[\"repo\",\"pattern\"]}",
@@ -1130,6 +1130,15 @@ fn exec_search_repo(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (Stri
         Err(e) => return (json_error(&e), false, false),
     };
 
+    let terms = normalize_search_terms(pattern);
+    if terms.is_empty() {
+        return (
+            String::from("{\"ok\":false,\"error\":\"`pattern` produced no searchable terms\"}"),
+            false,
+            true,
+        );
+    }
+
     let mut hits = Vec::new();
     let mut stack = vec![start_dir];
     while let Some(path) = stack.pop() {
@@ -1166,7 +1175,8 @@ fn exec_search_repo(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (Stri
         };
         let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
         for (idx, line) in text.lines().enumerate() {
-            if line.contains(pattern) {
+            let lower = line.to_ascii_lowercase();
+            if terms.iter().any(|t| lower.contains(t)) {
                 let snippet: String = line.trim().chars().take(160).collect();
                 hits.push(format!("{rel}:{}: {snippet}", idx + 1));
                 if hits.len() >= 50 {
@@ -1187,6 +1197,23 @@ fn exec_search_repo(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (Stri
     }
     out.push_str("]}");
     (out, true, false)
+}
+
+fn normalize_search_terms(raw: &str) -> Vec<String> {
+    let cleaned = raw
+        .replace("\\.", ".")
+        .replace("\\(", "(")
+        .replace("\\)", ")")
+        .replace("\\[", "[")
+        .replace("\\]", "]")
+        .replace("\\?", "?")
+        .to_ascii_lowercase();
+    cleaned
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn json_error(msg: &str) -> String {
@@ -1385,9 +1412,11 @@ Write a direct, mechanism-first synthesis with concrete failure modes, invariant
 
 const AUDIT_SYSTEM_PROMPT: &str = "\
 You are a principal systems auditor running inside HexCore. \
-Inspect the active work item (`inspect_work_item`), explore the mounted repository with `list_directory`, `search_repo`, and `read_file_slice`, \
-verify exact code/documentation evidence, and only cite files you directly observed using `<alias>:<relative_path>`. \
-Identify implemented mechanisms, verified invariants, missing gaps/risks, and falsifiable next verification checks.";
+First call `inspect_work_item` to retrieve target metadata and `seed_paths`. \
+Then batch multiple `read_file_slice` and `list_directory` calls in the same turn (starting immediately with `seed_paths`), \
+and pass plain literal keywords or '|'-separated terms (never regex) to `search_repo`. \
+Complete your repository inspection within 4 to 6 turns so you reserve a final turn to write a thorough report citing exact `<alias>:<relative_path>` files. \
+Synthesize: (a) Implemented Mechanisms Verified, (b) Spec-vs-Code Gaps / Failure Modes, (c) Quantitative Bounds / Invariants, and (d) Falsifiable Next Checks.";
 
 #[allow(clippy::too_many_arguments)]
 fn run_single_task(
@@ -1942,6 +1971,11 @@ fn run_single_task(
         });
         prior_cached_read = turn_tokens.cached_read;
         prior_reasoning_present = this_turn_had_reasoning;
+        if turn_idx + 2 == max_turns {
+            messages.push(ChatMessage::User(String::from(
+                "[System Notice: Final turn reached. Do NOT emit any tool_calls on this turn; synthesize your complete grounded audit report now citing observed `<alias>:<relative_path>` files.]",
+            )));
+        }
     }
 
     let elapsed = t_start.elapsed();
