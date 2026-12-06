@@ -1,20 +1,26 @@
-//! Single fat-LTO CLI entrypoint and composition root for HexCore.
+//! Single fat-LTO CLI entrypoint and composition root for `hexcore`.
 
 mod bootstrap;
 mod cli;
+mod config;
 mod credentials;
 
 use std::env;
+use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
 use hexcore_ports::containment::SandboxBootstrapPort;
-use hexcore_ports::model::{ModelStreamDelta, ModelStreamPort, StratifiedPrompt};
+use hexcore_ports::model::{ModelStreamDelta, ModelStreamError, ModelStreamPort, StratifiedPrompt};
 use hexcore_runtime::RuntimeConfig;
 use llm_fake::{FakeLlmAdapter, FakeTurnScript};
-use llm_openai_compat::{OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset};
+use llm_openai_compat::{
+    OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
+    SpotFallback, suggest_models,
+};
 
-use crate::cli::{AuthCommand, CliAction, CliMode, RunOptions};
+use crate::bootstrap::CliSandboxBootstrap;
+use crate::cli::{AuthCommand, CliAction, CliMode, ConfigCommand, ModelsOptions, RunOptions};
 
 const DEFAULT_SYSTEM_PROMPT: &str =
     "You are HexCore, a concise, accurate Sans-I/O engineering assistant.";
@@ -31,7 +37,7 @@ fn main() -> ExitCode {
     let action = match cli::parse_args(env::args().skip(1)) {
         Ok(action) => action,
         Err(err) => {
-            eprintln!("hexcore-cli error: {err}");
+            eprintln!("hexcore error: {err}");
             return ExitCode::from(2);
         }
     };
@@ -42,7 +48,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Version => {
-            println!("hexcore-cli {}", env!("CARGO_PKG_VERSION"));
+            println!("hexcore {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         CliAction::Execute(CliMode::InternalSandboxReexec { pipe_fd }) => {
@@ -51,22 +57,34 @@ fn main() -> ExitCode {
         CliAction::Execute(CliMode::Auth(cmd)) => match dispatch_auth(cmd) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("hexcore-cli auth error: {err}");
+                eprintln!("hexcore auth error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Execute(CliMode::Config(cmd)) => match dispatch_config(cmd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hexcore config error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Execute(CliMode::Models(opts)) => match dispatch_models(opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hexcore models error: {err}");
                 ExitCode::FAILURE
             }
         },
         CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(opts, &status) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("hexcore-cli run error: {err}");
+                eprintln!("hexcore run error: {err}");
                 ExitCode::FAILURE
             }
         },
         CliAction::Execute(mode) => dispatch_surface(mode, status),
     }
 }
-
-use crate::bootstrap::CliSandboxBootstrap;
 
 fn dispatch_auth(cmd: AuthCommand) -> Result<(), String> {
     let store_path = credentials::default_store_path()?;
@@ -112,21 +130,152 @@ fn dispatch_auth(cmd: AuthCommand) -> Result<(), String> {
     }
 }
 
+fn dispatch_config(cmd: ConfigCommand) -> Result<(), String> {
+    let cfg_path = config::default_config_path()?;
+    match cmd {
+        ConfigCommand::Show => {
+            let cfg = config::load_config(&cfg_path)?;
+            println!("Config file: {}", cfg_path.display());
+            println!(
+                "  provider       = {}",
+                cfg.provider
+                    .map_or("(default: fireworks)", ProviderPreset::as_str)
+            );
+            println!(
+                "  model          = {}",
+                cfg.model.as_deref().unwrap_or("(preset default)")
+            );
+            println!(
+                "  base_url       = {}",
+                cfg.base_url.as_deref().unwrap_or("(preset default)")
+            );
+            println!(
+                "  service_tier   = {}",
+                cfg.service_tier.map_or("standard", ServiceTier::as_str)
+            );
+            println!(
+                "  spot_fallback  = {}",
+                cfg.spot_fallback.map_or("none", SpotFallback::as_str)
+            );
+            println!("  max_tokens     = {}", cfg.max_tokens.unwrap_or(1024));
+            println!("  max_retries    = {}", cfg.max_retries.unwrap_or(3));
+            println!("  show_reasoning = {}", cfg.show_reasoning.unwrap_or(false));
+            Ok(())
+        }
+        ConfigCommand::Clear => {
+            if cfg_path.exists() {
+                fs::remove_file(&cfg_path)
+                    .map_err(|e| format!("failed to remove {}: {e}", cfg_path.display()))?;
+                println!("Cleared config file {}.", cfg_path.display());
+            } else {
+                println!("No config file found at {}.", cfg_path.display());
+            }
+            Ok(())
+        }
+        ConfigCommand::Set {
+            provider,
+            model,
+            base_url,
+            service_tier,
+            spot_fallback,
+            max_tokens,
+            max_retries,
+            show_reasoning,
+        } => {
+            let mut cfg = config::load_config(&cfg_path)?;
+            if let Some(v) = provider {
+                cfg.provider = Some(v);
+            }
+            if let Some(v) = model {
+                cfg.model = Some(v);
+            }
+            if let Some(v) = base_url {
+                cfg.base_url = Some(v);
+            }
+            if let Some(v) = service_tier {
+                cfg.service_tier = Some(v);
+            }
+            if let Some(v) = spot_fallback {
+                cfg.spot_fallback = Some(v);
+            }
+            if let Some(v) = max_tokens {
+                cfg.max_tokens = Some(v);
+            }
+            if let Some(v) = max_retries {
+                cfg.max_retries = Some(v);
+            }
+            if let Some(v) = show_reasoning {
+                cfg.show_reasoning = Some(v);
+            }
+            config::save_config(&cfg_path, &cfg)?;
+            println!("Saved defaults to {}.", cfg_path.display());
+            Ok(())
+        }
+    }
+}
+
+fn dispatch_models(opts: ModelsOptions) -> Result<(), String> {
+    let saved = config::default_config_path()
+        .and_then(|p| config::load_config(&p))
+        .unwrap_or_default();
+    let preset = opts
+        .provider
+        .or(saved.provider)
+        .unwrap_or(ProviderPreset::Fireworks);
+    let api_key = credentials::resolve_api_key(preset, false, false)?;
+    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+    if let Some(url) = opts.base_url.or(saved.base_url) {
+        cfg.base_url = url;
+    }
+    let adapter =
+        OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
+    let models = adapter
+        .list_models()
+        .map_err(|err| format!("failed to list models: {err:?}"))?;
+
+    let filter_lower = opts.filter.as_deref().map(str::to_ascii_lowercase);
+    let mut shown = 0usize;
+    for m in &models {
+        if let Some(needle) = &filter_lower
+            && !m.id.to_ascii_lowercase().contains(needle)
+        {
+            continue;
+        }
+        println!("{}", m.id);
+        shown += 1;
+    }
+    eprintln!(
+        "({shown} model(s) shown out of {} from {})",
+        models.len(),
+        preset.as_str()
+    );
+    Ok(())
+}
+
 fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result<(), String> {
-    let config = RuntimeConfig::new();
+    let runtime_cfg = RuntimeConfig::new();
     let _ = (
-        config.kernel(),
+        runtime_cfg.kernel(),
         status.core_dumps_disabled,
         status.child_env.len(),
     );
 
+    let saved = config::default_config_path()
+        .and_then(|p| config::load_config(&p))
+        .unwrap_or_default();
+
+    let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(1024);
+    let show_reasoning = opts
+        .show_reasoning
+        .or(saved.show_reasoning)
+        .unwrap_or(false);
     let system = opts.system.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);
     let prompt = StratifiedPrompt {
         zone1_immutable_prefix: system.as_bytes().to_vec(),
         zone2_event_surface: opts.prompt.as_bytes().to_vec(),
         cache_breakpoint_id: 1,
         zone3_volatile_tail: Vec::new(),
-        max_output_tokens: opts.max_tokens,
+        max_output_tokens: max_tokens,
         attempt_id: 1,
     };
 
@@ -136,34 +285,66 @@ fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result
             "[hexcore llm-fake] echoed prompt: {}",
             opts.prompt
         )));
-        return stream_to_terminal(&mut fake, &prompt, opts.show_reasoning);
+        return stream_to_terminal(&mut fake, &prompt, show_reasoning)
+            .map_err(|err| format!("{err:?}"));
     }
 
-    let api_key = credentials::resolve_api_key(opts.provider, opts.ask_key, opts.save_key)?;
-    let mut cfg = OpenAiCompatConfig::from_preset(opts.provider, api_key);
-    if let Some(url) = opts.base_url {
+    let preset = opts
+        .provider
+        .or(saved.provider)
+        .unwrap_or(ProviderPreset::Fireworks);
+    let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
+    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+    if let Some(url) = opts.base_url.or(saved.base_url) {
         cfg.base_url = url;
     }
-    if let Some(model) = opts.model {
+    if let Some(model) = opts.model.or(saved.model) {
         cfg.model = model;
     }
+    cfg.service_tier = opts
+        .service_tier
+        .or(saved.service_tier)
+        .unwrap_or(ServiceTier::Standard);
+    cfg.retry_policy = RetryPolicy {
+        max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
+        spot_fallback: opts
+            .spot_fallback
+            .or(saved.spot_fallback)
+            .unwrap_or(SpotFallback::None),
+        ..RetryPolicy::default()
+    };
+    let requested_model = cfg.model.clone();
 
     let mut adapter =
         OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-    stream_to_terminal(&mut adapter, &prompt, opts.show_reasoning)
+    match stream_to_terminal(&mut adapter, &prompt, show_reasoning) {
+        Ok(()) => Ok(()),
+        Err(ModelStreamError::ProviderFault {
+            status: 404,
+            message,
+        }) => {
+            if let Ok(available) = adapter.list_models() {
+                let suggestions = suggest_models(&requested_model, &available, 5);
+                if !suggestions.is_empty() {
+                    eprintln!("Model `{requested_model}` not found. Closest available models:");
+                    for s in suggestions {
+                        eprintln!("  {s}");
+                    }
+                    eprintln!("Tip: run `hexcore config set --model <id>` to save your default.");
+                }
+            }
+            Err(format!("HTTP 404 from provider: {message}"))
+        }
+        Err(err) => Err(format!("stream failed: {err:?}")),
+    }
 }
 
 fn stream_to_terminal<P: ModelStreamPort>(
     port: &mut P,
     prompt: &StratifiedPrompt,
     show_reasoning: bool,
-) -> Result<(), String>
-where
-    P::Err: std::fmt::Debug,
-{
-    let stream = port
-        .stream(prompt)
-        .map_err(|err| format!("stream start failed: {err:?}"))?;
+) -> Result<(), P::Err> {
+    let stream = port.stream(prompt)?;
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -171,7 +352,7 @@ where
     let mut printed_reasoning = false;
 
     for item in stream {
-        let delta = item.map_err(|err| format!("stream error: {err:?}"))?;
+        let delta = item?;
         match delta {
             ModelStreamDelta::ReasoningDelta(text) => {
                 if show_reasoning {
