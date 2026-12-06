@@ -38,12 +38,12 @@ struct MemberNode {
     external_normal_deps: BTreeSet<String>,
 }
 
-struct TempDirGuard {
-    path: PathBuf,
+pub(crate) struct TempDirGuard {
+    pub(crate) path: PathBuf,
 }
 
 impl TempDirGuard {
-    fn create(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn create(prefix: &str) -> Result<Self, String> {
         let path = env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
         if path.exists() {
             fs::remove_dir_all(&path)
