@@ -21,7 +21,7 @@ HexCore enforces two structural laws:
 
 1. [Research Provenance](docs/research/00-rust-native-agentic-harness-synthesis.md): Upstream synthesis across NVIDIA NOOA/OpenShell, AWS Strands, OpenAI Codex CLI, Google Antigravity, DeepSeek Harness/Cordis, Pi (`1.0` and Durable), and discrete unit-of-work execution.
 2. [Sans-I/O Hexagonal Architecture](docs/architecture/01-sans-io-hexagonal-architecture.md): Normative Rust `1.100.1` architectural specification, nine-phase step lifecycle, Three-Zone Stratified Context physics, Day-Zero anti-patterns, and compile-time proof-token invariants.
-3. [Delivery Sequence (M0 Initiate)](docs/architecture/02-delivery-sequence.md): Ordered phase DAG mapping six Epics and nineteen child issues onto [M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1).
+3. [Delivery Sequence (M0 Initiate)](docs/architecture/02-delivery-sequence.md): Ordered phase DAG mapping six Epics and nineteen child issues onto [M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1) (target `2026-12-31`) and the [HexCore — M0: Initiate Project](https://github.com/users/kmosoti/projects/11).
 4. [Preliminary Logo Workshop](assets/logo/README.md): Three preliminary logo concepts and dark/light vector SVG marks awaiting ratification in [#4](https://github.com/kmosoti/HexCore/issues/4).
 
 ## Repository Layout

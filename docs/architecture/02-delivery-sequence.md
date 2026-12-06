@@ -1,6 +1,6 @@
 # Delivery Sequence: M0 Initiate (Experimental)
 
-This document sequences the HexCore Sans-I/O hexagonal architecture into an experimental initiation milestone ([M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1)), six Epics, and nineteen child issues. Every task maps directly to a boundary and verification gate in [01-sans-io-hexagonal-architecture.md](01-sans-io-hexagonal-architecture.md).
+This document sequences the HexCore Sans-I/O hexagonal architecture into an experimental initiation milestone ([M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1), target `2026-12-31`), tracked in the [HexCore — M0: Initiate Project](https://github.com/users/kmosoti/projects/11) across six Epics and nineteen child issues. Every task maps directly to a boundary and verification gate in [01-sans-io-hexagonal-architecture.md](01-sans-io-hexagonal-architecture.md).
 
 ## Phase Dependency Graph
 

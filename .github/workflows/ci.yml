@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify repository governance, docs, and SVG assets
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = pathlib.Path(".")
+
+          license_text = (root / "LICENSE").read_text(encoding="utf-8")
+          assert "Apache License" in license_text and "Version 2.0" in license_text, "LICENSE must be Apache-2.0"
+
+          toolchain = (root / "rust-toolchain.toml").read_text(encoding="utf-8")
+          assert 'channel = "1.100.1"' in toolchain, "rust-toolchain.toml must pin 1.100.1"
+
+          required_docs = [
+              "README.md",
+              "CONTRIBUTING.md",
+              "SECURITY.md",
+              "assets/logo/README.md",
+              "docs/research/00-rust-native-agentic-harness-synthesis.md",
+              "docs/architecture/01-sans-io-hexagonal-architecture.md",
+              "docs/architecture/02-delivery-sequence.md",
+          ]
+          for rel in required_docs:
+              p = root / rel
+              assert p.is_file() and p.stat().st_size > 0, f"Missing or empty required document: {rel}"
+
+          svgs = sorted((root / "assets/logo").glob("*.svg"))
+          assert len(svgs) >= 3, "Expected dark/light/mark SVG assets under assets/logo/"
+          for svg in svgs:
+              ET.parse(svg)
+              print(f"Verified SVG: {svg}")
+
+          print("All M0 repository governance and documentation checks passed.")
+          PY
