@@ -24,7 +24,7 @@ HexCore enforces two structural laws:
 3. [Sans-I/O Hexagonal Architecture](docs/architecture/01-sans-io-hexagonal-architecture.md): Normative Rust `1.100.1` architectural specification, nine-phase step lifecycle, Three-Zone Stratified Context physics, Day-Zero anti-patterns, and compile-time proof-token invariants.
 4. [Delivery Sequence (M0 Initiate)](docs/architecture/02-delivery-sequence.md): Ordered phase DAG mapping six Epics and child issues onto [M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1) (target `2026-12-31`) and the [HexCore — M0: Initiate Project](https://github.com/users/kmosoti/projects/11).
 5. [Agent Entry Point (`AGENTS.md`)](AGENTS.md) and [Agent-Agnostic Skills (`.agents/`)](.agents/README.md): Compact Zone 1 operating contract paired with progressive-disclosure workspace skills.
-6. [Preliminary Logo Workshop](assets/logo/README.md): Three preliminary logo concepts and dark/light vector SVG marks awaiting ratification in [#4](https://github.com/kmosoti/HexCore/issues/4).
+6. [Visual Identity (`Concept B: Monolith`)](assets/logo/README.md): Ratified nested-hexagon Monolith vector marks and archived workshop concepts ([#4](https://github.com/kmosoti/HexCore/issues/4)).
 
 ## Repository Layout
 
