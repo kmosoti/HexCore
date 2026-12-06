@@ -4,7 +4,6 @@ mod bootstrap;
 mod cli;
 mod config;
 mod credentials;
-mod farm;
 
 use std::env;
 use std::fs;
@@ -13,13 +12,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use hexcore_ports::containment::SandboxBootstrapPort;
-use hexcore_ports::model::{ModelStreamDelta, ModelStreamError, ModelStreamPort, StratifiedPrompt};
+use hexcore_ports::model::{
+    ConvergencePolicy, ModelStreamDelta, ModelStreamError, ModelStreamPort, StratifiedPrompt,
+};
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
 use hexcore_runtime::RuntimeConfig;
 use hexcore_runtime::experiment::{
     ExperimentBudget, PricingSchedule, run_state_machine_experiment,
 };
-use llm_fake::{FakeLlmAdapter, FakeTurnScript};
+use hexcore_runtime::farm::{FarmRunConfig, WorkItemSpec, run_farm};
+use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
     SpotFallback, suggest_models,
@@ -434,24 +436,60 @@ fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
         ..RetryPolicy::default()
     };
 
+    let convergence_override = match opts.convergence_policy.as_deref() {
+        Some(raw) => Some(ConvergencePolicy::parse(raw).map_err(str::to_owned)?),
+        None => None,
+    };
+
     let out_display = opts.out_path.clone();
     let budget_limit = opts.budget_usd;
-    let summary = farm::run_farm(
-        farm::FarmRunConfig {
-            adapter_template: adapter_cfg,
-            out_path: opts.out_path,
-            manifest: opts.manifest,
-            repos: opts.repos,
-            reports_dir: opts.reports_dir,
-            limit: opts.limit,
-            concurrency: opts.concurrency,
-            max_turns: opts.max_turns,
-            budget_usd: opts.budget_usd,
-            pricing: PricingSchedule::nemotron_3_5_lightning(),
-            llm_fake: opts.llm_fake,
-        },
-        telemetry,
-    )?;
+    let grounded = !opts.repos.is_empty();
+    let default_repo = opts
+        .repos
+        .first()
+        .map(|(alias, _)| alias.clone())
+        .unwrap_or_else(|| String::from("repo"));
+    let max_output_tokens = saved.max_tokens.unwrap_or(0);
+    let tier_label = adapter_cfg
+        .service_tier
+        .wire_value()
+        .unwrap_or("standard")
+        .to_owned();
+
+    let runtime_cfg = FarmRunConfig {
+        model_id: adapter_cfg.model.clone(),
+        provider_label: adapter_cfg.base_url.clone(),
+        service_tier_label: tier_label,
+        max_output_tokens,
+        convergence_override,
+        out_path: opts.out_path,
+        manifest: opts.manifest,
+        repos: opts.repos,
+        reports_dir: opts.reports_dir,
+        limit: opts.limit,
+        concurrency: opts.concurrency,
+        max_turns: opts.max_turns,
+        budget_usd: opts.budget_usd,
+        pricing: PricingSchedule::nemotron_3_5_lightning(),
+        llm_fake: opts.llm_fake,
+    };
+
+    let summary = if opts.llm_fake {
+        run_farm(
+            runtime_cfg,
+            move |item| Ok(build_fake_item_adapter(item, grounded, &default_repo)),
+            telemetry,
+        )?
+    } else {
+        run_farm(
+            runtime_cfg,
+            move |_| {
+                OpenAiCompatAdapter::new(clone_compat_cfg(&adapter_cfg))
+                    .map_err(|e| format!("adapter init failed: {e:?}"))
+            },
+            telemetry,
+        )?
+    };
 
     let cache_pct = if summary.total_input_tokens == 0 {
         0.0
@@ -520,14 +558,14 @@ fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result
         .or(saved.show_reasoning)
         .unwrap_or(false);
     let system = opts.system.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);
-    let prompt = StratifiedPrompt {
-        zone1_immutable_prefix: system.as_bytes().to_vec(),
-        zone2_event_surface: opts.prompt.as_bytes().to_vec(),
-        cache_breakpoint_id: 1,
-        zone3_volatile_tail: Vec::new(),
-        max_output_tokens: max_tokens,
-        attempt_id: 1,
-    };
+    let prompt = StratifiedPrompt::flat(
+        system.as_bytes().to_vec(),
+        opts.prompt.as_bytes().to_vec(),
+        1,
+        Vec::new(),
+        max_tokens,
+        1,
+    );
 
     if opts.llm_fake {
         let mut fake = FakeLlmAdapter::new(16);
@@ -648,7 +686,7 @@ fn stream_to_terminal<P: ModelStreamPort>(
                     "[usage] input={input_tokens} cached={cached_input_tokens} output={output_tokens} reasoning={reasoning_tokens} total={pressure_tokens}"
                 );
             }
-            ModelStreamDelta::Terminal(_) => {}
+            ModelStreamDelta::Terminal(_) | ModelStreamDelta::StreamTiming { .. } => {}
         }
     }
 
@@ -656,6 +694,103 @@ fn stream_to_terminal<P: ModelStreamPort>(
         let _ = writeln!(stdout);
     }
     Ok(())
+}
+
+fn clone_compat_cfg(src: &OpenAiCompatConfig) -> OpenAiCompatConfig {
+    OpenAiCompatConfig {
+        base_url: src.base_url.clone(),
+        model: src.model.clone(),
+        api_key: src.api_key.as_ref().map(|k| {
+            let lossy = String::from_utf8_lossy(&k.raw_value);
+            let token = lossy.strip_prefix("Bearer ").unwrap_or(&lossy);
+            llm_openai_compat::OpenAiCompatConfig::bearer_secret(token)
+        }),
+        service_tier: src.service_tier,
+        retry_policy: src.retry_policy,
+        timeout_secs: src.timeout_secs,
+    }
+}
+
+fn build_fake_item_adapter(
+    item: &WorkItemSpec,
+    grounded: bool,
+    default_repo: &str,
+) -> FakeLlmAdapter {
+    let mut fake = FakeLlmAdapter::new(32);
+    if grounded {
+        let alias = item.repo.as_deref().unwrap_or(default_repo);
+        let mut tool_calls = vec![
+            FakeToolCall {
+                call_id: format!("fake_{}_0", item.id),
+                tool_name: String::from("inspect_work_item"),
+                args_json: String::from("{}"),
+            },
+            FakeToolCall {
+                call_id: format!("fake_{}_1", item.id),
+                tool_name: String::from("list_directory"),
+                args_json: format!("{{\"repo\":\"{alias}\",\"rel_path\":\".\"}}"),
+            },
+        ];
+        if !item.seed_paths.is_empty() {
+            let mut reqs = String::from("{\"requests\":[");
+            for (idx, seed) in item.seed_paths.iter().take(4).enumerate() {
+                if idx > 0 {
+                    reqs.push(',');
+                }
+                reqs.push_str(&format!(
+                    "{{\"repo\":\"{alias}\",\"rel_path\":\"{seed}\",\"start_line\":1,\"end_line\":40}}"
+                ));
+            }
+            reqs.push_str("]}");
+            tool_calls.push(FakeToolCall {
+                call_id: format!("fake_{}_2", item.id),
+                tool_name: String::from("read_files_batch"),
+                args_json: reqs,
+            });
+        }
+        fake.push_script(FakeTurnScript::reasoning_with_tools(
+            format!("Batch reading seed paths for {}.", item.id),
+            None,
+            tool_calls,
+        ));
+        let cite = item
+            .seed_paths
+            .first()
+            .map(|s| format!(" Verified evidence at `{alias}:{s}`."))
+            .unwrap_or_default();
+        fake.push_script(FakeTurnScript {
+            reasoning: Some(format!("Synthesizing report for {}.", item.id)),
+            visible: Some(format!(
+                "[llm-fake] completed {} ({}).{cite}",
+                item.id, item.domain
+            )),
+            ..FakeTurnScript::text("")
+        });
+    } else {
+        fake.push_script(FakeTurnScript::reasoning_with_tools(
+            format!("Calling catalog tools for {}.", item.id),
+            None,
+            vec![
+                FakeToolCall {
+                    call_id: format!("fake_{}_0", item.id),
+                    tool_name: String::from("lookup_invariant"),
+                    args_json: format!("{{\"topic\":\"{}\"}}", item.domain),
+                },
+                FakeToolCall {
+                    call_id: format!("fake_{}_1", item.id),
+                    tool_name: String::from("record_finding"),
+                    args_json: String::from(
+                        "{\"invariant\":\"bounded\",\"failure_mode\":\"unbounded\",\"mitigation\":\"clamp\"}",
+                    ),
+                },
+            ],
+        ));
+        fake.push_script(FakeTurnScript::text(format!(
+            "[llm-fake] completed {} ({})",
+            item.id, item.domain
+        )));
+    }
+    fake
 }
 
 fn dispatch_surface(mode: CliMode, status: bootstrap::HardeningStatus) -> ExitCode {

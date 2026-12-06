@@ -1,5 +1,9 @@
-//! Multi-turn tool-calling knowledge-work & repository audit harness routed
-//! through `hexcore_kernel::step`, `PolicyGate`, and `TelemetryPort` custody.
+//! Unified single-brain multi-turn workflow engine (`hexcore-runtime::farm`).
+//!
+//! Routes every session exclusively through `hexcore_kernel::step`,
+//! `hexcore_kernel::context::project_context`, `PolicyGate`, and
+//! `TelemetryPort`, projecting `StratifiedPrompt` directly from `SessionLedger`
+//! with zero parallel `Vec<ChatMessage>` shadows.
 //!
 //! Time complexity: O(N * T * (B_sse + B_repo)) across N sessions, T turns,
 //! streamed SSE bytes B_sse, and bounded repository reads B_repo.
@@ -7,13 +11,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use hexcore_kernel::context::{
+    ConvergencePolicy, CoreToolDescriptor, ModelDialect, ProjectionConfig, RuleOverflowPolicy,
+    SessionPrefix, ToolCallPrior, VolatileTail, project_context,
+};
 use hexcore_kernel::ledger::{AttemptId, RequestId, ToolCallId, TurnId, WorkItemId};
 use hexcore_kernel::step::{
     CoreInput, CoreState, InterventionVerdict as KernelVerdict, StepPhase, StepStatus,
@@ -23,18 +31,19 @@ use hexcore_kernel::telemetry::{
     HarnessInefficiencyClass, ModelInefficiencyClass, TokenBreakdown, TurnClassificationInput,
     classify_turn_inefficiencies,
 };
+use hexcore_ports::compaction::to_structured_wire_prompt;
 use hexcore_ports::containment::{
     EvaluatorTier, GateDecision, InterventionVerdict, PolicyEvaluator, PolicyGate, ResolvedArgs,
 };
-use hexcore_ports::model::{ModelStreamDelta, StopReason};
+use hexcore_ports::model::{
+    ModelStreamDelta, ModelStreamError, ModelStreamPort, ProjectedMessage, StopReason,
+    ToolCallRecord, ToolChoiceMode, ToolSpec,
+};
 use hexcore_ports::telemetry::{
     SessionObservation, TelemetryPort, ToolObservation, TurnObservation,
 };
-use hexcore_runtime::experiment::PricingSchedule;
-use llm_openai_compat::{
-    ChatMessage, OpenAiCompatAdapter, OpenAiCompatConfig, ToolCallRecord, ToolSpec,
-    push_json_escaped,
-};
+
+use crate::experiment::PricingSchedule;
 
 /// One task in the 50-task knowledge-work dataset catalog.
 #[derive(Debug, Clone, Copy)]
@@ -315,9 +324,13 @@ pub struct WorkItemSpec {
     pub seed_paths: Vec<String>,
 }
 
-/// Configuration for a multi-turn `hexcore farm` run.
+/// Configuration for a multi-turn `hexcore farm` run executed inside `hexcore-runtime`.
 pub struct FarmRunConfig {
-    pub adapter_template: OpenAiCompatConfig,
+    pub model_id: String,
+    pub provider_label: String,
+    pub service_tier_label: String,
+    pub max_output_tokens: u32,
+    pub convergence_override: Option<ConvergencePolicy>,
     pub out_path: String,
     pub manifest: Option<String>,
     pub repos: Vec<(String, String)>,
@@ -394,6 +407,26 @@ struct TaskExecutionOutcome {
     wall_ms: u128,
     final_visible: String,
     error: Option<String>,
+}
+
+/// Appends a JSON-escaped string literal (including quotes) to `out` (`O(|s|)`).
+pub fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 #[derive(Debug, Clone)]
@@ -602,6 +635,13 @@ impl MiniJson {
         }
     }
 
+    fn as_array(&self) -> Option<&[MiniJson]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
     fn as_str_array(&self) -> Vec<String> {
         let Self::Array(items) = self else {
             return Vec::new();
@@ -613,7 +653,11 @@ impl MiniJson {
     }
 }
 
-fn load_work_items(manifest_path: Option<&str>, limit: usize) -> Result<Vec<WorkItemSpec>, String> {
+/// Loads JSONL audit work items from `manifest_path` or falls back to `FARM_TASKS`.
+pub fn load_work_items(
+    manifest_path: Option<&str>,
+    limit: usize,
+) -> Result<Vec<WorkItemSpec>, String> {
     if let Some(path) = manifest_path {
         let content = fs::read_to_string(path)
             .map_err(|e| format!("failed to read manifest `{path}`: {e}"))?;
@@ -730,6 +774,15 @@ pub fn farm_tool_specs(grounded: bool) -> Vec<ToolSpec> {
                 ),
             },
             ToolSpec {
+                name: String::from("read_files_batch"),
+                description: String::from(
+                    "Reads up to 4 file slices in a single call (each <= 120 lines and <= 6 KiB, total <= 16 KiB). Prefer this over sequential single-file reads.",
+                ),
+                parameters_json: String::from(
+                    "{\"type\":\"object\",\"properties\":{\"requests\":{\"type\":\"array\",\"maxItems\":4,\"items\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"repo\",\"rel_path\"]}}},\"required\":[\"requests\"]}",
+                ),
+            },
+            ToolSpec {
                 name: String::from("search_repo"),
                 description: String::from(
                     "Case-insensitive literal substring search (NOT regex; pass plain keywords or '|'-separated terms, up to 50 file:line hits).",
@@ -790,6 +843,37 @@ struct ReadOnlyConfinementEvaluator {
     allowed_repos: BTreeSet<String>,
 }
 
+impl ReadOnlyConfinementEvaluator {
+    fn deny(reason: impl Into<String>) -> InterventionVerdict {
+        InterventionVerdict::Deny {
+            rule_id: String::from("tier0-readonly-confinement"),
+            reason: reason.into(),
+        }
+    }
+
+    fn check_repo_and_rel(&self, obj: &MiniJson, require_rel: bool) -> Option<InterventionVerdict> {
+        let Some(repo) = obj.field("repo").and_then(MiniJson::as_str) else {
+            return Some(Self::deny("missing required `repo` alias"));
+        };
+        if !self.allowed_repos.contains(repo) {
+            return Some(Self::deny(format!("unregistered `--repo` alias `{repo}`")));
+        }
+        if require_rel && obj.field("rel_path").and_then(MiniJson::as_str).is_none() {
+            return Some(Self::deny("missing required `rel_path`"));
+        }
+        for key in ["rel_path", "subpath"] {
+            if let Some(rel) = obj.field(key).and_then(MiniJson::as_str)
+                && !is_safe_rel_path(rel)
+            {
+                return Some(Self::deny(format!(
+                    "unsafe relative path `{rel}` in `{key}`"
+                )));
+            }
+        }
+        None
+    }
+}
+
 impl PolicyEvaluator for ReadOnlyConfinementEvaluator {
     fn evaluator_id(&self) -> &'static str {
         "tier0-readonly-confinement"
@@ -801,56 +885,43 @@ impl PolicyEvaluator for ReadOnlyConfinementEvaluator {
 
     fn evaluate(&mut self, args: &ResolvedArgs) -> InterventionVerdict {
         if args.canonical_json.contains('\0') {
-            return InterventionVerdict::Deny {
-                rule_id: String::from("tier0-readonly-confinement"),
-                reason: String::from("null byte in arguments"),
-            };
+            return Self::deny("null byte in arguments");
         }
         let lower = args.canonical_json.to_ascii_lowercase();
         if lower.contains("/etc/shadow")
             || lower.contains("credentials.env")
             || lower.contains("169.254.169.254")
         {
-            return InterventionVerdict::Deny {
-                rule_id: String::from("tier0-readonly-confinement"),
-                reason: String::from("forbidden secret/metadata target"),
-            };
+            return Self::deny("forbidden secret/metadata target");
         }
         if !self.grounded {
             return InterventionVerdict::Proceed;
         }
         let Ok(parsed) = MiniJson::parse(&args.canonical_json) else {
-            return InterventionVerdict::Deny {
-                rule_id: String::from("tier0-readonly-confinement"),
-                reason: String::from("malformed tool arguments JSON"),
-            };
+            return Self::deny("malformed tool arguments JSON");
         };
-        if matches!(
-            args.tool_name.as_str(),
-            "list_directory" | "read_file_slice" | "search_repo"
-        ) {
-            let Some(repo) = parsed.field("repo").and_then(MiniJson::as_str) else {
-                return InterventionVerdict::Deny {
-                    rule_id: String::from("tier0-readonly-confinement"),
-                    reason: String::from("missing required `repo` alias"),
-                };
-            };
-            if !self.allowed_repos.contains(repo) {
-                return InterventionVerdict::Deny {
-                    rule_id: String::from("tier0-readonly-confinement"),
-                    reason: format!("unregistered `--repo` alias `{repo}`"),
-                };
+        match args.tool_name.as_str() {
+            "list_directory" | "read_file_slice" | "search_repo" => {
+                if let Some(v) =
+                    self.check_repo_and_rel(&parsed, args.tool_name == "read_file_slice")
+                {
+                    return v;
+                }
             }
-        }
-        for key in ["rel_path", "subpath"] {
-            if let Some(rel) = parsed.field(key).and_then(MiniJson::as_str)
-                && !is_safe_rel_path(rel)
-            {
-                return InterventionVerdict::Deny {
-                    rule_id: String::from("tier0-readonly-confinement"),
-                    reason: format!("unsafe relative path `{rel}` in `{key}`"),
+            "read_files_batch" => {
+                let Some(reqs) = parsed.field("requests").and_then(MiniJson::as_array) else {
+                    return Self::deny("missing required `requests` array");
                 };
+                if reqs.is_empty() || reqs.len() > 4 {
+                    return Self::deny("`requests` must contain 1..=4 items");
+                }
+                for req in reqs {
+                    if let Some(v) = self.check_repo_and_rel(req, true) {
+                        return v;
+                    }
+                }
             }
+            _ => {}
         }
         InterventionVerdict::Proceed
     }
@@ -929,6 +1000,7 @@ fn execute_grounded_or_catalog_tool(
         }
         "list_directory" => exec_list_directory(args_json, repos),
         "read_file_slice" => exec_read_file_slice(args_json, repos),
+        "read_files_batch" => exec_read_files_batch(args_json, repos),
         "search_repo" => exec_search_repo(args_json, repos),
         _ => {
             let (body, st) = execute_catalog_tool(name, args_json);
@@ -1000,6 +1072,41 @@ fn exec_list_directory(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (S
     (out, true, false)
 }
 
+fn read_bounded_slice(
+    root: &Path,
+    rel: &str,
+    start_line: usize,
+    req_end: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Result<(usize, usize, usize, bool, String), String> {
+    let target = resolve_confined_path(root, rel)?;
+    let content = fs::read_to_string(&target).map_err(|e| format!("read failed: {e}"))?;
+    let clamped_start = start_line.max(1);
+    let clamped_end = req_end
+        .max(clamped_start)
+        .min(clamped_start + max_lines.saturating_sub(1));
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total_lines = all_lines.len();
+    let mut rendered = String::new();
+    let mut rem_bytes = max_bytes;
+    let mut truncated = clamped_end < total_lines;
+    for (idx, line) in all_lines.iter().enumerate() {
+        let ln = idx + 1;
+        if ln < clamped_start || ln > clamped_end {
+            continue;
+        }
+        let formatted = format!("{ln}: {line}\n");
+        if formatted.len() > rem_bytes {
+            truncated = true;
+            break;
+        }
+        rem_bytes -= formatted.len();
+        rendered.push_str(&formatted);
+    }
+    Ok((clamped_start, clamped_end, total_lines, truncated, rendered))
+}
+
 fn exec_read_file_slice(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
@@ -1032,14 +1139,6 @@ fn exec_read_file_slice(
             false,
         );
     };
-    let target = match resolve_confined_path(root, rel) {
-        Ok(p) => p,
-        Err(e) => return (json_error(&e), false, false),
-    };
-    let content = match fs::read_to_string(&target) {
-        Ok(c) => c,
-        Err(e) => return (json_error(&format!("read failed: {e}")), false, false),
-    };
     let start_line = parsed
         .field("start_line")
         .and_then(MiniJson::as_u64)
@@ -1049,39 +1148,85 @@ fn exec_read_file_slice(
         .field("end_line")
         .and_then(MiniJson::as_u64)
         .unwrap_or((start_line + 119) as u64) as usize;
-    let clamped_end = req_end.max(start_line).min(start_line + 159);
+    match read_bounded_slice(root, rel, start_line, req_end, 160, 16 * 1024) {
+        Ok((s, e, total, trunc, rendered)) => {
+            let mut out = String::from("{\"ok\":true,\"repo\":");
+            push_json_escaped(&mut out, alias);
+            out.push_str(",\"rel_path\":");
+            push_json_escaped(&mut out, rel);
+            out.push_str(&format!(
+                ",\"start_line\":{s},\"end_line\":{e},\"total_lines\":{total},\"truncated\":{trunc},\"content\":"
+            ));
+            push_json_escaped(&mut out, &rendered);
+            out.push('}');
+            (out, true, false)
+        }
+        Err(err) => (json_error(&err), false, false),
+    }
+}
 
-    let all_lines: Vec<&str> = content.lines().collect();
-    let total_lines = all_lines.len();
-    let mut rendered = String::new();
-    let mut byte_budget = 16 * 1024usize;
-    let mut truncated = false;
-    for (idx, line) in all_lines.iter().enumerate() {
-        let ln = idx + 1;
-        if ln < start_line || ln > clamped_end {
+fn exec_read_files_batch(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+) -> (String, bool, bool) {
+    let Ok(parsed) = MiniJson::parse(args_json) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"invalid arguments JSON\"}"),
+            false,
+            true,
+        );
+    };
+    let Some(reqs) = parsed.field("requests").and_then(MiniJson::as_array) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"missing `requests` array\"}"),
+            false,
+            true,
+        );
+    };
+    let mut rem_total = 16 * 1024usize;
+    let mut out = String::from("{\"ok\":true,\"files\":[");
+    for (idx, req) in reqs.iter().take(4).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let alias = req.field("repo").and_then(MiniJson::as_str).unwrap_or("");
+        let rel = req
+            .field("rel_path")
+            .and_then(MiniJson::as_str)
+            .unwrap_or("");
+        let Some(root) = repos.get(alias) else {
+            out.push_str("{\"ok\":false,\"error\":\"unknown repo\"}");
             continue;
+        };
+        let start_line = req
+            .field("start_line")
+            .and_then(MiniJson::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let req_end = req
+            .field("end_line")
+            .and_then(MiniJson::as_u64)
+            .unwrap_or((start_line + 119) as u64) as usize;
+        let per_file_cap = (6 * 1024).min(rem_total);
+        match read_bounded_slice(root, rel, start_line, req_end, 120, per_file_cap) {
+            Ok((s, e, total, trunc, rendered)) => {
+                rem_total = rem_total.saturating_sub(rendered.len());
+                out.push_str("{\"ok\":true,\"repo\":");
+                push_json_escaped(&mut out, alias);
+                out.push_str(",\"rel_path\":");
+                push_json_escaped(&mut out, rel);
+                out.push_str(&format!(
+                    ",\"start_line\":{s},\"end_line\":{e},\"total_lines\":{total},\"truncated\":{trunc},\"content\":"
+                ));
+                push_json_escaped(&mut out, &rendered);
+                out.push('}');
+            }
+            Err(err) => {
+                out.push_str(&json_error(&err));
+            }
         }
-        let formatted = format!("{ln}: {line}\n");
-        if formatted.len() > byte_budget {
-            truncated = true;
-            break;
-        }
-        byte_budget -= formatted.len();
-        rendered.push_str(&formatted);
     }
-    if clamped_end < total_lines {
-        truncated = true;
-    }
-
-    let mut out = String::from("{\"ok\":true,\"repo\":");
-    push_json_escaped(&mut out, alias);
-    out.push_str(",\"rel_path\":");
-    push_json_escaped(&mut out, rel);
-    out.push_str(&format!(
-        ",\"start_line\":{start_line},\"end_line\":{clamped_end},\"total_lines\":{total_lines},\"truncated\":{truncated},\"content\":"
-    ));
-    push_json_escaped(&mut out, &rendered);
-    out.push('}');
+    out.push_str("]}");
     (out, true, false)
 }
 
@@ -1223,7 +1368,22 @@ fn json_error(msg: &str) -> String {
     out
 }
 
-/// Executes one of the 4 deterministic catalog tools and returns `(result_json, status_str)`.
+fn append_tool_result_notice(result_json: &mut String, notice: &str) {
+    let trimmed = result_json.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix('}') {
+        let mut rebuilt = String::with_capacity(prefix.len() + notice.len() + 32);
+        rebuilt.push_str(prefix);
+        rebuilt.push_str(",\"harness_notice\":");
+        push_json_escaped(&mut rebuilt, notice);
+        rebuilt.push('}');
+        *result_json = rebuilt;
+    } else {
+        result_json.push_str("\n[Harness Notice: ");
+        result_json.push_str(notice);
+        result_json.push(']');
+    }
+}
+
 fn execute_catalog_tool(name: &str, args_json: &str) -> (String, &'static str) {
     match name {
         "lookup_invariant" => {
@@ -1322,7 +1482,6 @@ fn build_policy_gate(repos: &BTreeMap<String, PathBuf>) -> PolicyGate {
     gate
 }
 
-/// Deterministically verifies file citations in model output against mounted `--repo` directories.
 #[must_use]
 fn verify_citations(text: &str, repos: &BTreeMap<String, PathBuf>) -> (u32, u32) {
     if repos.is_empty() {
@@ -1349,7 +1508,7 @@ fn verify_citations(text: &str, repos: &BTreeMap<String, PathBuf>) -> (u32, u32)
                 .next()
                 .unwrap_or("")
                 .trim_end_matches('/');
-            if clean.is_empty() || !clean.contains('.') && !clean.contains('/') {
+            if clean.is_empty() || (!clean.contains('.') && !clean.contains('/')) {
                 None
             } else {
                 Some((alias.to_owned(), clean.to_owned()))
@@ -1393,12 +1552,6 @@ fn verify_citations(text: &str, repos: &BTreeMap<String, PathBuf>) -> (u32, u32)
     (verified, invalid)
 }
 
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
-}
-
 fn kernel_step_wrap(state: &mut CoreState, input: CoreInput) -> Result<StepStatus, String> {
     step(state, input)
         .map(|o| o.status)
@@ -1413,19 +1566,24 @@ Write a direct, mechanism-first synthesis with concrete failure modes, invariant
 const AUDIT_SYSTEM_PROMPT: &str = "\
 You are a principal systems auditor running inside HexCore. \
 First call `inspect_work_item` to retrieve target metadata and `seed_paths`. \
-Then batch multiple `read_file_slice` and `list_directory` calls in the same turn (starting immediately with `seed_paths`), \
-and pass plain literal keywords or '|'-separated terms (never regex) to `search_repo`. \
+Then use `read_files_batch` (up to 4 files at once) and `list_directory` to inspect `seed_paths` and key modules together, \
+passing plain literal keywords or '|'-separated terms (never regex) to `search_repo`. \
 Complete your repository inspection within 4 to 6 turns so you reserve a final turn to write a thorough report citing exact `<alias>:<relative_path>` files. \
 Synthesize: (a) Implemented Mechanisms Verified, (b) Spec-vs-Code Gaps / Failure Modes, (c) Quantitative Bounds / Invariants, and (d) Falsifiable Next Checks.";
 
+const FINAL_TURN_NOTICE: &str = "Final turn reached. Do NOT emit any tool_calls on this turn; synthesize your complete grounded audit report now citing observed `<alias>:<relative_path>` files.";
+
 #[allow(clippy::too_many_arguments)]
-fn run_single_task(
-    adapter: Option<&OpenAiCompatAdapter>,
+fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
+    port: &mut P,
     item: WorkItemSpec,
     work_num: u64,
     correlation_id: &str,
     run_id: &str,
     max_turns: usize,
+    max_output_tokens: u32,
+    dialect: ModelDialect,
+    convergence: ConvergencePolicy,
     pricing: PricingSchedule,
     spent_nusd: &AtomicU64,
     limit_nusd: u64,
@@ -1434,21 +1592,53 @@ fn run_single_task(
     provider_label: &str,
     model_label: &str,
     tier_label: &str,
-    llm_fake: bool,
 ) -> TaskExecutionOutcome {
     let t_start = Instant::now();
     let grounded = !repos.is_empty();
-    let tools = farm_tool_specs(grounded);
-    let sys_prompt = if grounded {
+    let mut tools = farm_tool_specs(grounded);
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut sys_prompt = String::from(if grounded {
         AUDIT_SYSTEM_PROMPT
     } else {
         CATALOG_SYSTEM_PROMPT
+    });
+    if grounded && dialect.tool_call_prior == ToolCallPrior::SerialPrior {
+        sys_prompt.push_str(
+            " Use `read_files_batch` to read multiple discovered files per turn rather than issuing single-file serial turns.",
+        );
+    }
+
+    let core_tools: Vec<CoreToolDescriptor> = tools
+        .iter()
+        .map(|t| CoreToolDescriptor {
+            name: t.name.clone(),
+            canonical_schema_json: t.parameters_json.clone(),
+        })
+        .collect();
+    let z1_prefix = match SessionPrefix::new(
+        sys_prompt,
+        String::from(if grounded {
+            "readonly-repo"
+        } else {
+            "analytical-catalog"
+        }),
+        &[],
+        RuleOverflowPolicy::ClampUtf8Boundary,
+        core_tools,
+        Vec::new(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return failed_outcome(
+                item,
+                correlation_id,
+                run_id,
+                format!("session prefix build failed: {e:?}"),
+                t_start.elapsed().as_millis(),
+            );
+        }
     };
-    let mut messages = vec![
-        ChatMessage::System(String::from(sys_prompt)),
-        ChatMessage::User(item.prompt.clone()),
-    ];
-    let z1_hash = hash_bytes(format!("{sys_prompt}\n{}", item.prompt).as_bytes());
+
     let mut state = CoreState::new(WorkItemId(u128::from(work_num)), 8);
     let mut active_epoch = 0u64;
     if let Err(err) = kernel_step_wrap(
@@ -1467,6 +1657,14 @@ fn run_single_task(
             t_start.elapsed().as_millis(),
         );
     }
+
+    let proj_cfg = ProjectionConfig {
+        target_family: dialect.provider_family,
+        origin_family: dialect.provider_family,
+        require_intra_turn_reasoning: false,
+        inline_tool_token_cap: 16_384,
+        shadow_bytes_per_token: 3,
+    };
 
     let mut gate = build_policy_gate(repos);
     let mut turns = 0u64;
@@ -1505,7 +1703,7 @@ fn run_single_task(
                 },
             },
             CoreInput::ContextProjected {
-                zone1_prefix_hash: z1_hash,
+                zone1_prefix_hash: z1_prefix.prefix_hash,
                 zone2_tail_seq: (turn_idx + 1) as u64,
             },
             CoreInput::PreModelCleared,
@@ -1522,123 +1720,155 @@ fn run_single_task(
             active_epoch += 1;
         }
 
-        let turn_prefix_bytes = format!("{sys_prompt}\n{}", item.prompt).len();
-        let _ = turn_prefix_bytes;
+        let mut tail = VolatileTail::default();
+        if convergence == ConvergencePolicy::ProseUserNotice
+            && turn_idx + 1 == max_turns
+            && turn_idx > 0
+        {
+            tail.steering_feedback
+                .push(format!("[System Notice: {FINAL_TURN_NOTICE}]"));
+        }
+
+        let ctx = match project_context(
+            &state.ledger,
+            &z1_prefix,
+            state.active_turn,
+            state.turn_status,
+            tail,
+            &proj_cfg,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(format!("project_context failed: {e:?}"));
+                break;
+            }
+        };
+
+        let tool_choice = if convergence == ConvergencePolicy::ToolChoiceNone
+            && turn_idx + 1 == max_turns
+            && turn_idx > 0
+        {
+            ToolChoiceMode::None
+        } else {
+            ToolChoiceMode::Auto
+        };
+
+        let prompt = to_structured_wire_prompt(
+            &ctx,
+            tools.clone(),
+            tool_choice,
+            dialect,
+            Some(run_id.to_owned()),
+            max_output_tokens,
+            (turn_idx + 1) as u64,
+        );
+
         let reasoning_preserved = !prior_reasoning_present
-            || messages.iter().any(|m| {
-                matches!(
-                    m,
-                    ChatMessage::Assistant {
-                        reasoning_content: Some(rc),
-                        ..
-                    } if !rc.is_empty()
-                )
+            || prompt.structured.as_ref().is_some_and(|v| {
+                v.messages.iter().any(|m| {
+                    matches!(
+                        m,
+                        ProjectedMessage::Assistant {
+                            reasoning_content: Some(rc),
+                            ..
+                        } if !rc.is_empty()
+                    )
+                })
             });
+
+        let stream = match port.stream(&prompt) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(format!("stream_start: {e:?}"));
+                break;
+            }
+        };
 
         let mut visible = String::new();
         let mut reasoning = String::new();
-        let calls: Vec<ToolCallRecord>;
+        let mut tool_acc: BTreeMap<u16, ToolCallRecord> = BTreeMap::new();
         let mut turn_tokens = TokenBreakdown::default();
         let mut stop_reason_str = String::from("EndTurn");
-        let (ttft_ns, stream_ns, sse_frames, capacity_retries): (u64, u64, u32, u32);
+        let mut ttft_ns = 0u64;
+        let mut stream_ns = 0u64;
+        let mut sse_frames = 0u32;
+        let mut capacity_retries = 0u32;
 
-        if llm_fake {
-            let fake_step = synthesize_fake_turn(turn_idx, &item, repos);
-            reasoning = fake_step.0;
-            visible = fake_step.1;
-            calls = fake_step.2;
-            turn_tokens = TokenBreakdown::from_provider_usage(
-                180 + (turn_idx as u64) * 40,
-                if turn_idx == 0 { 90 } else { 180 },
-                90,
-                35,
-            );
-            last_pressure = turn_tokens.total_billed();
-            ttft_ns = 1_000;
-            stream_ns = 2_000;
-            sse_frames = 3;
-            capacity_retries = 0;
-            if !calls.is_empty() {
-                stop_reason_str = String::from("ToolUse");
-            }
-        } else if let Some(adp) = adapter {
-            let mut stream =
-                match adp.stream_conversation(&messages, &tools, 0, (turn_idx + 1) as u64) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        last_err = Some(format!("stream_start: {e:?}"));
-                        break;
+        for item_delta in stream {
+            match item_delta {
+                Ok(ModelStreamDelta::ReasoningDelta(r)) => reasoning.push_str(&r),
+                Ok(ModelStreamDelta::VisibleTextDelta(v)) => visible.push_str(&v),
+                Ok(ModelStreamDelta::ToolCallFragment {
+                    index,
+                    call_id,
+                    tool_name,
+                    json_args_fragment,
+                }) => {
+                    let entry = tool_acc.entry(index).or_insert_with(|| ToolCallRecord {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments_json: String::new(),
+                    });
+                    if !call_id.is_empty() {
+                        entry.id = call_id;
                     }
-                };
-            let mut tool_acc: BTreeMap<u16, ToolCallRecord> = BTreeMap::new();
-            for item_delta in &mut stream {
-                match item_delta {
-                    Ok(ModelStreamDelta::ReasoningDelta(r)) => reasoning.push_str(&r),
-                    Ok(ModelStreamDelta::VisibleTextDelta(v)) => visible.push_str(&v),
-                    Ok(ModelStreamDelta::ToolCallFragment {
-                        index,
-                        call_id,
-                        tool_name,
-                        json_args_fragment,
-                    }) => {
-                        let entry = tool_acc.entry(index).or_insert_with(|| ToolCallRecord {
-                            id: String::new(),
-                            name: String::new(),
-                            arguments_json: String::new(),
-                        });
-                        if !call_id.is_empty() {
-                            entry.id = call_id;
-                        }
-                        if !tool_name.is_empty() {
-                            entry.name.push_str(&tool_name);
-                        }
-                        entry.arguments_json.push_str(&json_args_fragment);
+                    if !tool_name.is_empty() {
+                        entry.name.push_str(&tool_name);
                     }
-                    Ok(ModelStreamDelta::UsageTelemetry {
+                    entry.arguments_json.push_str(&json_args_fragment);
+                }
+                Ok(ModelStreamDelta::UsageTelemetry {
+                    input_tokens,
+                    cached_input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                    pressure_tokens,
+                }) => {
+                    turn_tokens = TokenBreakdown::from_provider_usage(
                         input_tokens,
                         cached_input_tokens,
                         output_tokens,
                         reasoning_tokens,
-                        pressure_tokens,
-                    }) => {
-                        turn_tokens = TokenBreakdown::from_provider_usage(
-                            input_tokens,
-                            cached_input_tokens,
-                            output_tokens,
-                            reasoning_tokens,
-                        );
-                        last_pressure = pressure_tokens;
-                    }
-                    Ok(ModelStreamDelta::Terminal(reason)) => {
-                        stop_reason_str = match reason {
-                            StopReason::EndTurn => String::from("EndTurn"),
-                            StopReason::ToolUse => String::from("ToolUse"),
-                            StopReason::MaxTokens => String::from("MaxTokens"),
-                            StopReason::UserAborted => String::from("UserAborted"),
-                            StopReason::Fault(s) => format!("Fault:{s}"),
-                        };
-                    }
-                    Err(e) => {
-                        last_err = Some(format!("stream_delta: {e:?}"));
-                        break;
-                    }
+                    );
+                    last_pressure = pressure_tokens;
+                }
+                Ok(ModelStreamDelta::StreamTiming {
+                    ttft_ns: t,
+                    stream_ns: s,
+                    sse_frames: f,
+                    capacity_retries: r,
+                }) => {
+                    ttft_ns = t;
+                    stream_ns = s;
+                    sse_frames = f;
+                    capacity_retries = r;
+                }
+                Ok(ModelStreamDelta::Terminal(reason)) => {
+                    stop_reason_str = match reason {
+                        StopReason::EndTurn => String::from("EndTurn"),
+                        StopReason::ToolUse => String::from("ToolUse"),
+                        StopReason::MaxTokens => String::from("MaxTokens"),
+                        StopReason::UserAborted => String::from("UserAborted"),
+                        StopReason::Fault(s) => format!("Fault:{s}"),
+                    };
+                }
+                Err(e) => {
+                    last_err = Some(format!("stream_delta: {e:?}"));
+                    break;
                 }
             }
-            (ttft_ns, stream_ns, sse_frames, capacity_retries) = stream.timing();
-            calls = tool_acc
-                .into_values()
-                .enumerate()
-                .map(|(i, mut c)| {
-                    if c.id.is_empty() {
-                        c.id = format!("call_{}_{}_{}", item.id, turn_idx, i);
-                    }
-                    c
-                })
-                .collect();
-        } else {
-            last_err = Some(String::from("missing adapter in live mode"));
-            break;
         }
+
+        let calls: Vec<ToolCallRecord> = tool_acc
+            .into_values()
+            .enumerate()
+            .map(|(i, mut c)| {
+                if c.id.is_empty() {
+                    c.id = format!("call_{}_{}_{}", item.id, turn_idx, i);
+                }
+                c
+            })
+            .collect();
 
         session_tokens.accum_assign(&turn_tokens);
         let turn_cost = pricing.cost_nusd(
@@ -1653,7 +1883,7 @@ fn run_single_task(
             break;
         }
 
-        let attempt_id = AttemptId(1);
+        let attempt_id = AttemptId((turn_idx + 1) as u32);
         if !visible.is_empty() || !reasoning.is_empty() {
             let _ = kernel_step_wrap(
                 &mut state,
@@ -1712,7 +1942,7 @@ fn run_single_task(
                     reasoning_preserved_in_payload: reasoning_preserved,
                     ..TurnClassificationInput::default()
                 });
-            let turn_obs = TurnObservation {
+            let receipt = telemetry.record_turn(&TurnObservation {
                 correlation_id: correlation_id.to_owned(),
                 run_id: run_id.to_owned(),
                 work_item_id: item.id.clone(),
@@ -1721,7 +1951,7 @@ fn run_single_task(
                 service_tier: tier_label.to_owned(),
                 turn_index: turn_idx as u32,
                 step_phase: format!("{:?}", state.phase),
-                prefix_digest: z1_hash,
+                prefix_digest: z1_prefix.prefix_hash,
                 prefix_digest_changed: false,
                 tokens: turn_tokens,
                 ttft_ns,
@@ -1735,8 +1965,7 @@ fn run_single_task(
                 stop_reason: stop_reason_str,
                 model_inefficiencies: model_ineff.clone(),
                 harness_inefficiencies: harness_ineff.clone(),
-            };
-            let receipt = telemetry.record_turn(&turn_obs);
+            });
             if receipt.dropped_backpressure {
                 harness_ineff.push(HarnessInefficiencyClass::ChannelBackpressure);
             }
@@ -1763,17 +1992,13 @@ fn run_single_task(
         }
 
         let this_turn_had_reasoning = !reasoning.is_empty();
-        messages.push(ChatMessage::Assistant {
-            content: visible.clone(),
-            reasoning_content: this_turn_had_reasoning.then_some(reasoning.clone()),
-            tool_calls: calls.clone(),
-        });
-
         let mut repeated_sigs = 0u32;
         let mut redundant_reads = 0u32;
         let mut policy_denied_count = 0u32;
         let mut schema_failed = false;
         let mut turn_execs = Vec::with_capacity(calls.len());
+        let inject_notice_in_last_tool =
+            convergence == ConvergencePolicy::ToolResultNotice && turn_idx + 2 == max_turns;
 
         for (c_idx, ((tc_id, _, _), call)) in proposed.iter().zip(calls.iter()).enumerate() {
             if !seen_tool_sigs.insert((call.name.clone(), call.arguments_json.clone())) {
@@ -1785,11 +2010,11 @@ fn run_single_task(
             let tool_t0 = Instant::now();
             let decision = gate.evaluate(ResolvedArgs {
                 tool_name: call.name.clone(),
-                call_id: call.id.clone(),
+                call_id: format!("call_{}", tc_id.0),
                 canonical_json: call.arguments_json.clone(),
             });
 
-            let (result_json, tool_ok, policy_denied, err_code) = match decision {
+            let (mut result_json, tool_ok, policy_denied, err_code) = match decision {
                 GateDecision::Denied { rule_id, reason } => {
                     policy_denied_count += 1;
                     match step(
@@ -1836,7 +2061,7 @@ fn run_single_task(
                             tool_call_id: *tc_id,
                         },
                     );
-                    let (res, ok, schema_err) = execute_grounded_or_catalog_tool(
+                    let (mut res, ok, schema_err) = execute_grounded_or_catalog_tool(
                         &call.name,
                         &args.canonical_json,
                         &item,
@@ -1845,12 +2070,14 @@ fn run_single_task(
                     if schema_err {
                         schema_failed = true;
                     }
-                    let preview: String = res.chars().take(180).collect();
+                    if inject_notice_in_last_tool && c_idx + 1 == calls.len() {
+                        append_tool_result_notice(&mut res, FINAL_TURN_NOTICE);
+                    }
                     let _ = kernel_step_wrap(
                         &mut state,
                         CoreInput::ToolResult {
                             tool_call_id: *tc_id,
-                            inline_preview: preview,
+                            inline_preview: res.clone(),
                             handle_ref: None,
                             requires_offload: false,
                             is_error: !ok,
@@ -1876,6 +2103,9 @@ fn run_single_task(
                     )
                 }
             };
+            if policy_denied && inject_notice_in_last_tool && c_idx + 1 == calls.len() {
+                append_tool_result_notice(&mut result_json, FINAL_TURN_NOTICE);
+            }
 
             let tool_ns = tool_t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             total_tool_calls += 1;
@@ -1896,15 +2126,10 @@ fn run_single_task(
             turn_execs.push(ToolExecTrace {
                 tool_name: call.name.clone(),
                 arguments_json: call.arguments_json.clone(),
-                result_json: result_json.clone(),
+                result_json,
                 ok: tool_ok,
                 policy_denied,
                 duration_ns: tool_ns,
-            });
-            messages.push(ChatMessage::Tool {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: result_json,
             });
         }
 
@@ -1935,7 +2160,7 @@ fn run_single_task(
             service_tier: tier_label.to_owned(),
             turn_index: turn_idx as u32,
             step_phase: format!("{:?}", state.phase),
-            prefix_digest: z1_hash,
+            prefix_digest: z1_prefix.prefix_hash,
             prefix_digest_changed: false,
             tokens: turn_tokens,
             ttft_ns,
@@ -1971,11 +2196,6 @@ fn run_single_task(
         });
         prior_cached_read = turn_tokens.cached_read;
         prior_reasoning_present = this_turn_had_reasoning;
-        if turn_idx + 2 == max_turns {
-            messages.push(ChatMessage::User(String::from(
-                "[System Notice: Final turn reached. Do NOT emit any tool_calls on this turn; synthesize your complete grounded audit report now citing observed `<alias>:<relative_path>` files.]",
-            )));
-        }
     }
 
     let elapsed = t_start.elapsed();
@@ -2062,93 +2282,6 @@ fn push_unique<T: Copy + PartialEq>(dst: &mut Vec<T>, src: &[T]) {
             dst.push(item);
         }
     }
-}
-
-fn synthesize_fake_turn(
-    turn_idx: usize,
-    item: &WorkItemSpec,
-    repos: &BTreeMap<String, PathBuf>,
-) -> (String, String, Vec<ToolCallRecord>) {
-    if turn_idx == 0 {
-        if let Some(alias) = item
-            .repo
-            .as_deref()
-            .filter(|a| repos.contains_key(*a))
-            .or_else(|| repos.keys().next().map(String::as_str))
-        {
-            let mut calls = vec![
-                ToolCallRecord {
-                    id: format!("fake_{}_0", item.id),
-                    name: String::from("inspect_work_item"),
-                    arguments_json: String::from("{}"),
-                },
-                ToolCallRecord {
-                    id: format!("fake_{}_1", item.id),
-                    name: String::from("list_directory"),
-                    arguments_json: format!("{{\"repo\":\"{alias}\",\"rel_path\":\".\"}}"),
-                },
-            ];
-            if let Some(seed) = item.seed_paths.first() {
-                calls.push(ToolCallRecord {
-                    id: format!("fake_{}_2", item.id),
-                    name: String::from("read_file_slice"),
-                    arguments_json: format!(
-                        "{{\"repo\":\"{alias}\",\"rel_path\":\"{seed}\",\"start_line\":1,\"end_line\":40}}"
-                    ),
-                });
-            }
-            return (
-                format!("Inspecting work item {} across repo `{alias}`.", item.id),
-                String::new(),
-                calls,
-            );
-        }
-        return (
-            format!("Calling analytical catalog tools for {}.", item.id),
-            String::new(),
-            vec![
-                ToolCallRecord {
-                    id: format!("fake_{}_0", item.id),
-                    name: String::from("lookup_invariant"),
-                    arguments_json: format!("{{\"topic\":\"{}\"}}", item.domain),
-                },
-                ToolCallRecord {
-                    id: format!("fake_{}_1", item.id),
-                    name: String::from("calc_budget_or_scale"),
-                    arguments_json: String::from(
-                        "{\"series\":5000,\"bytes_per_item\":2048,\"qps\":500,\"latency_ms\":20}",
-                    ),
-                },
-                ToolCallRecord {
-                    id: format!("fake_{}_2", item.id),
-                    name: String::from("record_finding"),
-                    arguments_json: String::from(
-                        "{\"invariant\":\"bounded\",\"failure_mode\":\"unbounded\",\"mitigation\":\"clamp\"}",
-                    ),
-                },
-            ],
-        );
-    }
-
-    let citation_text = if let (Some(alias), Some(seed)) = (
-        item.repo
-            .as_deref()
-            .filter(|a| repos.contains_key(*a))
-            .or_else(|| repos.keys().next().map(String::as_str)),
-        item.seed_paths.first(),
-    ) {
-        format!(" Verified evidence at `{alias}:{seed}`.")
-    } else {
-        String::new()
-    };
-    (
-        format!("Synthesizing final audit response for {}.", item.id),
-        format!(
-            "[llm-fake] completed {} ({}).{}",
-            item.id, item.domain, citation_text
-        ),
-        Vec::new(),
-    )
 }
 
 fn serialize_outcome_jsonl(o: &TaskExecutionOutcome) -> String {
@@ -2311,11 +2444,16 @@ fn write_optional_report(dir: &Path, o: &TaskExecutionOutcome) {
 }
 
 /// Executes concurrent multi-turn `hexcore farm` sessions through `kernel::step`,
-/// `PolicyGate`, and `TelemetryPort`.
-pub fn run_farm(
+/// `project_context`, `PolicyGate`, and `ModelStreamPort`.
+pub fn run_farm<P, F>(
     cfg: FarmRunConfig,
+    adapter_factory: F,
     telemetry: Arc<dyn TelemetryPort>,
-) -> Result<FarmSummary, String> {
+) -> Result<FarmSummary, String>
+where
+    P: ModelStreamPort<Err = ModelStreamError>,
+    F: Fn(&WorkItemSpec) -> Result<P, String> + Send + Sync,
+{
     let t_suite = Instant::now();
     let out_path = Path::new(&cfg.out_path);
     if let Some(parent) = out_path.parent()
@@ -2354,110 +2492,107 @@ pub fn run_farm(
         .unwrap_or_default()
         .as_secs();
 
-    let provider_label = cfg.adapter_template.base_url.clone();
-    let model_label = cfg.adapter_template.model.clone();
-    let tier_label = cfg
-        .adapter_template
-        .service_tier
-        .wire_value()
-        .unwrap_or("standard")
-        .to_owned();
-
-    let adapter = if cfg.llm_fake {
-        None
+    let dialect = if cfg.llm_fake {
+        ModelDialect::generic_openai()
     } else {
-        Some(Arc::new(
-            OpenAiCompatAdapter::new(cfg.adapter_template)
-                .map_err(|e| format!("adapter init failed: {e:?}"))?,
-        ))
+        ModelDialect::resolve_for_model(&cfg.model_id)
     };
+    let convergence = cfg
+        .convergence_override
+        .unwrap_or(dialect.convergence_policy);
 
+    let factory = Arc::new(adapter_factory);
     let workers = cfg.concurrency.max(1).min(count.max(1));
     let results = Arc::new(Mutex::new(Vec::<TaskExecutionOutcome>::with_capacity(
         count,
     )));
-    let mut handles = Vec::with_capacity(workers);
+    let provider_label = cfg.provider_label.clone();
+    let model_label = cfg.model_id.clone();
+    let tier_label = cfg.service_tier_label.clone();
+    let max_turns = cfg.max_turns;
+    let max_output_tokens = cfg.max_output_tokens;
+    let pricing = cfg.pricing;
 
-    for _ in 0..workers {
-        let items = Arc::clone(&items);
-        let next_idx = Arc::clone(&next_idx);
-        let spent_nusd = Arc::clone(&spent_nusd);
-        let out_file = Arc::clone(&out_file);
-        let results = Arc::clone(&results);
-        let adapter = adapter.clone();
-        let repos = Arc::clone(&repos);
-        let reports_dir = reports_dir.clone();
-        let telemetry = Arc::clone(&telemetry);
-        let max_turns = cfg.max_turns;
-        let pricing = cfg.pricing;
-        let llm_fake = cfg.llm_fake;
-        let provider_label = provider_label.clone();
-        let model_label = model_label.clone();
-        let tier_label = tier_label.clone();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let items = Arc::clone(&items);
+            let next_idx = Arc::clone(&next_idx);
+            let spent_nusd = Arc::clone(&spent_nusd);
+            let out_file = Arc::clone(&out_file);
+            let results = Arc::clone(&results);
+            let repos = Arc::clone(&repos);
+            let reports_dir = reports_dir.clone();
+            let telemetry = Arc::clone(&telemetry);
+            let factory = Arc::clone(&factory);
+            let provider_label = provider_label.clone();
+            let model_label = model_label.clone();
+            let tier_label = tier_label.clone();
 
-        handles.push(std::thread::spawn(move || {
-            loop {
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= items.len() {
-                    break;
-                }
-                let item = items[idx].clone();
-                let correlation_id = format!("corr-{batch_ts}-{}", item.id);
-                let run_id = format!("hexcore-farm-{batch_ts}-{}", item.id);
-                let outcome = run_single_task(
-                    adapter.as_deref(),
-                    item,
-                    (idx + 1) as u64,
-                    &correlation_id,
-                    &run_id,
-                    max_turns,
-                    pricing,
-                    &spent_nusd,
-                    limit_nusd,
-                    &repos,
-                    &*telemetry,
-                    &provider_label,
-                    &model_label,
-                    &tier_label,
-                    llm_fake,
-                );
+            scope.spawn(move || {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    let item = items[idx].clone();
+                    let correlation_id = format!("corr-{batch_ts}-{}", item.id);
+                    let run_id = format!("hexcore-farm-{batch_ts}-{}", item.id);
+                    let outcome = match factory(&item) {
+                        Ok(mut port) => run_single_task(
+                            &mut port,
+                            item,
+                            (idx + 1) as u64,
+                            &correlation_id,
+                            &run_id,
+                            max_turns,
+                            max_output_tokens,
+                            dialect,
+                            convergence,
+                            pricing,
+                            &spent_nusd,
+                            limit_nusd,
+                            &repos,
+                            &*telemetry,
+                            &provider_label,
+                            &model_label,
+                            &tier_label,
+                        ),
+                        Err(err) => failed_outcome(item, &correlation_id, &run_id, err, 0),
+                    };
 
-                if let Some(dir) = &reports_dir {
-                    write_optional_report(dir, &outcome);
+                    if let Some(dir) = &reports_dir {
+                        write_optional_report(dir, &outcome);
+                    }
+                    let jsonl = serialize_outcome_jsonl(&outcome);
+                    if let Ok(mut f) = out_file.lock() {
+                        let _ = writeln!(f, "{jsonl}");
+                        let _ = f.flush();
+                    }
+                    eprintln!(
+                        "[{:02}/{}] {} ({}) status={} turns={} tools={} in={} cached={} out={} reas={} cite={}/{} cost=${:.5} ({}ms)",
+                        idx + 1,
+                        items.len(),
+                        outcome.item.id,
+                        outcome.item.domain,
+                        outcome.status,
+                        outcome.turns,
+                        outcome.tool_calls,
+                        outcome.tokens.billed_input,
+                        outcome.tokens.cached_read,
+                        outcome.tokens.billed_output,
+                        outcome.tokens.reasoning_tokens,
+                        outcome.verified_citations,
+                        outcome.invalid_citations,
+                        outcome.cost_nusd as f64 / 1_000_000_000.0,
+                        outcome.wall_ms
+                    );
+                    if let Ok(mut guard) = results.lock() {
+                        guard.push(outcome);
+                    }
                 }
-                let jsonl = serialize_outcome_jsonl(&outcome);
-                if let Ok(mut f) = out_file.lock() {
-                    let _ = writeln!(f, "{jsonl}");
-                    let _ = f.flush();
-                }
-                eprintln!(
-                    "[{:02}/{}] {} ({}) status={} turns={} tools={} in={} cached={} out={} reas={} cite={}/{} cost=${:.5} ({}ms)",
-                    idx + 1,
-                    items.len(),
-                    outcome.item.id,
-                    outcome.item.domain,
-                    outcome.status,
-                    outcome.turns,
-                    outcome.tool_calls,
-                    outcome.tokens.billed_input,
-                    outcome.tokens.cached_read,
-                    outcome.tokens.billed_output,
-                    outcome.tokens.reasoning_tokens,
-                    outcome.verified_citations,
-                    outcome.invalid_citations,
-                    outcome.cost_nusd as f64 / 1_000_000_000.0,
-                    outcome.wall_ms
-                );
-                if let Ok(mut guard) = results.lock() {
-                    guard.push(outcome);
-                }
-            }
-        }));
-    }
-
-    for h in handles {
-        let _ = h.join();
-    }
+            });
+        }
+    });
 
     let telemetry_accepted = telemetry.flush().unwrap_or(0);
 
@@ -2515,12 +2650,68 @@ pub fn run_farm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use telemetry_fabrico11y::InMemoryTelemetrySink;
+    use hexcore_ports::model::StratifiedPrompt;
+    use hexcore_ports::telemetry::CustodyReceipt;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct TestTelemetry {
+        turns: Mutex<Vec<TurnObservation>>,
+        tools: Mutex<Vec<ToolObservation>>,
+        sessions: Mutex<Vec<SessionObservation>>,
+    }
+
+    impl TelemetryPort for TestTelemetry {
+        fn record_turn(&self, obs: &TurnObservation) -> CustodyReceipt {
+            self.turns.lock().unwrap().push(obs.clone());
+            CustodyReceipt {
+                accepted: true,
+                sequence_id: 1,
+                ..CustodyReceipt::default()
+            }
+        }
+        fn record_tool(&self, obs: &ToolObservation) -> CustodyReceipt {
+            self.tools.lock().unwrap().push(obs.clone());
+            CustodyReceipt {
+                accepted: true,
+                sequence_id: 1,
+                ..CustodyReceipt::default()
+            }
+        }
+        fn record_session(&self, obs: &SessionObservation) -> CustodyReceipt {
+            self.sessions.lock().unwrap().push(obs.clone());
+            CustodyReceipt {
+                accepted: true,
+                sequence_id: 1,
+                ..CustodyReceipt::default()
+            }
+        }
+        fn flush(&self) -> Result<u64, String> {
+            Ok(6)
+        }
+    }
+
+    struct ScriptedPort {
+        steps: VecDeque<Vec<ModelStreamDelta>>,
+        observed_prompts: Arc<Mutex<Vec<StratifiedPrompt>>>,
+    }
+
+    impl ModelStreamPort for ScriptedPort {
+        type Err = ModelStreamError;
+        type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelStreamError>>;
+
+        fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
+            self.observed_prompts.lock().unwrap().push(prompt.clone());
+            let deltas = self.steps.pop_front().unwrap_or_default();
+            let res: Vec<_> = deltas.into_iter().map(Ok).collect();
+            Ok(res.into_iter())
+        }
+    }
 
     #[test]
     fn catalog_contains_fifty_unique_tasks_across_five_domains() {
         assert_eq!(FARM_TASKS.len(), 50);
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
         let mut domains: BTreeMap<&str, usize> = BTreeMap::new();
         for t in FARM_TASKS {
             assert!(ids.insert(t.id), "duplicate task id {}", t.id);
@@ -2533,33 +2724,37 @@ mod tests {
     }
 
     #[test]
-    fn offline_fake_farm_routes_manifest_grounded_tools_and_telemetry() {
-        let base = std::env::temp_dir().join(format!("hexcore-farm-test-{}", std::process::id()));
+    fn single_brain_runtime_routes_ledger_projection_batch_tools_and_telemetry() {
+        let base = std::env::temp_dir().join(format!("hexcore-rt-farm-{}", std::process::id()));
         let repo_dir = base.join("sample_repo");
         let src_dir = repo_dir.join("crates");
         let reports_dir = base.join("reports");
-        fs::create_dir_all(&src_dir).expect("mkdir src");
-        fs::write(
-            src_dir.join("lib.rs"),
-            "pub fn telemetry_ok() -> bool { true }\n",
-        )
-        .expect("write sample file");
+        fs::create_dir_all(&src_dir).expect("mkdir");
+        fs::write(src_dir.join("a.rs"), "pub fn alpha() {}\n").expect("write a");
+        fs::write(src_dir.join("b.rs"), "pub fn beta() {}\n").expect("write b");
 
         let manifest_path = base.join("manifest.jsonl");
-        let manifest_line = concat!(
-            "{\"id\":\"AUDIT-1\",\"domain\":\"epic_audit\",\"source_ref\":\"Sample#1\",",
-            "\"repo\":\"sample\",\"prompt\":\"Audit sample crate telemetry_ok\",",
-            "\"seed_paths\":[\"crates/lib.rs\"]}\n"
-        );
-        fs::write(&manifest_path, manifest_line).expect("write manifest");
+        fs::write(
+            &manifest_path,
+            concat!(
+                "{\"id\":\"AUDIT-1\",\"domain\":\"epic_audit\",\"source_ref\":\"Sample#1\",",
+                "\"repo\":\"sample\",\"prompt\":\"Audit alpha and beta\",",
+                "\"seed_paths\":[\"crates/a.rs\",\"crates/b.rs\"]}\n"
+            ),
+        )
+        .expect("manifest");
 
         let out_path = base.join("out.jsonl");
-        let sink = Arc::new(InMemoryTelemetrySink::new());
+        let telemetry = Arc::new(TestTelemetry::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let obs_clone = Arc::clone(&observed);
+
         let cfg = FarmRunConfig {
-            adapter_template: OpenAiCompatConfig::from_preset(
-                llm_openai_compat::ProviderPreset::Local,
-                None,
-            ),
+            model_id: String::from("nemotron-lightning-3p5"),
+            provider_label: String::from("fake"),
+            service_tier_label: String::from("standard"),
+            max_output_tokens: 0,
+            convergence_override: Some(ConvergencePolicy::ToolResultNotice),
             out_path: out_path.to_string_lossy().into_owned(),
             manifest: Some(manifest_path.to_string_lossy().into_owned()),
             repos: vec![(
@@ -2569,35 +2764,103 @@ mod tests {
             reports_dir: Some(reports_dir.to_string_lossy().into_owned()),
             limit: 10,
             concurrency: 1,
-            max_turns: 4,
+            max_turns: 2,
             budget_usd: 1.00,
             pricing: PricingSchedule::nemotron_3_5_lightning(),
-            llm_fake: true,
+            llm_fake: false,
         };
-        let summary = run_farm(cfg, sink.clone()).expect("grounded fake farm");
+
+        let summary = run_farm(
+            cfg,
+            move |_item| {
+                let t0 = vec![
+                    ModelStreamDelta::ReasoningDelta(String::from("batch reading a.rs and b.rs")),
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("c1"),
+                        tool_name: String::from("read_files_batch"),
+                        json_args_fragment: String::from(
+                            "{\"requests\":[{\"repo\":\"sample\",\"rel_path\":\"crates/a.rs\"},{\"repo\":\"sample\",\"rel_path\":\"crates/b.rs\"}]}",
+                        ),
+                    },
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 200,
+                        cached_input_tokens: 0,
+                        output_tokens: 40,
+                        reasoning_tokens: 20,
+                        pressure_tokens: 240,
+                    },
+                    ModelStreamDelta::StreamTiming {
+                        ttft_ns: 5_000_000,
+                        stream_ns: 9_000_000,
+                        sse_frames: 3,
+                        capacity_retries: 0,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ];
+                let t1 = vec![
+                    ModelStreamDelta::ReasoningDelta(String::from("synthesizing findings")),
+                    ModelStreamDelta::VisibleTextDelta(String::from(
+                        "Verified sample:crates/a.rs and sample:crates/b.rs.",
+                    )),
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 450,
+                        cached_input_tokens: 400,
+                        output_tokens: 60,
+                        reasoning_tokens: 15,
+                        pressure_tokens: 510,
+                    },
+                    ModelStreamDelta::StreamTiming {
+                        ttft_ns: 4_000_000,
+                        stream_ns: 8_000_000,
+                        sse_frames: 4,
+                        capacity_retries: 0,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ];
+                Ok(ScriptedPort {
+                    steps: VecDeque::from([t0, t1]),
+                    observed_prompts: Arc::clone(&obs_clone),
+                })
+            },
+            telemetry.clone(),
+        )
+        .expect("single-brain farm");
+
         assert_eq!(summary.completed, 1);
-        assert_eq!(summary.failed, 0);
         assert_eq!(summary.total_turns, 2);
-        assert_eq!(summary.total_tool_calls, 3);
-        assert_eq!(summary.verified_citations, 1);
+        assert_eq!(summary.total_tool_calls, 1);
+        assert_eq!(summary.verified_citations, 2);
         assert_eq!(summary.invalid_citations, 0);
-        assert_eq!(sink.turns().len(), 2);
-        assert_eq!(sink.tools().len(), 3);
-        assert_eq!(sink.sessions().len(), 1);
-        assert!(reports_dir.join("AUDIT-1.md").exists());
+        assert_eq!(telemetry.turns.lock().unwrap().len(), 2);
+        assert_eq!(telemetry.tools.lock().unwrap().len(), 1);
+        assert_eq!(telemetry.sessions.lock().unwrap().len(), 1);
 
-        let jsonl = fs::read_to_string(&out_path).expect("read jsonl");
-        assert!(jsonl.contains("\"reasoning_content\""));
-        assert!(jsonl.contains("\"conserved\":true"));
+        // Verify Turn 1 prompt projected directly from ledger with reasoning + batch notice inside Tool role (zero User turn!).
+        let prompts = observed.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        let t1_view = prompts[1].structured.as_ref().expect("structured view");
+        assert_eq!(t1_view.messages.len(), 4);
+        assert!(matches!(
+            &t1_view.messages[2],
+            ProjectedMessage::Assistant { reasoning_content: Some(rc), .. } if rc.contains("batch reading")
+        ));
+        assert!(matches!(
+            &t1_view.messages[3],
+            ProjectedMessage::Tool { name, content, .. }
+                if name == "read_files_batch" && content.contains("harness_notice") && content.contains("alpha")
+        ));
 
-        // PolicyGate must deny directory traversal outside --repo confinement.
+        // Verify PolicyGate blocks traversal inside read_files_batch.
         let mut repos_map = BTreeMap::new();
         repos_map.insert(String::from("sample"), fs::canonicalize(&repo_dir).unwrap());
         let mut gate = build_policy_gate(&repos_map);
         let denied = gate.evaluate(ResolvedArgs {
-            tool_name: String::from("read_file_slice"),
+            tool_name: String::from("read_files_batch"),
             call_id: String::from("bad"),
-            canonical_json: String::from("{\"repo\":\"sample\",\"rel_path\":\"../etc/passwd\"}"),
+            canonical_json: String::from(
+                "{\"requests\":[{\"repo\":\"sample\",\"rel_path\":\"../etc/passwd\"}]}",
+            ),
         });
         assert!(matches!(denied, GateDecision::Denied { .. }));
 

@@ -8,11 +8,14 @@
 use core::alloc::Allocator;
 
 use hexcore_kernel::context::{
-    CompactionNode, DerivedTurnEntry, StratifiedContext, TokenBudgetConfig, TokenMeterState,
-    WatermarkDecision, evaluate_watermark,
+    CompactionNode, DerivedTurnEntry, ModelDialect, ProjectedReasoning, StratifiedContext,
+    TokenBudgetConfig, TokenMeterState, ToolOutputView, WatermarkDecision, evaluate_watermark,
 };
 
-use crate::model::{ModelStreamDelta, StratifiedPrompt};
+use crate::model::{
+    ModelStreamDelta, ProjectedMessage, StratifiedPrompt, StructuredPromptView, ToolCallRecord,
+    ToolChoiceMode, ToolSpec,
+};
 
 /// Driven port implemented by cache-preserving or auxiliary-model compaction adapters.
 pub trait CompactionPort {
@@ -37,14 +40,136 @@ pub fn to_wire_prompt<A: Allocator>(
     attempt_id: u64,
 ) -> StratifiedPrompt {
     let parts = ctx.encode_wire_parts(max_output_tokens, attempt_id);
-    StratifiedPrompt {
-        zone1_immutable_prefix: parts.zone1_immutable_prefix,
-        zone2_event_surface: parts.zone2_event_surface,
-        cache_breakpoint_id: parts.cache_breakpoint_id,
-        zone3_volatile_tail: parts.zone3_volatile_tail,
-        max_output_tokens: parts.max_output_tokens,
-        attempt_id: parts.attempt_id,
+    StratifiedPrompt::flat(
+        parts.zone1_immutable_prefix,
+        parts.zone2_event_surface,
+        parts.cache_breakpoint_id,
+        parts.zone3_volatile_tail,
+        parts.max_output_tokens,
+        parts.attempt_id,
+    )
+}
+
+/// Projects a kernel [`StratifiedContext`] into a full multi-turn structured
+/// [`StratifiedPrompt`] while honoring dialect constraints on mid-turn user messages (`O(B + T log T)`).
+#[must_use]
+pub fn to_structured_wire_prompt<A: Allocator>(
+    ctx: &StratifiedContext<A>,
+    mut tools: Vec<ToolSpec>,
+    tool_choice: ToolChoiceMode,
+    dialect: ModelDialect,
+    session_affinity_key: Option<String>,
+    max_output_tokens: u32,
+    attempt_id: u64,
+) -> StratifiedPrompt {
+    let mut base = to_wire_prompt(ctx, max_output_tokens, attempt_id);
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut messages = Vec::with_capacity(ctx.zone2_entries.len() + 2);
+    let mut sys = ctx.zone1.system_identity.clone();
+    if !ctx.zone1.cascaded_rules_utf8.is_empty() {
+        if !sys.is_empty() {
+            sys.push_str("\n\n");
+        }
+        sys.push_str(&ctx.zone1.cascaded_rules_utf8);
     }
+    if !sys.is_empty() {
+        messages.push(ProjectedMessage::System(sys));
+    }
+
+    for entry in &ctx.zone2_entries {
+        match entry {
+            DerivedTurnEntry::CompactionSummary {
+                epoch,
+                covered_through_seq,
+                summary_utf8,
+                ..
+            } => {
+                messages.push(ProjectedMessage::System(format!(
+                    "[Compaction Summary epoch={epoch} seq<={covered_through_seq}]\n{summary_utf8}"
+                )));
+            }
+            DerivedTurnEntry::UserMessage { text, .. } => {
+                messages.push(ProjectedMessage::User(text.clone()));
+            }
+            DerivedTurnEntry::AssistantStep {
+                reasoning,
+                visible_text,
+                tool_calls,
+                ..
+            } => {
+                let reasoning_content = match reasoning {
+                    ProjectedReasoning::Verbatim { text, .. } if !text.is_empty() => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                };
+                let mapped_calls = tool_calls
+                    .iter()
+                    .map(|tc| ToolCallRecord {
+                        id: format!("call_{}", tc.id.0),
+                        name: tc.name.clone(),
+                        arguments_json: tc.arguments_json.clone(),
+                    })
+                    .collect();
+                messages.push(ProjectedMessage::Assistant {
+                    content: visible_text.clone(),
+                    reasoning_content,
+                    tool_calls: mapped_calls,
+                });
+            }
+            DerivedTurnEntry::ToolResult {
+                call_id,
+                tool_name,
+                view,
+                ..
+            } => {
+                let content = match view {
+                    ToolOutputView::Inline { utf8 } => utf8.clone(),
+                    ToolOutputView::HandlePreview {
+                        handle_id,
+                        head_utf8,
+                        total_bytes,
+                        ..
+                    } => format!("[handle:{handle_id} total_bytes={total_bytes}]\n{head_utf8}"),
+                    ToolOutputView::SpillPreview {
+                        spill_key,
+                        head_utf8,
+                        total_bytes,
+                        ..
+                    } => format!("[{spill_key} total_bytes={total_bytes}]\n{head_utf8}"),
+                };
+                messages.push(ProjectedMessage::Tool {
+                    tool_call_id: format!("call_{}", call_id.0),
+                    name: tool_name.clone(),
+                    content,
+                });
+            }
+        }
+    }
+
+    if !ctx.zone3.steering_feedback.is_empty() {
+        let joined = ctx.zone3.steering_feedback.join("\n");
+        if dialect.is_mid_turn_user_injection_safe() {
+            messages.push(ProjectedMessage::User(joined));
+        } else if let Some(ProjectedMessage::Tool { content, .. }) = messages.last_mut() {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&joined);
+        } else {
+            messages.push(ProjectedMessage::User(joined));
+        }
+    }
+
+    base.dialect = dialect;
+    base.session_affinity_key = session_affinity_key;
+    base.structured = Some(StructuredPromptView {
+        tools,
+        tool_choice,
+        messages,
+    });
+    base
 }
 
 /// Anchors [`TokenMeterState`] directly from [`ModelStreamDelta::UsageTelemetry`]
@@ -202,6 +327,158 @@ mod tests {
             .summarize_span(Some("prev"), &ctx.zone2_entries, 200)
             .expect("infallible");
         assert_eq!(node.summary_utf8, "prev:folded(1)");
+
+        guard.commit(&mut lease).expect("commit lease");
+    }
+
+    #[test]
+    fn structured_projection_preserves_reasoning_and_routes_folding_steering_into_tool() {
+        let work_item = WorkItemId(10);
+        let mut ledger = SessionLedger::new(work_item);
+        let mut lease = LeaseState::new(work_item);
+        let guard = lease.claim_lease(WorkerId(1), 0).expect("lease");
+
+        for (seq, turn_id, kind) in [
+            (
+                0,
+                None,
+                SessionEvent::SessionHeader {
+                    work_item_id: work_item,
+                    schema_version: 1,
+                },
+            ),
+            (
+                1,
+                Some(TurnId(1)),
+                SessionEvent::UserMessage {
+                    content: "Inspect repo".into(),
+                },
+            ),
+            (
+                2,
+                Some(TurnId(1)),
+                SessionEvent::AssistantMessage {
+                    visible_text: String::new(),
+                    reasoning_content: Some("Need to list root first".into()),
+                    interrupted: false,
+                },
+            ),
+            (
+                3,
+                Some(TurnId(1)),
+                SessionEvent::ToolCallProposed {
+                    tool_call_id: hexcore_kernel::ledger::ToolCallId(7),
+                    tool_name: "list_directory".into(),
+                    concrete_args_json: "{\"repo\":\"hexcore\"}".into(),
+                },
+            ),
+            (
+                4,
+                Some(TurnId(1)),
+                SessionEvent::ToolCallSettled {
+                    tool_call_id: hexcore_kernel::ledger::ToolCallId(7),
+                    inline_preview: "{\"ok\":true}".into(),
+                    handle_ref: None,
+                    is_error: false,
+                },
+            ),
+        ] {
+            ledger
+                .append_with_proof(
+                    SessionEventRecord {
+                        id: EventId(seq + 1),
+                        parent_id: if seq == 0 { None } else { Some(EventId(seq)) },
+                        seq,
+                        turn_id,
+                        step_id: Some(hexcore_kernel::ledger::StepId(1)),
+                        composite_id: None,
+                        visibility: if seq == 0 {
+                            EventVisibility::AuditOnly
+                        } else {
+                            EventVisibility::Surface
+                        },
+                        kind,
+                    },
+                    guard.proof(),
+                )
+                .expect("append");
+        }
+
+        let zone1 = SessionPrefix::new(
+            "auditor".into(),
+            "readonly".into(),
+            &[],
+            RuleOverflowPolicy::Reject,
+            vec![],
+            vec![],
+        )
+        .expect("zone1");
+        let tail = VolatileTail {
+            steering_feedback: vec![String::from("[Final turn: synthesize report]")],
+            ..VolatileTail::default()
+        };
+        let ctx = project_context(
+            &ledger,
+            &zone1,
+            Some(TurnId(1)),
+            TurnStatus::Active,
+            tail,
+            &ProjectionConfig::default(),
+        )
+        .expect("project");
+
+        // Folding dialect (Nemotron) must attach steering to the Tool result rather than emitting User.
+        let nemotron = ModelDialect::resolve_for_model("nemotron-lightning-3p5");
+        let wire_nem = to_structured_wire_prompt(
+            &ctx,
+            vec![
+                ToolSpec {
+                    name: "zeta".into(),
+                    description: String::new(),
+                    parameters_json: "{}".into(),
+                },
+                ToolSpec {
+                    name: "alpha".into(),
+                    description: String::new(),
+                    parameters_json: "{}".into(),
+                },
+            ],
+            ToolChoiceMode::Auto,
+            nemotron,
+            Some("run-1".into()),
+            0,
+            1,
+        );
+        let view_nem = wire_nem.structured.as_ref().expect("structured");
+        assert_eq!(view_nem.tools[0].name, "alpha");
+        assert_eq!(view_nem.messages.len(), 4);
+        assert!(matches!(
+            &view_nem.messages[2],
+            ProjectedMessage::Assistant {
+                reasoning_content: Some(r),
+                tool_calls,
+                ..
+            } if r == "Need to list root first" && tool_calls.len() == 1 && tool_calls[0].id == "call_7"
+        ));
+        assert!(matches!(
+            &view_nem.messages[3],
+            ProjectedMessage::Tool {
+                tool_call_id,
+                name,
+                content,
+            } if tool_call_id == "call_7" && name == "list_directory" && content.contains("[Final turn: synthesize report]")
+        ));
+
+        // Non-folding dialect (Claude) emits steering as trailing User role cleanly.
+        let claude = ModelDialect::resolve_for_model("claude-sonnet-4-6");
+        let wire_claude =
+            to_structured_wire_prompt(&ctx, vec![], ToolChoiceMode::None, claude, None, 0, 1);
+        let view_claude = wire_claude.structured.as_ref().expect("structured");
+        assert_eq!(view_claude.messages.len(), 5);
+        assert!(matches!(
+            &view_claude.messages[4],
+            ProjectedMessage::User(_)
+        ));
 
         guard.commit(&mut lease).expect("commit lease");
     }

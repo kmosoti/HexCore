@@ -26,8 +26,10 @@ use std::time::{Duration, Instant};
 
 use hexcore_ports::containment::SecretLeaseMaterial;
 use hexcore_ports::model::{
-    ModelStreamDelta, ModelStreamError, ModelStreamPort, StopReason, StratifiedPrompt,
+    ModelDialect, ModelStreamDelta, ModelStreamError, ModelStreamPort, ProjectedMessage,
+    ReasoningWireMode, StopReason, StratifiedPrompt, StructuredPromptView,
 };
+pub use hexcore_ports::model::{ToolCallRecord, ToolChoiceMode, ToolSpec};
 
 use crate::json::{Json, push_json_str};
 
@@ -160,40 +162,6 @@ pub struct ModelInfo {
     pub id: String,
     pub owned_by: Option<String>,
     pub context_length: Option<u64>,
-}
-
-/// OpenAI function-tool schema passed in the `tools` request array.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    /// Raw JSON Schema object string for `function.parameters`.
-    pub parameters_json: String,
-}
-
-/// Completed assistant tool call attached to an assistant conversation turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolCallRecord {
-    pub id: String,
-    pub name: String,
-    pub arguments_json: String,
-}
-
-/// Multi-turn conversation message for OpenAI-compatible tool-calling loops.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChatMessage {
-    System(String),
-    User(String),
-    Assistant {
-        content: String,
-        reasoning_content: Option<String>,
-        tool_calls: Vec<ToolCallRecord>,
-    },
-    Tool {
-        tool_call_id: String,
-        name: String,
-        content: String,
-    },
 }
 
 /// Default local OpenAI-compatible base URL (`vLLM` / `llama.cpp` / `Ollama`).
@@ -425,12 +393,16 @@ impl OpenAiCompatAdapter {
         &self,
         endpoint: &str,
         payload: &str,
+        session_affinity: Option<&str>,
     ) -> Result<OpenAiSseStream, ModelStreamError> {
         let mut req = self
             .agent
             .post(endpoint)
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream");
+        if let Some(affinity) = session_affinity {
+            req = req.header("x-session-affinity", affinity);
+        }
         if let Some(secret) = &self.config.api_key {
             let header_val = std::str::from_utf8(&secret.raw_value).map_err(|_| {
                 ModelStreamError::CredentialBoundaryViolation(String::from(
@@ -440,6 +412,7 @@ impl OpenAiCompatAdapter {
             req = req.header(&secret.header_name, header_val);
         }
 
+        let dispatch_instant = Instant::now();
         let response =
             req.send(payload.as_bytes())
                 .map_err(|err| ModelStreamError::ProviderFault {
@@ -470,13 +443,14 @@ impl OpenAiCompatAdapter {
         }
 
         let reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
-        Ok(OpenAiSseStream::new(reader))
+        Ok(OpenAiSseStream::with_dispatch(reader, dispatch_instant))
     }
 
     fn send_with_retry<F>(
         &self,
         endpoint: &str,
         attempt_seed: u64,
+        session_affinity: Option<&str>,
         build_payload: F,
     ) -> Result<OpenAiSseStream, ModelStreamError>
     where
@@ -488,7 +462,7 @@ impl OpenAiCompatAdapter {
 
         loop {
             let payload = build_payload(active_tier);
-            match self.send_payload_once(endpoint, &payload) {
+            match self.send_payload_once(endpoint, &payload, session_affinity) {
                 Ok(mut stream) => {
                     stream.capacity_retries = attempt;
                     return Ok(stream);
@@ -508,7 +482,8 @@ impl OpenAiCompatAdapter {
                     {
                         active_tier = ServiceTier::Standard;
                         let fallback_payload = build_payload(active_tier);
-                        let mut stream = self.send_payload_once(endpoint, &fallback_payload)?;
+                        let mut stream =
+                            self.send_payload_once(endpoint, &fallback_payload, session_affinity)?;
                         stream.capacity_retries = attempt;
                         return Ok(stream);
                     }
@@ -517,22 +492,6 @@ impl OpenAiCompatAdapter {
                 Err(other) => return Err(other),
             }
         }
-    }
-
-    /// Streams a multi-turn conversation with OpenAI function-calling `tools`
-    /// through the same TLS, credential-boundary, and `429`/`503` retry layer.
-    pub fn stream_conversation(
-        &self,
-        messages: &[ChatMessage],
-        tools: &[ToolSpec],
-        max_output_tokens: u32,
-        attempt_id: u64,
-    ) -> Result<OpenAiSseStream, ModelStreamError> {
-        let (endpoint, _) =
-            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
-        self.send_with_retry(&endpoint, attempt_id, |tier| {
-            build_conversation_payload(&self.config.model, messages, tools, max_output_tokens, tier)
-        })
     }
 }
 
@@ -544,8 +503,23 @@ impl ModelStreamPort for OpenAiCompatAdapter {
         let (endpoint, _) =
             normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
         self.enforce_prefix_immutability(prompt)?;
-        self.send_with_retry(&endpoint, prompt.attempt_id, |tier| {
-            build_chat_completions_payload(&self.config.model, prompt, tier)
+        let affinity = if prompt.dialect.require_sticky_session_affinity {
+            prompt.session_affinity_key.as_deref()
+        } else {
+            None
+        };
+        self.send_with_retry(&endpoint, prompt.attempt_id, affinity, |tier| {
+            if let Some(view) = &prompt.structured {
+                build_structured_payload(
+                    &self.config.model,
+                    view,
+                    &prompt.dialect,
+                    prompt.max_output_tokens,
+                    tier,
+                )
+            } else {
+                build_chat_completions_payload(&self.config.model, prompt, tier)
+            }
         })
     }
 }
@@ -567,7 +541,7 @@ pub struct OpenAiSseStream {
 }
 
 impl OpenAiSseStream {
-    fn new(reader: Box<dyn Read + Send>) -> Self {
+    fn with_dispatch(reader: Box<dyn Read + Send>, dispatch_instant: Instant) -> Self {
         Self {
             reader: BufReader::new(reader),
             pending: VecDeque::new(),
@@ -575,7 +549,7 @@ impl OpenAiSseStream {
             partial_visible_bytes: 0,
             pending_stop: None,
             finished: false,
-            dispatch_instant: Instant::now(),
+            dispatch_instant,
             ttft_ns: None,
             stream_ns: 0,
             sse_frames: 0,
@@ -608,6 +582,12 @@ impl OpenAiSseStream {
         }
         if trimmed == "[DONE]" {
             self.stream_ns = self.elapsed_ns();
+            self.pending.push_back(ModelStreamDelta::StreamTiming {
+                ttft_ns: self.ttft_ns.unwrap_or(self.stream_ns),
+                stream_ns: self.stream_ns,
+                sse_frames: self.sse_frames,
+                capacity_retries: self.capacity_retries,
+            });
             let reason = self.pending_stop.take().unwrap_or(StopReason::EndTurn);
             self.pending.push_back(ModelStreamDelta::Terminal(reason));
             self.finished = true;
@@ -919,10 +899,10 @@ pub fn push_json_escaped(out: &mut String, s: &str) {
     push_json_str(out, s);
 }
 
-fn build_conversation_payload(
+fn build_structured_payload(
     model: &str,
-    messages: &[ChatMessage],
-    tools: &[ToolSpec],
+    view: &StructuredPromptView,
+    dialect: &ModelDialect,
     max_output_tokens: u32,
     service_tier: ServiceTier,
 ) -> String {
@@ -938,9 +918,9 @@ fn build_conversation_payload(
         out.push_str(",\"max_tokens\":");
         out.push_str(&max_output_tokens.to_string());
     }
-    if !tools.is_empty() {
+    if !view.tools.is_empty() {
         out.push_str(",\"tools\":[");
-        for (i, tool) in tools.iter().enumerate() {
+        for (i, tool) in view.tools.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -952,39 +932,52 @@ fn build_conversation_payload(
             out.push_str(&tool.parameters_json);
             out.push_str("}}");
         }
-        out.push_str("],\"tool_choice\":\"auto\"");
+        let choice_wire = match view.tool_choice {
+            ToolChoiceMode::Auto => "auto",
+            ToolChoiceMode::None => "none",
+        };
+        out.push_str("],\"tool_choice\":");
+        push_json_str(&mut out, choice_wire);
     }
     out.push_str(",\"messages\":[");
-    for (i, msg) in messages.iter().enumerate() {
+    for (i, msg) in view.messages.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         match msg {
-            ChatMessage::System(s) => {
-                out.push_str("{\"role\":\"system\",\"content\":");
+            ProjectedMessage::System(s) => {
+                out.push_str("{\"role\":");
+                push_json_str(&mut out, dialect.system_role_name);
+                out.push_str(",\"content\":");
                 push_json_str(&mut out, s);
                 out.push('}');
             }
-            ChatMessage::User(u) => {
+            ProjectedMessage::User(u) => {
                 out.push_str("{\"role\":\"user\",\"content\":");
                 push_json_str(&mut out, u);
                 out.push('}');
             }
-            ChatMessage::Assistant {
+            ProjectedMessage::Assistant {
                 content,
                 reasoning_content,
                 tool_calls,
             } => {
                 out.push_str("{\"role\":\"assistant\",\"content\":");
-                if content.is_empty() && !tool_calls.is_empty() {
-                    out.push_str("null");
-                } else {
-                    push_json_str(&mut out, content);
+                match (dialect.reasoning_wire_mode, reasoning_content) {
+                    (ReasoningWireMode::InlineThinkTags, Some(rc)) if !rc.is_empty() => {
+                        let wrapped = format!("<think>\n{rc}\n</think>\n{content}");
+                        push_json_str(&mut out, &wrapped);
+                    }
+                    _ if content.is_empty() && !tool_calls.is_empty() => out.push_str("null"),
+                    _ => push_json_str(&mut out, content),
                 }
-                if let Some(rc) = reasoning_content
+                if let (ReasoningWireMode::SeparateField(field), Some(rc)) =
+                    (dialect.reasoning_wire_mode, reasoning_content)
                     && !rc.is_empty()
                 {
-                    out.push_str(",\"reasoning_content\":");
+                    out.push(',');
+                    push_json_str(&mut out, field);
+                    out.push(':');
                     push_json_str(&mut out, rc);
                 }
                 if !tool_calls.is_empty() {
@@ -1005,7 +998,7 @@ fn build_conversation_payload(
                 }
                 out.push('}');
             }
-            ChatMessage::Tool {
+            ProjectedMessage::Tool {
                 tool_call_id,
                 name,
                 content,
@@ -1115,14 +1108,7 @@ mod tests {
     }
 
     fn sample_prompt(z1: &[u8], z2: &[u8], z3: &[u8]) -> StratifiedPrompt {
-        StratifiedPrompt {
-            zone1_immutable_prefix: z1.to_vec(),
-            zone2_event_surface: z2.to_vec(),
-            cache_breakpoint_id: 1,
-            zone3_volatile_tail: z3.to_vec(),
-            max_output_tokens: 256,
-            attempt_id: 1,
-        }
+        StratifiedPrompt::flat(z1.to_vec(), z2.to_vec(), 1, z3.to_vec(), 256, 1)
     }
 
     #[test]
@@ -1156,9 +1142,10 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .expect("all deltas ok");
 
+        assert_eq!(deltas.len(), 7);
         assert_eq!(
-            deltas,
-            vec![
+            &deltas[..5],
+            &[
                 ModelStreamDelta::ReasoningDelta(String::from("think ")),
                 ModelStreamDelta::VisibleTextDelta(String::from("Hello ")),
                 ModelStreamDelta::VisibleTextDelta(String::from("Fireworks!")),
@@ -1175,9 +1162,10 @@ mod tests {
                     reasoning_tokens: 10,
                     pressure_tokens: 125,
                 },
-                ModelStreamDelta::Terminal(StopReason::ToolUse),
             ]
         );
+        assert!(matches!(deltas[5], ModelStreamDelta::StreamTiming { .. }));
+        assert_eq!(deltas[6], ModelStreamDelta::Terminal(StopReason::ToolUse));
 
         let raw_req = handle.join().expect("server thread");
         assert!(raw_req.contains("POST /v1/chat/completions HTTP/1.1"));
@@ -1418,11 +1406,11 @@ mod tests {
     }
 
     #[test]
-    fn conversation_payload_preserves_reasoning_content_and_sse_timing_records_frames() {
+    fn structured_port_preserves_reasoning_dialect_affinity_and_pre_send_ttft() {
         let msgs = vec![
-            ChatMessage::System(String::from("sys")),
-            ChatMessage::User(String::from("audit")),
-            ChatMessage::Assistant {
+            ProjectedMessage::System(String::from("sys")),
+            ProjectedMessage::User(String::from("audit")),
+            ProjectedMessage::Assistant {
                 content: String::new(),
                 reasoning_content: Some(String::from("checking tool first")),
                 tool_calls: vec![ToolCallRecord {
@@ -1431,14 +1419,30 @@ mod tests {
                     arguments_json: String::from("{\"path\":\"lib.rs\"}"),
                 }],
             },
-            ChatMessage::Tool {
+            ProjectedMessage::Tool {
                 tool_call_id: String::from("call_1"),
                 name: String::from("read_file_slice"),
                 content: String::from("fn ok() {}"),
             },
         ];
-        let payload = build_conversation_payload("m", &msgs, &[], 512, ServiceTier::Standard);
+        let view = StructuredPromptView {
+            tools: vec![ToolSpec {
+                name: String::from("read_file_slice"),
+                description: String::from("read"),
+                parameters_json: String::from("{}"),
+            }],
+            tool_choice: ToolChoiceMode::None,
+            messages: msgs,
+        };
+        let payload = build_structured_payload(
+            "gpt-5-codex",
+            &view,
+            &ModelDialect::resolve_for_model("nemotron-lightning"),
+            512,
+            ServiceTier::Standard,
+        );
         assert!(payload.contains("\"reasoning_content\":\"checking tool first\""));
+        assert!(payload.contains("\"tool_choice\":\"none\""));
 
         let ok_sse = concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
@@ -1450,10 +1454,27 @@ mod tests {
         let err_429 =
             "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
                 .to_owned();
-        let (url, h) = spawn_seq_server(vec![err_429, ok_sse]);
-        let adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
-            base_url: url,
-            model: String::from("m"),
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let h = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for resp in [err_429, ok_sse] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let req = read_http_request(&mut stream);
+                captured.push(req);
+                if captured.len() == 2 {
+                    thread::sleep(Duration::from_millis(6));
+                }
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            captured
+        });
+
+        let mut adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: String::from("nemotron-lightning"),
             api_key: None,
             service_tier: ServiceTier::Standard,
             retry_policy: RetryPolicy {
@@ -1465,17 +1486,39 @@ mod tests {
             timeout_secs: 5,
         })
         .expect("adapter");
-        let mut stream = adapter
-            .stream_conversation(&msgs, &[], 512, 1)
-            .expect("stream");
+        let mut prompt = sample_prompt(b"sys", b"z2", b"");
+        prompt.dialect = ModelDialect::resolve_for_model("nemotron-lightning");
+        prompt.session_affinity_key = Some(String::from("sess-affinity-42"));
+        prompt.structured = Some(view);
+
+        let mut stream = adapter.stream(&prompt).expect("stream");
         let deltas: Vec<_> = (&mut stream)
             .collect::<Result<Vec<_>, _>>()
             .expect("deltas");
-        assert!(deltas.len() >= 3);
-        let (ttft_ns, stream_ns, sse_frames, capacity_retries) = stream.timing();
+        let timing = deltas.iter().find_map(|d| match d {
+            ModelStreamDelta::StreamTiming {
+                ttft_ns,
+                stream_ns,
+                sse_frames,
+                capacity_retries,
+            } => Some((*ttft_ns, *stream_ns, *sse_frames, *capacity_retries)),
+            _ => None,
+        });
+        let (ttft_ns, stream_ns, sse_frames, capacity_retries) =
+            timing.expect("StreamTiming delta");
+        assert!(
+            ttft_ns >= 4_000_000,
+            "pre-send dispatch anchor must include HTTP TTFB ({ttft_ns}ns)"
+        );
         assert!(stream_ns >= ttft_ns);
         assert_eq!(sse_frames, 2);
         assert_eq!(capacity_retries, 1);
-        let _ = h.join();
+
+        let reqs = h.join().expect("reqs");
+        assert!(
+            reqs[1]
+                .to_ascii_lowercase()
+                .contains("x-session-affinity: sess-affinity-42")
+        );
     }
 }
