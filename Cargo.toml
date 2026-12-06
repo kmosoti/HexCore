@@ -8,6 +8,7 @@ members = [
     "crates/hexcore-cli",
     "adapters/llm-fake",
     "adapters/llm-openai-compat",
+    "adapters/telemetry-fabrico11y",
     "xtask",
 ]
 
@@ -26,6 +27,7 @@ hexcore-ports = { path = "crates/hexcore-ports" }
 hexcore-runtime = { path = "crates/hexcore-runtime" }
 llm-fake = { path = "adapters/llm-fake" }
 llm-openai-compat = { path = "adapters/llm-openai-compat" }
+telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
 
 [profile.release]
 lto = "fat"

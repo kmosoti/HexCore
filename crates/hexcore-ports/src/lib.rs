@@ -13,6 +13,7 @@ pub mod intervention;
 pub mod model;
 pub mod seam;
 pub mod surface;
+pub mod telemetry;
 pub mod topology;
 pub mod verification;
 
