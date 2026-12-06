@@ -1,0 +1,59 @@
+# Ambient-effect deny list for `hexcore-kernel`.
+# Scoped to `crates/hexcore-kernel` so outer adapters, supervisor, and xtask
+# retain explicit I/O authority outside the Sans-I/O kernel.
+
+disallowed-types = [
+    # Clocks
+    { path = "std::time::Instant", reason = "hexcore-kernel must not read ambient clocks; inject time via CoreInput" },
+    { path = "std::time::SystemTime", reason = "hexcore-kernel must not read ambient wall clocks; inject time via CoreInput" },
+    # Filesystem
+    { path = "std::fs::File", reason = "hexcore-kernel must not access the filesystem; emit EffectCommand instead" },
+    { path = "std::fs::OpenOptions", reason = "hexcore-kernel must not access the filesystem; emit EffectCommand instead" },
+    # Sockets / Network
+    { path = "std::net::TcpStream", reason = "hexcore-kernel must not open sockets; emit EffectCommand instead" },
+    { path = "std::net::TcpListener", reason = "hexcore-kernel must not bind sockets; emit EffectCommand instead" },
+    { path = "std::net::UdpSocket", reason = "hexcore-kernel must not open UDP sockets; emit EffectCommand instead" },
+    # Processes
+    { path = "std::process::Command", reason = "hexcore-kernel must not spawn processes; emit EffectCommand instead" },
+    # Randomness / Hash randomization
+    { path = "std::collections::hash_map::RandomState", reason = "hexcore-kernel must remain deterministic without OS entropy" },
+    # Standard I/O handles
+    { path = "std::io::Stdout", reason = "hexcore-kernel must not write directly to stdout" },
+    { path = "std::io::Stderr", reason = "hexcore-kernel must not write directly to stderr" },
+    { path = "std::io::Stdin", reason = "hexcore-kernel must not read directly from stdin" },
+]
+
+disallowed-methods = [
+    # Clocks
+    { path = "std::time::Instant::now", reason = "hexcore-kernel must not read ambient clocks" },
+    { path = "std::time::SystemTime::now", reason = "hexcore-kernel must not read ambient wall clocks" },
+    # Filesystem
+    { path = "std::fs::read", reason = "hexcore-kernel must not read files directly" },
+    { path = "std::fs::read_to_string", reason = "hexcore-kernel must not read files directly" },
+    { path = "std::fs::write", reason = "hexcore-kernel must not write files directly" },
+    { path = "std::fs::metadata", reason = "hexcore-kernel must not inspect filesystem metadata directly" },
+    { path = "std::fs::read_dir", reason = "hexcore-kernel must not traverse directories directly" },
+    { path = "std::fs::create_dir", reason = "hexcore-kernel must not mutate filesystem directly" },
+    { path = "std::fs::create_dir_all", reason = "hexcore-kernel must not mutate filesystem directly" },
+    { path = "std::fs::remove_file", reason = "hexcore-kernel must not mutate filesystem directly" },
+    { path = "std::fs::remove_dir_all", reason = "hexcore-kernel must not mutate filesystem directly" },
+    # Processes & threads
+    { path = "std::process::exit", reason = "hexcore-kernel must not terminate the host process" },
+    { path = "std::process::abort", reason = "hexcore-kernel must not abort the host process" },
+    { path = "std::thread::spawn", reason = "hexcore-kernel must remain single-threaded and deterministic" },
+    { path = "std::thread::sleep", reason = "hexcore-kernel must not block or sleep" },
+    # Environment variables & process ambient state
+    { path = "std::env::var", reason = "hexcore-kernel must not read ambient environment variables or credentials" },
+    { path = "std::env::var_os", reason = "hexcore-kernel must not read ambient environment variables or credentials" },
+    { path = "std::env::vars", reason = "hexcore-kernel must not enumerate environment variables" },
+    { path = "std::env::vars_os", reason = "hexcore-kernel must not enumerate environment variables" },
+    { path = "std::env::current_dir", reason = "hexcore-kernel must not query ambient working directory" },
+    { path = "std::env::current_exe", reason = "hexcore-kernel must not query host binary path" },
+    { path = "std::env::temp_dir", reason = "hexcore-kernel must not query ambient temp directory" },
+    { path = "std::env::args", reason = "hexcore-kernel must not read CLI arguments directly" },
+    { path = "std::env::args_os", reason = "hexcore-kernel must not read CLI arguments directly" },
+    # Standard I/O handles
+    { path = "std::io::stdout", reason = "hexcore-kernel must not access stdout" },
+    { path = "std::io::stderr", reason = "hexcore-kernel must not access stderr" },
+    { path = "std::io::stdin", reason = "hexcore-kernel must not access stdin" },
+]

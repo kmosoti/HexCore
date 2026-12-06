@@ -20,8 +20,8 @@ flowchart TD
 | Epic | Phase | Target Ring / Layer | Objective |
 | :--- | :--- | :--- | :--- |
 | **[Epic #1](https://github.com/kmosoti/HexCore/issues/1)** | `phase:0-initiate` | Workspace & Governance | Establish Rust `1.100.1` crate topology, ambient-effect deny list, `cargo xtask arch`, and logo workshop ratification. |
-| **[Epic #5](https://github.com/kmosoti/HexCore/issues/5)** | `phase:1-core` | `hexcore-core`, `hexcore-ports` | Define `WorkItem -> Turn -> Step -> Attempt`, branchable `SessionEvent` tree, nine-phase step machine, lease fencing, and SQ/EQ ports. |
-| **[Epic #10](https://github.com/kmosoti/HexCore/issues/10)** | `phase:2-context` | `hexcore-core`, `hexcore-ports` | Define Three-Zone Stratified Context Assembly, Dual-Horizon Reasoning Hygiene, and provider-anchored Token Meter compaction. |
+| **[Epic #5](https://github.com/kmosoti/HexCore/issues/5)** | `phase:1-core` | `hexcore-kernel`, `hexcore-ports` | Define `WorkItem -> Turn -> Step -> Attempt`, branchable `SessionEvent` tree, nine-phase step machine, lease fencing, and SQ/EQ ports. |
+| **[Epic #10](https://github.com/kmosoti/HexCore/issues/10)** | `phase:2-context` | `hexcore-kernel`, `hexcore-ports` | Define Three-Zone Stratified Context Assembly, Dual-Horizon Reasoning Hygiene, and provider-anchored Token Meter compaction. |
 | **[Epic #14](https://github.com/kmosoti/HexCore/issues/14)** | `phase:3-seams` | `hexcore-ports`, Adapters | Define Cordis-style Tripartite Seams (`!` and `DropGuard`), precedence interventions, custom-`Allocator` Handle Arena, and deferred MCP/Knowledge Graph ports. |
 | **[Epic #19](https://github.com/kmosoti/HexCore/issues/19)** | `phase:4-containment` | Supervisor & Sandbox | Define zero-syscall WASM script sandbox with runtime-value gating, Split-Trust Supervisor egress proxy, and OS kernel confinement. |
 | **[Epic #23](https://github.com/kmosoti/HexCore/issues/23)** | `phase:5-topologies` | Topology Adapters & Auditors | Define opt-in topologies (Single-Thread through Teamwork) with Git worktree isolation and `floor(log2(b))` anti-mocking gates. |
@@ -33,25 +33,25 @@ flowchart TD
 | Issue | Title | Target Boundary | Exit Evidence |
 | :--- | :--- | :--- | :--- |
 | [#2](https://github.com/kmosoti/HexCore/issues/2) | Define Rust `1.100.1` workspace crate topology, dependency laws, and Cargo supply-chain hardening | Workspace root, `Cargo.toml` | Approved crate dependency matrix and `min-publish-age` / unused-dep lint configuration. |
-| [#3](https://github.com/kmosoti/HexCore/issues/3) | Establish ambient-effect deny list for `hexcore-core` and `cargo xtask arch` conformance checker | `hexcore-core`, `xtask` | Negative fixture crate demonstrating build failure on disallowed I/O paths plus `cargo xtask arch` spec. |
+| [#3](https://github.com/kmosoti/HexCore/issues/3) | Establish ambient-effect deny list for `hexcore-kernel` and `cargo xtask arch` conformance checker | `hexcore-kernel`, `xtask` | Negative fixture crate demonstrating build failure on disallowed I/O paths plus `cargo xtask arch` spec. |
 | [#4](https://github.com/kmosoti/HexCore/issues/4) | Workshop and ratify preliminary HexCore logo, visual identity, and repository metadata | `assets/logo/`, `.github/` | Ratified preliminary mark selected from Concepts A, B, and C or refined SVG lockup. |
 
 ### Epic #5: Pure Sans-I/O Core: Event-Sourced Tree Ledger and Lease-Fenced Step Machine
 
 | Issue | Title | Target Boundary | Exit Evidence |
 | :--- | :--- | :--- | :--- |
-| [#6](https://github.com/kmosoti/HexCore/issues/6) | Specify `WorkItem -> Turn -> Step -> Attempt` domain model and branchable `SessionEvent` tree ledger | `hexcore-core` | Schema invariants for parent-ID branching, surface vs. non-surface events, and fork seed boundaries. |
-| [#7](https://github.com/kmosoti/HexCore/issues/7) | Specify canonical 9-phase Sans-I/O Step state machine and deterministic replay contract | `hexcore-core` | Exact `CoreInput`, `CoreState`, `EffectCommand` transition table and replay determinism invariants. |
-| [#8](https://github.com/kmosoti/HexCore/issues/8) | Specify idempotency keys, single-writer lease fencing, parked-turn checkpoints, and `ActiveLeaseProof` ZST | `hexcore-core` | Compile-time ZST proof signature and crash-recovery rules refusing blind re-execution of mutating calls. |
+| [#6](https://github.com/kmosoti/HexCore/issues/6) | Specify `WorkItem -> Turn -> Step -> Attempt` domain model and branchable `SessionEvent` tree ledger | `hexcore-kernel` | Schema invariants for parent-ID branching, surface vs. non-surface events, and fork seed boundaries. |
+| [#7](https://github.com/kmosoti/HexCore/issues/7) | Specify canonical 9-phase Sans-I/O Step state machine and deterministic replay contract | `hexcore-kernel` | Exact `CoreInput`, `CoreState`, `EffectCommand` transition table and replay determinism invariants. |
+| [#8](https://github.com/kmosoti/HexCore/issues/8) | Specify idempotency keys, single-writer lease fencing, parked-turn checkpoints, and `ActiveLeaseProof` ZST | `hexcore-kernel` | Compile-time ZST proof signature and crash-recovery rules refusing blind re-execution of mutating calls. |
 | [#9](https://github.com/kmosoti/HexCore/issues/9) | Specify Submission/Event bounded queue ports, Steering vs. Follow-up inbox rules, and snapshot-delta resync | `hexcore-ports` | Port trait signatures covering backpressure, mid-tool Steer cancellation, and monotonic sequence resync. |
 
 ### Epic #10: Stratified Context Physics, Dual-Horizon Reasoning Hygiene, and Token Metering
 
 | Issue | Title | Target Boundary | Exit Evidence |
 | :--- | :--- | :--- | :--- |
-| [#11](https://github.com/kmosoti/HexCore/issues/11) | Specify Three-Zone Stratified Context Assembly and monotonic prefix-cache invariants | `hexcore-core` | Exact Zone 1/2/3 projection layout, `<= 32 KiB` rule cap, and cache-marker placement rules. |
-| [#12](https://github.com/kmosoti/HexCore/issues/12) | Specify Dual-Horizon Reasoning Hygiene (intra-turn `reasoning_content` passback vs. turn-sealed folding) | `hexcore-core` | Projection tests verifying verbatim intra-turn passback and post-seal exclusion from active windows. |
-| [#13](https://github.com/kmosoti/HexCore/issues/13) | Specify provider-anchored Token Meter, dual-watermark compaction (80-85% async / 90% clamp), and rollover | `hexcore-core`, `hexcore-ports` | Shadow-pricing formula, lease-locked in-place summary update rules, and fail-closed budget clamp spec. |
+| [#11](https://github.com/kmosoti/HexCore/issues/11) | Specify Three-Zone Stratified Context Assembly and monotonic prefix-cache invariants | `hexcore-kernel` | Exact Zone 1/2/3 projection layout, `<= 32 KiB` rule cap, and cache-marker placement rules. |
+| [#12](https://github.com/kmosoti/HexCore/issues/12) | Specify Dual-Horizon Reasoning Hygiene (intra-turn `reasoning_content` passback vs. turn-sealed folding) | `hexcore-kernel` | Projection tests verifying verbatim intra-turn passback and post-seal exclusion from active windows. |
+| [#13](https://github.com/kmosoti/HexCore/issues/13) | Specify provider-anchored Token Meter, dual-watermark compaction (80-85% async / 90% clamp), and rollover | `hexcore-kernel`, `hexcore-ports` | Shadow-pricing formula, lease-locked in-place summary update rules, and fail-closed budget clamp spec. |
 
 ### Epic #14: Tripartite Capability Seams, Precedence Interventions, and Bounded Handle Arenas
 

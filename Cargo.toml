@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hexcore-kernel",
+    "crates/hexcore-ports",
+    "crates/hexcore-runtime",
+    "crates/hexcore-cli",
+    "xtask",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.dependencies]
+hexcore-kernel = { path = "crates/hexcore-kernel" }
+hexcore-ports = { path = "crates/hexcore-ports" }
+hexcore-runtime = { path = "crates/hexcore-runtime" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

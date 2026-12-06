@@ -18,11 +18,11 @@ HexCore explicitly excludes built-in prompt templates, hardcoded subagent hierar
 In a Sans-I/O design, the domain core performs zero input or output. It never touches the filesystem, network sockets, system clocks, environment variables, pseudo-random generators, standard output, or asynchronous executors. Instead, an outer imperative driver feeds immutable `CoreInput` values into a synchronous state transition and executes the returned `EffectCommand` list on the core's behalf:
 
 ```text
-Driver / Adapter  --[ CoreInput ]-->  hexcore-core::step(&mut CoreState, CoreInput)
+Driver / Adapter  --[ CoreInput ]-->  hexcore-kernel::step(&mut CoreState, CoreInput)
 Driver / Adapter  <--[ StepOutcome + Vec<EffectCommand> ]--
 ```
 
-Enforcing effect closure inside `hexcore-core` buys three structural properties for an agentic harness:
+Enforcing effect closure inside `hexcore-kernel` buys three structural properties for an agentic harness:
 
 - **Deterministic replay without token re-billing.** Every state change derives solely from the sequence of `SessionEvent` records and `CoreInput` messages. Replaying a crash log reconstructs identical context projections and pending tool claims without calling an upstream language model again.
 - **Zero-cost in-process verification.** Property tests and fuzzers can drive thousands of mid-stream cancellations, lease expirations, steering interruptions, and compaction boundary transitions in microseconds with simulated clocks and deterministic faults.
@@ -30,11 +30,11 @@ Enforcing effect closure inside `hexcore-core` buys three structural properties 
 
 ### Failure Condition for Effect Leakage
 
-Any direct or transitive dependency from `hexcore-core` onto `std::fs`, `std::net`, `std::process`, `std::time::SystemTime`, `std::time::Instant`, `std::env`, or an async runtime crate (`tokio`, `async-std`, `smol`) breaks effect closure. Workspace continuous integration (`cargo xtask arch`) must fail the build via two complementary checks: a crate-graph analyzer verifying zero forbidden crate edges, and a Clippy disallowed-path policy applied to `hexcore-core` with seeded violation fixtures proving the lint actually fires.
+Any direct or transitive dependency from `hexcore-kernel` onto `std::fs`, `std::net`, `std::process`, `std::time::SystemTime`, `std::time::Instant`, `std::env`, or an async runtime crate (`tokio`, `async-std`, `smol`) breaks effect closure. Workspace continuous integration (`cargo xtask arch`) must fail the build via two complementary checks: a crate-graph analyzer verifying zero forbidden crate edges, and a Clippy disallowed-path policy applied to `hexcore-kernel` with seeded violation fixtures proving the lint actually fires.
 
 ## Hexagonal Topology and Crate Dependency Graph
 
-All Rust dependencies point strictly inward toward `hexcore-core`. Outer rings know inner traits and domain types; inner rings never import or name outer adapters.
+All Rust dependencies point strictly inward toward `hexcore-kernel`. Outer rings know inner traits and domain types; inner rings never import or name outer adapters.
 
 ```mermaid
 flowchart LR
@@ -50,18 +50,18 @@ flowchart LR
     sup --> ports
     topo --> ports
 
-    ports --> core["hexcore-core (Pure Sans-I/O Kernel)"]
+    ports --> core["hexcore-kernel (Pure Sans-I/O Kernel)"]
 ```
 
 ### Concentric Crate Boundaries
 
-- **Pure Core (`hexcore-core`).** Compiles with `#![no_std]` plus `alloc` (or strict effect-free `std` subset without ambient I/O), `#![forbid(unsafe_code)]`, and zero workspace dependencies. Owns the `WorkItem -> Turn -> Step -> Attempt` hierarchy, the branchable `SessionEvent` tree ledger, the nine-phase step state machine, the Three-Zone Stratified Context projector, Dual-Horizon Reasoning Hygiene, the provider-anchored Token Meter, the intervention precedence lattice (`Deny > Confirm > Guide > Transform > Proceed`), and zero-sized type (ZST) proof definitions (`ActiveLeaseProof`, `RuntimeGatedProof`, `SandboxConfinedProof`).
-- **Ports and Tripartite Seams (`hexcore-ports`).** Depends only on `hexcore-core`. Defines driving ports (`SubmissionPort`, `EventStreamPort`) and driven ports (`ModelStreamPort`, `LedgerStorePort`, `ArenaSpillPort`, `PolicyGatePort`, `ScriptSandboxPort`, `OsSandboxPort`, `MemoryGraphPort`, `OrchestrationTopologyPort`). Implements Cordis-style Tripartite Seams linking each *Service Definition* trait, *Service Provider* adapter, and *Model-Facing Consumer* descriptor through reversible registration handles.
+- **Pure Core (`hexcore-kernel`).** Compiles with `#![no_std]` plus `alloc` (or strict effect-free `std` subset without ambient I/O), `#![forbid(unsafe_code)]`, and zero workspace dependencies. Owns the `WorkItem -> Turn -> Step -> Attempt` hierarchy, the branchable `SessionEvent` tree ledger, the nine-phase step state machine, the Three-Zone Stratified Context projector, Dual-Horizon Reasoning Hygiene, the provider-anchored Token Meter, the intervention precedence lattice (`Deny > Confirm > Guide > Transform > Proceed`), and zero-sized type (ZST) proof definitions (`ActiveLeaseProof`, `RuntimeGatedProof`, `SandboxConfinedProof`).
+- **Ports and Tripartite Seams (`hexcore-ports`).** Depends only on `hexcore-kernel`. Defines driving ports (`SubmissionPort`, `EventStreamPort`) and driven ports (`ModelStreamPort`, `LedgerStorePort`, `ArenaSpillPort`, `PolicyGatePort`, `ScriptSandboxPort`, `OsSandboxPort`, `MemoryGraphPort`, `OrchestrationTopologyPort`). Implements Cordis-style Tripartite Seams linking each *Service Definition* trait, *Service Provider* adapter, and *Model-Facing Consumer* descriptor through reversible registration handles.
 - **Driving Adapters (Surfaces).** Translate interactive terminal UIs, IDE JSON-RPC servers, MCP servers, Swarm inboxes, and headless CI runners into typed `Submission` requests while consuming `Event` streams with explicit backpressure and snapshot-delta resynchronization.
 - **Driven Adapters (Persistence and Arenas).** Implement append-only JSONL or SQLite event stores, the Pass-by-Reference Host Handle Arena backed by Rust `1.100.x` custom `Allocator` quotas, and the private session-hashed Spill store for bulky payloads exceeding the ~1,500-token inline threshold.
 - **Driven Adapters (Policy, Script Sandbox, and Split-Trust Supervisor).** Run declarative policy evaluators (such as Cedar identity rules and Dogwood temporal rate checks), the zero-syscall WASM script sandbox (combining Pi `1.0` QuickJS-WASM and Strands Monty isolation), OS kernel confinement (Bubblewrap, Landlock, and `seccomp-bpf` on Linux; Seatbelt on macOS; restricted tokens on Windows), anonymous OS pipes, and the out-of-sandbox Layer 7 (L7) egress credential-substitution proxy.
 - **Driven Adapters (Opt-In Topologies and Verification).** Implement single-thread execution, shared-context Planner/Executor splits, public-board Swarm coordination, and milestone-rotated Teamwork campaigns with Git worktree isolation and adversarial anti-mocking gates.
-- **Composition Root (`hexcore-runtime`).** Wires concrete adapters to ports inside a single link-time-optimized (LTO) binary, executes pre-main OS sandbox re-execution where required, and runs the asynchronous event driver around the synchronous `hexcore-core` state machine.
+- **Composition Root (`hexcore-runtime`).** Wires concrete adapters to ports inside a single link-time-optimized (LTO) binary, executes pre-main OS sandbox re-execution where required, and runs the asynchronous event driver around the synchronous `hexcore-kernel` state machine.
 
 ## Canonical Nine-Phase Sans-I/O Execution Lifecycle
 
@@ -71,7 +71,7 @@ Every discrete `Step` advances through nine deterministic phases. The pure core 
 sequenceDiagram
     participant Surface as Surface Adapter
     participant Driver as Runtime Driver
-    participant Core as hexcore-core
+    participant Core as hexcore-kernel
     participant Ledger as Ledger & Arena Adapter
     participant Gate as Intervention Gate
     participant Exec as Supervisor / Sandbox
@@ -121,7 +121,7 @@ HexCore resolves five recurring conflicts observed across existing agent harness
 
 ### 1. Core Minimalism vs. Plugin Modularity
 
-Embedding opinionated planners, subagent graphs, and large tool catalogs in the kernel wastes context and couples unrelated lifecycles. Hardcoding compaction, session storage, or sandbox backends forces forks when workflows change. HexCore keeps `hexcore-core` an immutable queue spine communicating over bounded Submission and Event ports, while placing every replaceable capability behind Cordis-style **Tripartite Seams** (*Service Definition*, *Service Provider*, *Model-Facing Consumer*) whose registrations return tracked `DropGuard` handles for deterministic LIFO teardown.
+Embedding opinionated planners, subagent graphs, and large tool catalogs in the kernel wastes context and couples unrelated lifecycles. Hardcoding compaction, session storage, or sandbox backends forces forks when workflows change. HexCore keeps `hexcore-kernel` an immutable queue spine communicating over bounded Submission and Event ports, while placing every replaceable capability behind Cordis-style **Tripartite Seams** (*Service Definition*, *Service Provider*, *Model-Facing Consumer*) whose registrations return tracked `DropGuard` handles for deterministic LIFO teardown.
 
 ### 2. Pass-by-Reference Code-as-Action vs. Zero-Trust Isolation
 
@@ -249,7 +249,7 @@ No WASM script bridge or MCP adapter can call `spawn_confined` without first obt
 
 Architecture claims in HexCore remain provisional until backed by reproducible repository evidence using a five-state vocabulary (`passed`, `failed`, `not_run`, `skipped`, `inconclusive`) in which `not_run` is never silently treated as `passed`:
 
-- **Dependency and Effect Closure Gate (`cargo xtask arch`).** Parses `cargo metadata` to assert inward-only crate edges and compiles `hexcore-core` under the ambient-effect Clippy deny list, paired with a negative fixture crate proving disallowed I/O paths trigger build failures.
-- **Deterministic Replay Property Suite.** Feeds recorded `SessionEvent` logs and adversarial `Steer` / crash fault schedules into `hexcore-core::step`, verifying identical output states and idempotent `request_id` deduplication.
+- **Dependency and Effect Closure Gate (`cargo xtask arch`).** Parses `cargo metadata` to assert inward-only crate edges and compiles `hexcore-kernel` under the ambient-effect Clippy deny list, paired with a negative fixture crate proving disallowed I/O paths trigger build failures.
+- **Deterministic Replay Property Suite.** Feeds recorded `SessionEvent` logs and adversarial `Steer` / crash fault schedules into `hexcore-kernel::step`, verifying identical output states and idempotent `request_id` deduplication.
 - **Containment Boundary Fixtures.** Exercises dynamic path concatenation inside the WASM sandbox to verify runtime-value denial, tests secret-directory read denial inside the OS sandbox, and verifies zero raw credentials exist in sandbox process environments.
 - **Milestone Delivery Traceability.** Implementation phases, Epics, and sequenced issues are tracked in [02-delivery-sequence.md](02-delivery-sequence.md).
