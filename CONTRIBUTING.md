@@ -2,13 +2,19 @@
 
 HexCore uses colocated Jujutsu (`jj`) over Git, targets Rust `1.100.1` (`rust-toolchain.toml`), and licenses all contributions under the [Apache License, Version 2.0](LICENSE).
 
-## Version Control Workflow
+## Branching and Release-Candidate Workflow
 
-HexCore maintains a colocated Jujutsu and Git repository on `main`. Use `jj --no-pager` for automated and scriptable commands:
+HexCore protects `main` as an immutable history of verified releases and promotes changes through three tiers:
+
+1. **Feature development (`feature/*` or `fix/*` -> `develop`).** Rapid feature iteration and experimental testing land on `develop`. Force-pushes and branch deletion are blocked on `develop` so history stays intact, while lightweight direct integration keeps iteration fast.
+2. **Release candidates (`develop` -> `release/vX.Y-rc.N`).** When a milestone or release slice stabilizes, branch `release/vX.Y-rc.N` from `develop`, tag pre-releases as `vX.Y.Z-rc.N`, and run full verification evidence. Release branches require passing `ci` checks and `@kmosoti` code-owner approval.
+3. **Formalization (`release/vX.Y-rc.N` -> `main`).** Promote verified release candidates into `main` via pull request requiring linear history, resolved conversations, passing `ci`, and `@kmosoti` approval, then publish an immutable `vX.Y.Z` tag.
+
+Use `jj --no-pager` for automated and scriptable commands:
 
 ```bash
 jj --no-pager status
-jj --no-pager new main -m "scope: concise change description"
+jj --no-pager new develop -m "scope: concise change description"
 jj --no-pager git push --bookmark <feature-bookmark>
 ```
 
@@ -18,8 +24,8 @@ Keep commits scoped to a single architectural boundary or specification delivera
 
 Contributions must preserve two foundational invariants:
 
-1. **Inward dependency direction**: `hexcore-core` has zero I/O dependencies and zero workspace dependencies on ports or adapters. Adapters depend on `hexcore-ports`; only the composition root wires adapters together.
-2. **Effect closure in the core**: State transitions in `hexcore-core` accept inputs and return deterministic `EffectCommand` values without touching clocks, filesystems, sockets, environment variables, randomness, or async executors.
+1. **Inward dependency direction.** Pure inner crates (`hexcore-kernel`, `hexcore-core` in M0 docs prior to `#2`) have zero I/O dependencies and zero workspace dependencies on ports or adapters. Adapters depend on `hexcore-ports`; only the composition root wires adapters together.
+2. **Effect closure in the kernel.** State transitions inside the Sans-I/O kernel accept inputs and return deterministic `EffectCommand` values without touching clocks, filesystems, sockets, environment variables, randomness, or async executors.
 
 ## Documentation and Evidence Standards
 
