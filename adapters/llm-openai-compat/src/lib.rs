@@ -159,6 +159,7 @@ impl RetryPolicy {
 pub struct ModelInfo {
     pub id: String,
     pub owned_by: Option<String>,
+    pub context_length: Option<u64>,
 }
 
 /// Default local OpenAI-compatible base URL (`vLLM` / `llama.cpp` / `Ollama`).
@@ -371,9 +372,14 @@ impl OpenAiCompatAdapter {
                     .field("owned_by")
                     .and_then(Json::as_str)
                     .map(str::to_owned);
+                let context_length = entry
+                    .field("context_length")
+                    .or_else(|| entry.field("max_model_len"))
+                    .and_then(Json::as_u64);
                 models.push(ModelInfo {
                     id: id.to_owned(),
                     owned_by,
+                    context_length,
                 });
             }
         }
@@ -782,8 +788,11 @@ fn build_chat_completions_payload(
         out.push_str(",\"service_tier\":");
         push_json_str(&mut out, tier);
     }
-    out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":");
-    out.push_str(&prompt.max_output_tokens.to_string());
+    out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+    if prompt.max_output_tokens > 0 {
+        out.push_str(",\"max_tokens\":");
+        out.push_str(&prompt.max_output_tokens.to_string());
+    }
     out.push_str(",\"messages\":[");
     let mut need_comma = false;
     if !z1.is_empty() {

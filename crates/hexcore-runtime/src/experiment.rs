@@ -473,7 +473,7 @@ where
             zone1,
             &zone2_buf,
             b"turn=1",
-            64,
+            0,
         )?;
 
         zone2_buf.extend_from_slice(b"\nAssistant: ");
@@ -489,14 +489,20 @@ where
             zone1,
             &zone2_buf,
             b"turn=2",
-            64,
+            0,
         )?;
 
         zone2_buf.extend_from_slice(b"\nAssistant: ");
         zone2_buf.extend_from_slice(t2.visible.trim().as_bytes());
 
         if t1.visible.trim().is_empty() || t2.visible.trim().is_empty() {
-            return Err(String::from("received empty visible response in S1"));
+            return Err(format!(
+                "received empty visible response in S1 (t1_stop={:?} t1_reas={}B, t2_stop={:?} t2_reas={}B)",
+                t1.stop_reason,
+                t1.reasoning.len(),
+                t2.stop_reason,
+                t2.reasoning.len()
+            ));
         }
         Ok(format!(
             "2 turns sealed cleanly (ledger={} records, turn1_in={}, turn2_in={}, turn2_cached={})",
@@ -521,10 +527,14 @@ where
             zone1,
             &zone2_buf,
             b"turn=3",
-            256,
+            0,
         )?;
         if t.visible.trim().is_empty() {
-            return Err(String::from("S2 returned empty visible output"));
+            return Err(format!(
+                "S2 returned empty visible output (stop={:?}, reasoning={}B)",
+                t.stop_reason,
+                t.reasoning.len()
+            ));
         }
         Ok(format!(
             "visible={}B reasoning={}B reasoning_tokens={} stop={:?}",
