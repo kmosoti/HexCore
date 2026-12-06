@@ -24,4 +24,4 @@ HexCore is a Rust `1.100.1` Sans-I/O, hexagonal agentic runtime workspace. Keep 
 ## Version Control Quick Rules
 
 - Always pass `--no-pager` to Jujutsu (`jj --no-pager ...`).
-- Integrate feature work via PRs into `develop` (squash-merge); promote stabilized `release/vX.Y-rc.N` branches into `main` via rebase-merge after `@kmosoti` CODEOWNER approval. Never force-push `main`, `develop`, or `release/*`.
+- Integrate feature work via PRs into `develop` (squash-merge) with **no per-PR version tags** and no hardcoded version strings in active code or flags; cut `alpha` tags on a time cadence (weekly/biweekly) only when an attested snapshot is needed, promote to `beta` only on contract freeze, and promote stabilized `release/vX.Y-rc.N` branches into `main` via rebase-merge after `@kmosoti` CODEOWNER approval. Never force-push `main`, `develop`, or `release/*`.
