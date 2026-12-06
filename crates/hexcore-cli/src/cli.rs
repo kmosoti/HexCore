@@ -75,12 +75,32 @@ pub struct ExperimentOptions {
     pub bench_iters: u32,
 }
 
-/// Driving surface, auth/config/models/experiment command, or internal sandbox re-exec mode.
+/// Options for `hexcore farm` (50-task multi-turn tool-calling dataset farmer).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FarmOptions {
+    pub llm_fake: bool,
+    pub provider: Option<ProviderPreset>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub service_tier: Option<ServiceTier>,
+    pub spot_fallback: Option<SpotFallback>,
+    pub max_retries: Option<u32>,
+    pub out_path: String,
+    pub limit: usize,
+    pub concurrency: usize,
+    pub max_turns: usize,
+    pub budget_usd: f64,
+    pub fabric_socket: Option<String>,
+    pub no_fabric: bool,
+}
+
+/// Driving surface, auth/config/models/experiment/farm command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
     Tui,
     Run(RunOptions),
     Experiment(ExperimentOptions),
+    Farm(FarmOptions),
     Ci { work_item: String, llm_fake: bool },
     Auth(AuthCommand),
     Config(ConfigCommand),
@@ -131,6 +151,7 @@ where
         "config" => parse_config(iter),
         "models" => parse_models(iter),
         "experiment" => parse_experiment(iter),
+        "farm" => parse_farm(iter),
         "run" => parse_run(iter, None),
         "ci" => parse_ci(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
@@ -444,6 +465,134 @@ where
     })))
 }
 
+fn parse_farm<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut llm_fake = false;
+    let mut provider = None;
+    let mut base_url = None;
+    let mut model = None;
+    let mut service_tier = None;
+    let mut spot_fallback = None;
+    let mut max_retries = None;
+    let mut out_path = String::from("hexcore-farm.jsonl");
+    let mut limit = 50usize;
+    let mut concurrency = 4usize;
+    let mut max_turns = 6usize;
+    let mut budget_usd = 1.00_f64;
+    let mut fabric_socket = None;
+    let mut no_fabric = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--llm-fake" => llm_fake = true,
+            "--no-fabric" => no_fabric = true,
+            "--provider" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--provider requires `fireworks` or `local`")?;
+                provider = Some(ProviderPreset::parse(&raw)?);
+            }
+            "--base-url" => {
+                base_url = Some(iter.next().ok_or("--base-url requires a URL")?);
+            }
+            "--model" => {
+                model = Some(iter.next().ok_or("--model requires a model identifier")?);
+            }
+            "--service-tier" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--service-tier requires `standard`, `spot`, or `priority`")?;
+                service_tier = Some(ServiceTier::parse(&raw)?);
+            }
+            "--spot-fallback" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--spot-fallback requires `none` or `standard`")?;
+                spot_fallback = Some(SpotFallback::parse(&raw)?);
+            }
+            "--max-retries" => {
+                let raw = iter.next().ok_or("--max-retries requires an integer")?;
+                max_retries = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --max-retries `{raw}`"))?,
+                );
+            }
+            "--out" => {
+                out_path = iter.next().ok_or("--out requires a file path")?;
+            }
+            "--limit" => {
+                let raw = iter.next().ok_or("--limit requires a positive integer")?;
+                limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit `{raw}`"))?;
+                if limit == 0 {
+                    return Err(String::from("--limit must be >= 1"));
+                }
+            }
+            "--concurrency" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--concurrency requires a positive integer")?;
+                concurrency = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --concurrency `{raw}`"))?;
+                if concurrency == 0 {
+                    return Err(String::from("--concurrency must be >= 1"));
+                }
+            }
+            "--max-turns" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--max-turns requires a positive integer")?;
+                max_turns = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-turns `{raw}`"))?;
+                if max_turns == 0 {
+                    return Err(String::from("--max-turns must be >= 1"));
+                }
+            }
+            "--budget-usd" => {
+                let raw = iter.next().ok_or("--budget-usd requires a dollar amount")?;
+                let parsed = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --budget-usd `{raw}`"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(String::from(
+                        "--budget-usd must be a positive finite number",
+                    ));
+                }
+                budget_usd = parsed;
+            }
+            "--fabric-socket" => {
+                fabric_socket = Some(
+                    iter.next()
+                        .ok_or("--fabric-socket requires a socket path")?,
+                );
+            }
+            other => return Err(format!("unknown argument for `farm`: `{other}`")),
+        }
+    }
+
+    Ok(CliAction::Execute(CliMode::Farm(FarmOptions {
+        llm_fake,
+        provider,
+        base_url,
+        model,
+        service_tier,
+        spot_fallback,
+        max_retries,
+        out_path,
+        limit,
+        concurrency,
+        max_turns,
+        budget_usd,
+        fabric_socket,
+        no_fabric,
+    })))
+}
+
 fn parse_run<I>(mut iter: I, initial_prompt: Option<String>) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
@@ -648,6 +797,8 @@ pub const fn usage_text() -> &'static str {
         "  hexcore experiment [--llm-fake] [--provider fireworks|local] [--model <id>]\n",
         "                     [--service-tier standard|spot|priority] [--budget-usd <usd>]\n",
         "                     [--bench-iters <n>]\n",
+        "  hexcore farm [--out <jsonl>] [--limit <1..50>] [--concurrency <n>] [--max-turns <n>]\n",
+        "               [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric] [--llm-fake]\n",
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
         "  hexcore run [--llm-fake] [--provider fireworks|local] [--base-url <url>]\n",
         "              [--model <id>] [--service-tier standard|spot|priority]\n",

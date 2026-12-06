@@ -162,6 +162,39 @@ pub struct ModelInfo {
     pub context_length: Option<u64>,
 }
 
+/// OpenAI function-tool schema passed in the `tools` request array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// Raw JSON Schema object string for `function.parameters`.
+    pub parameters_json: String,
+}
+
+/// Completed assistant tool call attached to an assistant conversation turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallRecord {
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+/// Multi-turn conversation message for OpenAI-compatible tool-calling loops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatMessage {
+    System(String),
+    User(String),
+    Assistant {
+        content: String,
+        tool_calls: Vec<ToolCallRecord>,
+    },
+    Tool {
+        tool_call_id: String,
+        name: String,
+        content: String,
+    },
+}
+
 /// Default local OpenAI-compatible base URL (`vLLM` / `llama.cpp` / `Ollama`).
 pub const LOCAL_BASE_URL: &str = "http://127.0.0.1:8000/v1";
 
@@ -387,13 +420,11 @@ impl OpenAiCompatAdapter {
         Ok(models)
     }
 
-    fn send_stream_once(
+    fn send_payload_once(
         &self,
         endpoint: &str,
-        prompt: &StratifiedPrompt,
-        tier: ServiceTier,
+        payload: &str,
     ) -> Result<OpenAiSseStream, ModelStreamError> {
-        let payload = build_chat_completions_payload(&self.config.model, prompt, tier);
         let mut req = self
             .agent
             .post(endpoint)
@@ -440,28 +471,27 @@ impl OpenAiCompatAdapter {
         let reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
         Ok(OpenAiSseStream::new(reader))
     }
-}
 
-impl ModelStreamPort for OpenAiCompatAdapter {
-    type Err = ModelStreamError;
-    type Stream = OpenAiSseStream;
-
-    fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
-        let (endpoint, _) =
-            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
-        self.enforce_prefix_immutability(prompt)?;
-
+    fn send_with_retry<F>(
+        &self,
+        endpoint: &str,
+        attempt_seed: u64,
+        build_payload: F,
+    ) -> Result<OpenAiSseStream, ModelStreamError>
+    where
+        F: Fn(ServiceTier) -> String,
+    {
         let policy = self.config.retry_policy;
         let mut active_tier = self.config.service_tier;
         let mut attempt: u32 = 0;
 
         loop {
-            match self.send_stream_once(&endpoint, prompt, active_tier) {
+            let payload = build_payload(active_tier);
+            match self.send_payload_once(endpoint, &payload) {
                 Ok(stream) => return Ok(stream),
                 Err(ModelStreamError::RateLimited { retry_after_ms }) => {
                     if attempt < policy.max_capacity_retries {
-                        let seed = prompt
-                            .attempt_id
+                        let seed = attempt_seed
                             .wrapping_add(u64::from(attempt))
                             .wrapping_add(u64::from(std::process::id()));
                         let delay_ms = policy.compute_backoff_ms(attempt, retry_after_ms, seed);
@@ -473,13 +503,44 @@ impl ModelStreamPort for OpenAiCompatAdapter {
                         && policy.spot_fallback == SpotFallback::Standard
                     {
                         active_tier = ServiceTier::Standard;
-                        return self.send_stream_once(&endpoint, prompt, active_tier);
+                        let fallback_payload = build_payload(active_tier);
+                        return self.send_payload_once(endpoint, &fallback_payload);
                     }
                     return Err(ModelStreamError::RateLimited { retry_after_ms });
                 }
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    /// Streams a multi-turn conversation with OpenAI function-calling `tools`
+    /// through the same TLS, credential-boundary, and `429`/`503` retry layer.
+    pub fn stream_conversation(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        max_output_tokens: u32,
+        attempt_id: u64,
+    ) -> Result<OpenAiSseStream, ModelStreamError> {
+        let (endpoint, _) =
+            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
+        self.send_with_retry(&endpoint, attempt_id, |tier| {
+            build_conversation_payload(&self.config.model, messages, tools, max_output_tokens, tier)
+        })
+    }
+}
+
+impl ModelStreamPort for OpenAiCompatAdapter {
+    type Err = ModelStreamError;
+    type Stream = OpenAiSseStream;
+
+    fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
+        let (endpoint, _) =
+            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
+        self.enforce_prefix_immutability(prompt)?;
+        self.send_with_retry(&endpoint, prompt.attempt_id, |tier| {
+            build_chat_completions_payload(&self.config.model, prompt, tier)
+        })
     }
 }
 
@@ -807,6 +868,109 @@ fn build_chat_completions_payload(
     out.push_str("{\"role\":\"user\",\"content\":");
     push_json_str(&mut out, &user_content);
     out.push_str("}]}");
+    out
+}
+
+/// Appends a JSON-escaped string literal (including quotes) to `out`.
+pub fn push_json_escaped(out: &mut String, s: &str) {
+    push_json_str(out, s);
+}
+
+fn build_conversation_payload(
+    model: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    max_output_tokens: u32,
+    service_tier: ServiceTier,
+) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("{\"model\":");
+    push_json_str(&mut out, model);
+    if let Some(tier) = service_tier.wire_value() {
+        out.push_str(",\"service_tier\":");
+        push_json_str(&mut out, tier);
+    }
+    out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+    if max_output_tokens > 0 {
+        out.push_str(",\"max_tokens\":");
+        out.push_str(&max_output_tokens.to_string());
+    }
+    if !tools.is_empty() {
+        out.push_str(",\"tools\":[");
+        for (i, tool) in tools.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"type\":\"function\",\"function\":{\"name\":");
+            push_json_str(&mut out, &tool.name);
+            out.push_str(",\"description\":");
+            push_json_str(&mut out, &tool.description);
+            out.push_str(",\"parameters\":");
+            out.push_str(&tool.parameters_json);
+            out.push_str("}}");
+        }
+        out.push_str("],\"tool_choice\":\"auto\"");
+    }
+    out.push_str(",\"messages\":[");
+    for (i, msg) in messages.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match msg {
+            ChatMessage::System(s) => {
+                out.push_str("{\"role\":\"system\",\"content\":");
+                push_json_str(&mut out, s);
+                out.push('}');
+            }
+            ChatMessage::User(u) => {
+                out.push_str("{\"role\":\"user\",\"content\":");
+                push_json_str(&mut out, u);
+                out.push('}');
+            }
+            ChatMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                out.push_str("{\"role\":\"assistant\",\"content\":");
+                if content.is_empty() && !tool_calls.is_empty() {
+                    out.push_str("null");
+                } else {
+                    push_json_str(&mut out, content);
+                }
+                if !tool_calls.is_empty() {
+                    out.push_str(",\"tool_calls\":[");
+                    for (j, tc) in tool_calls.iter().enumerate() {
+                        if j > 0 {
+                            out.push(',');
+                        }
+                        out.push_str("{\"id\":");
+                        push_json_str(&mut out, &tc.id);
+                        out.push_str(",\"type\":\"function\",\"function\":{\"name\":");
+                        push_json_str(&mut out, &tc.name);
+                        out.push_str(",\"arguments\":");
+                        push_json_str(&mut out, &tc.arguments_json);
+                        out.push_str("}}");
+                    }
+                    out.push(']');
+                }
+                out.push('}');
+            }
+            ChatMessage::Tool {
+                tool_call_id,
+                name,
+                content,
+            } => {
+                out.push_str("{\"role\":\"tool\",\"tool_call_id\":");
+                push_json_str(&mut out, tool_call_id);
+                out.push_str(",\"name\":");
+                push_json_str(&mut out, name);
+                out.push_str(",\"content\":");
+                push_json_str(&mut out, content);
+                out.push('}');
+            }
+        }
+    }
+    out.push_str("]}");
     out
 }
 
