@@ -5,6 +5,7 @@ members = [
     "crates/hexcore-ports",
     "crates/hexcore-runtime",
     "crates/hexcore-cli",
+    "adapters/llm-fake",
     "xtask",
 ]
 
