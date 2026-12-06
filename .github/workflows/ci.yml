@@ -43,9 +43,15 @@ jobs:
 
           required_docs = [
               "README.md",
+              "AGENTS.md",
               "CONTRIBUTING.md",
               "SECURITY.md",
+              ".agents/README.md",
+              ".agents/skills/jj-stack-and-pr/SKILL.md",
+              ".agents/skills/fakes-and-verification/SKILL.md",
+              ".agents/skills/boundary-review/SKILL.md",
               "assets/logo/README.md",
+              "docs/philosophy.md",
               "docs/research/00-rust-native-agentic-harness-synthesis.md",
               "docs/architecture/01-sans-io-hexagonal-architecture.md",
               "docs/architecture/02-delivery-sequence.md",
