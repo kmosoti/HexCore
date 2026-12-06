@@ -5,9 +5,13 @@
 //! `hexcore-ports` enforces `#![forbid(unsafe_code)]` and depends solely on
 //! `hexcore-kernel`.
 
+extern crate alloc;
+
 pub mod intervention;
 pub mod model;
 pub mod seam;
+pub mod topology;
+pub mod verification;
 
 use hexcore_kernel::KernelBoundary;
 

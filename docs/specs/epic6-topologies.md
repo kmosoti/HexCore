@@ -232,18 +232,27 @@ pub fn mint_isolation_proof(
             }
         }
         IsolationMode::ExclusivePathPartition { owned_prefixes } => {
-            if owned_prefixes.is_empty() || owned_prefixes.iter().any(|p| p.trim().is_empty()) {
+            if owned_prefixes.is_empty()
+                || owned_prefixes.iter().any(|p| {
+                    let t = p.trim();
+                    t.is_empty() || t.starts_with('/') || t.contains('\\') || t.contains('\0')
+                })
+            {
                 return Err(TopologyError::EmptyPathPrefix);
             }
             let mut all: Vec<String> = active_prefixes
                 .iter()
                 .chain(owned_prefixes.iter())
-                .map(|p| p.trim_end_matches('/').into())
+                .map(|p| {
+                    let mut s: String = p.trim_end_matches('/').into();
+                    s.push('/');
+                    s
+                })
                 .collect();
             all.sort();
             for pair in all.windows(2) {
                 let (a, b) = (&pair[0], &pair[1]);
-                if a == b || (b.starts_with(a.as_str()) && b.as_bytes().get(a.len()) == Some(&b'/')) {
+                if b.starts_with(a.as_str()) {
                     return Err(TopologyError::OverlappingPathPartition {
                         worker_a: a.clone(),
                         worker_b: b.clone(),
@@ -488,22 +497,16 @@ pub trait VerificationGatePort {
 
 /// Port-owned minting boundary: validates receipts + stage results and halves budget on failure.
 pub fn seal_verification(
-    integrity_mode: IntegrityMode,
+    _integrity_mode: IntegrityMode,
     report: VerificationReport,
     budget: &mut HalvingBudget,
 ) -> GateDecision {
     let valid_receipts = !report.receipts.is_empty()
         && report.receipts.iter().all(|r| {
-            let confined_ok = match integrity_mode {
-                IntegrityMode::Development => true,
-                IntegrityMode::Demo | IntegrityMode::StrictFromScratchBenchmark => {
-                    r.sandbox_confined
-                }
-            };
             !r.command.trim().is_empty()
                 && r.exit_code == 0
                 && r.status == CheckStatus::Passed
-                && confined_ok
+                && r.sandbox_confined
         });
 
     let accepted = report.critic_passed
