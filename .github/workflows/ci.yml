@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: ["main", "develop", "release/**"]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -20,17 +24,20 @@ jobs:
       - name: Verify repository governance, docs, and SVG assets
         run: |
           python3 - <<'PY'
+          import os
           import pathlib
-          import sys
           import xml.etree.ElementTree as ET
 
           root = pathlib.Path(".")
+          results = []
 
           license_text = (root / "LICENSE").read_text(encoding="utf-8")
           assert "Apache License" in license_text and "Version 2.0" in license_text, "LICENSE must be Apache-2.0"
+          results.append(("license", "passed", "Apache-2.0 text verified"))
 
           toolchain = (root / "rust-toolchain.toml").read_text(encoding="utf-8")
           assert 'channel = "1.100.1"' in toolchain, "rust-toolchain.toml must pin 1.100.1"
+          results.append(("toolchain", "passed", "rust-toolchain.toml pinned to 1.100.1"))
 
           required_docs = [
               "README.md",
@@ -44,12 +51,27 @@ jobs:
           for rel in required_docs:
               p = root / rel
               assert p.is_file() and p.stat().st_size > 0, f"Missing or empty required document: {rel}"
+          results.append(("required_docs", "passed", f"{len(required_docs)} documents present and non-empty"))
 
           svgs = sorted((root / "assets/logo").glob("*.svg"))
           assert len(svgs) >= 3, "Expected dark/light/mark SVG assets under assets/logo/"
           for svg in svgs:
               ET.parse(svg)
               print(f"Verified SVG: {svg}")
+          results.append(("svg_parse", "passed", f"{len(svgs)} SVG assets parsed"))
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              lines = [
+                  "### HexCore M0 Verification Receipt",
+                  "",
+                  "| Check | Status | Scope |",
+                  "| :--- | :--- | :--- |",
+              ]
+              for check, status, scope in results:
+                  lines.append(f"| `{check}` | `{status}` | {scope} |")
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
 
           print("All M0 repository governance and documentation checks passed.")
           PY
