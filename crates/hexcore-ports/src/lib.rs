@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod containment;
 pub mod intervention;
 pub mod model;
 pub mod seam;

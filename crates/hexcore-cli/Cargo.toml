@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+hexcore-ports.workspace = true
 hexcore-runtime.workspace = true
 
 [lints]
