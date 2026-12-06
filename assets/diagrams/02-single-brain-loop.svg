@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 300" role="img" aria-label="HexCore Single-Brain Execution Loop">
+  <style>
+    :root {
+      --bg: #ffffff;
+      --card: #f8fafc;
+      --border: #cbd5e1;
+      --fg: #0f172a;
+      --muted: #475569;
+      --ok: #16a34a;
+      --warn: #d97706;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --card: #161b22;
+        --border: #30363d;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --ok: #3fb950;
+        --warn: #d29922;
+      }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted)" />
+    </marker>
+  </defs>
+
+  <rect width="100%" height="100%" rx="12" fill="var(--bg)" />
+
+  <!-- Horizontal Flow -->
+  <g fill="none" stroke="var(--muted)" stroke-width="1.5" opacity="0.65" marker-end="url(#arrow)">
+    <line x1="150" y1="85" x2="178" y2="85" />
+    <line x1="310" y1="85" x2="338" y2="85" />
+    <line x1="470" y1="85" x2="498" y2="85" />
+    <line x1="630" y1="85" x2="658" y2="85" />
+  </g>
+
+  <!-- Return Loop -->
+  <path d="M 730 120 L 730 170 Q 730 184 716 184 L 100 184 Q 86 184 86 170 L 86 124" fill="none" stroke="var(--muted)" stroke-width="1.5" opacity="0.6" marker-end="url(#arrow)" />
+  <rect x="318" y="172" width="184" height="24" rx="12" fill="var(--bg)" />
+  <text x="410" y="188" text-anchor="middle" font-size="12" fill="var(--muted)">Append tool result &amp; next turn</text>
+
+  <!-- Telemetry Branch -->
+  <line x1="410" y1="196" x2="410" y2="224" stroke="var(--muted)" stroke-width="1.5" opacity="0.55" marker-end="url(#arrow)" />
+
+  <!-- 5 Execution Stages -->
+  <g>
+    <rect x="20" y="50" width="130" height="70" rx="12" fill="var(--card)" stroke="var(--ok)" stroke-width="1.8" />
+    <circle cx="38" cy="72" r="4.5" fill="var(--ok)" />
+    <text x="50" y="76" font-size="13" font-weight="600" fill="var(--fg)">Ledger</text>
+    <text x="36" y="100" font-size="12" fill="var(--muted)">Single source</text>
+
+    <rect x="180" y="50" width="130" height="70" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="198" cy="72" r="4.5" fill="var(--ok)" />
+    <text x="210" y="76" font-size="13" font-weight="600" fill="var(--fg)">Context</text>
+    <text x="196" y="100" font-size="12" fill="var(--muted)">Zones + Dialect</text>
+
+    <rect x="340" y="50" width="130" height="70" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="358" cy="72" r="4.5" fill="var(--ok)" />
+    <text x="370" y="76" font-size="13" font-weight="600" fill="var(--fg)">LLM Stream</text>
+    <text x="356" y="100" font-size="12" fill="var(--muted)">L7 TLS + SSE</text>
+
+    <rect x="500" y="50" width="130" height="70" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="518" cy="72" r="4.5" fill="var(--ok)" />
+    <text x="530" y="76" font-size="13" font-weight="600" fill="var(--fg)">Policy Gate</text>
+    <text x="516" y="100" font-size="12" fill="var(--muted)">Deny / Allow</text>
+
+    <rect x="660" y="50" width="140" height="70" rx="12" fill="var(--card)" stroke="var(--warn)" stroke-width="1.5" stroke-dasharray="5 4" />
+    <circle cx="678" cy="72" r="4.5" fill="var(--warn)" />
+    <text x="690" y="76" font-size="13" font-weight="600" fill="var(--fg)">Tool Exec</text>
+    <text x="676" y="100" font-size="12" fill="var(--muted)">OS/WASM next</text>
+  </g>
+
+  <!-- Telemetry Custody -->
+  <rect x="240" y="228" width="340" height="52" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+  <circle cx="262" cy="254" r="5" fill="var(--ok)" />
+  <text x="278" y="250" font-size="14" font-weight="600" fill="var(--fg)">FabricO11y Telemetry</text>
+  <text x="278" y="268" font-size="12" fill="var(--muted)">Conserved tokens · Turn latency · Custody log</text>
+</svg>
