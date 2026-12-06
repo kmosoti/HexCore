@@ -7,7 +7,7 @@ description: Manage colocated Jujutsu (jj) commits, isolated parallel worker wor
 
 ## 1. Non-Interactive `jj` Discipline
 - Always pass `--no-pager` (`jj --no-pager status`, `jj --no-pager log -r 'all()' --limit 10`) so non-interactive terminals never block on a pager.
-- Keep `origin` on SSH (`git@github.com:kmosoti/HexCore.git`) when pushing `.github/workflows/*.yml`.
+- Keep `origin` on SSH (`git@github.com:<owner>/<repo>.git`) when pushing `.github/workflows/*.yml`.
 
 ## 2. Feature & Stacked PRs Into `develop`
 1. Start from `develop`: `jj --no-pager git fetch && jj --no-pager new develop@origin -m "scope: concise mechanism summary"`.
@@ -25,9 +25,9 @@ description: Manage colocated Jujutsu (jj) commits, isolated parallel worker wor
 - Never use `git worktree` directly on a colocated `jj` checkout.
 - Create one isolated `jj` workspace per concurrent writer with disjoint file ownership:
   ```bash
-  jj --no-pager workspace add /tmp/hexcore-ws-<issue> -r develop@origin
+  jj --no-pager workspace add <scratch-dir>/hexcore-ws-<issue> -r develop@origin
   ```
-- As soon as the worker's bookmark is pushed and its PR is opened, run `jj --no-pager workspace forget hexcore-ws-<issue>` and delete `/tmp/hexcore-ws-<issue>` so zero local branch or directory residue remains.
+- As soon as the worker's bookmark is pushed and its PR is opened, run `jj --no-pager workspace forget hexcore-ws-<issue>` and delete `<scratch-dir>/hexcore-ws-<issue>` so zero local branch or directory residue remains.
 
 ## 4. Release Formalization (`develop` -> `release/vX.Y-rc.N` -> `main`)
 - Squash-merge `feat/* -> develop`, but **rebase-merge** `release/vX.Y-rc.N -> main` after `@kmosoti` CODEOWNER approval so `main` stays linear and shares commit ancestry with `develop` without requiring force-pushes.
