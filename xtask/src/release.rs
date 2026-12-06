@@ -246,16 +246,14 @@ pub(crate) fn package_release(root: &Path, tag: &str, out_dir: &Path) -> Result<
 
     let target_dir = resolve_target_dir(root)?;
     let bin_ext = if cfg!(windows) { ".exe" } else { "" };
-    let built_bin = target_dir
-        .join("release")
-        .join(format!("hexcore-cli{bin_ext}"));
+    let built_bin = target_dir.join("release").join(format!("hexcore{bin_ext}"));
     if !built_bin.is_file() {
         return Err(format!("expected built binary at {}", built_bin.display()));
     }
 
     let (sha256, size_bytes) = scan_and_hash_binary(&built_bin)?;
     let artifact_name = format!(
-        "hexcore-cli-{}-{}-{}{}",
+        "hexcore-{}-{}-{}{}",
         parsed.raw,
         env::consts::OS,
         env::consts::ARCH,

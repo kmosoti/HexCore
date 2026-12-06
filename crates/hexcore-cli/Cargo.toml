@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "hexcore"
+path = "src/main.rs"
+
 [dependencies]
 hexcore-ports.workspace = true
 hexcore-runtime.workspace = true

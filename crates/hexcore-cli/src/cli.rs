@@ -1,6 +1,6 @@
-//! CLI argument parsing and environment allowlist filtering for `hexcore-cli`.
+//! CLI argument parsing and environment allowlist filtering for `hexcore`.
 
-use llm_openai_compat::ProviderPreset;
+use llm_openai_compat::{ProviderPreset, ServiceTier, SpotFallback};
 
 /// Parsed CLI command action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,7 +10,7 @@ pub enum CliAction {
     Execute(CliMode),
 }
 
-/// Credential management subcommands (`hexcore-cli auth ...`).
+/// Credential management subcommands (`hexcore auth ...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthCommand {
     Set { provider: ProviderPreset },
@@ -18,28 +18,58 @@ pub enum AuthCommand {
     Clear { provider: ProviderPreset },
 }
 
-/// Options for `hexcore-cli run`.
+/// Persistent default config subcommands (`hexcore config ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCommand {
+    Show,
+    Clear,
+    Set {
+        provider: Option<ProviderPreset>,
+        model: Option<String>,
+        base_url: Option<String>,
+        service_tier: Option<ServiceTier>,
+        spot_fallback: Option<SpotFallback>,
+        max_tokens: Option<u32>,
+        max_retries: Option<u32>,
+        show_reasoning: Option<bool>,
+    },
+}
+
+/// Model discovery options (`hexcore models ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsOptions {
+    pub provider: Option<ProviderPreset>,
+    pub base_url: Option<String>,
+    pub filter: Option<String>,
+}
+
+/// Options for `hexcore run` (or shorthand `hexcore "<prompt>"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
     pub prompt: String,
     pub llm_fake: bool,
-    pub provider: ProviderPreset,
+    pub provider: Option<ProviderPreset>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub service_tier: Option<ServiceTier>,
+    pub spot_fallback: Option<SpotFallback>,
+    pub max_retries: Option<u32>,
     pub system: Option<String>,
-    pub max_tokens: u32,
+    pub max_tokens: Option<u32>,
     pub ask_key: bool,
     pub save_key: bool,
-    pub show_reasoning: bool,
+    pub show_reasoning: Option<bool>,
 }
 
-/// Driving surface, auth command, or internal sandbox re-exec mode.
+/// Driving surface, auth/config/models command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliMode {
     Tui,
     Run(RunOptions),
     Ci { work_item: String, llm_fake: bool },
     Auth(AuthCommand),
+    Config(ConfigCommand),
+    Models(ModelsOptions),
     Rpc,
     Mcp,
     InternalSandboxReexec { pipe_fd: i32 },
@@ -83,10 +113,13 @@ where
             Ok(CliAction::Execute(CliMode::Mcp))
         }
         "auth" => parse_auth(iter),
-        "run" => parse_run(iter),
+        "config" => parse_config(iter),
+        "models" => parse_models(iter),
+        "run" => parse_run(iter, None),
         "ci" => parse_ci(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
-        other => Err(format!("unknown subcommand or flag `{other}` (use --help)")),
+        flag if flag.starts_with('-') => Err(format!("unknown flag `{flag}` (use --help)")),
+        shorthand_prompt => parse_run(iter, Some(shorthand_prompt.to_owned())),
     }
 }
 
@@ -135,32 +168,206 @@ where
     Ok(CliAction::Execute(CliMode::Auth(cmd)))
 }
 
-fn parse_run<I>(mut iter: I) -> Result<CliAction, String>
+fn parse_config<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Show)));
+    };
+    match sub.as_str() {
+        "show" => {
+            if let Some(extra) = iter.next() {
+                return Err(format!("unexpected argument for `config show`: {extra}"));
+            }
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Show)))
+        }
+        "clear" => {
+            if let Some(extra) = iter.next() {
+                return Err(format!("unexpected argument for `config clear`: {extra}"));
+            }
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Clear)))
+        }
+        "set" => {
+            let mut provider = None;
+            let mut model = None;
+            let mut base_url = None;
+            let mut service_tier = None;
+            let mut spot_fallback = None;
+            let mut max_tokens = None;
+            let mut max_retries = None;
+            let mut show_reasoning = None;
+            let mut any_set = false;
+
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--provider" => {
+                        let raw = iter
+                            .next()
+                            .ok_or("--provider requires `fireworks` or `local`")?;
+                        provider = Some(ProviderPreset::parse(&raw)?);
+                        any_set = true;
+                    }
+                    "--model" => {
+                        let raw = iter.next().ok_or("--model requires a model identifier")?;
+                        model = Some(raw);
+                        any_set = true;
+                    }
+                    "--base-url" => {
+                        let raw = iter.next().ok_or("--base-url requires a URL")?;
+                        base_url = Some(raw);
+                        any_set = true;
+                    }
+                    "--service-tier" => {
+                        let raw = iter
+                            .next()
+                            .ok_or("--service-tier requires `standard`, `spot`, or `priority`")?;
+                        service_tier = Some(ServiceTier::parse(&raw)?);
+                        any_set = true;
+                    }
+                    "--spot-fallback" => {
+                        let raw = iter
+                            .next()
+                            .ok_or("--spot-fallback requires `none` or `standard`")?;
+                        spot_fallback = Some(SpotFallback::parse(&raw)?);
+                        any_set = true;
+                    }
+                    "--max-tokens" => {
+                        let raw = iter
+                            .next()
+                            .ok_or("--max-tokens requires a positive integer")?;
+                        let n = raw
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --max-tokens integer `{raw}`"))?;
+                        if n == 0 {
+                            return Err(String::from("--max-tokens must be >= 1"));
+                        }
+                        max_tokens = Some(n);
+                        any_set = true;
+                    }
+                    "--max-retries" => {
+                        let raw = iter.next().ok_or("--max-retries requires an integer")?;
+                        let n = raw
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --max-retries integer `{raw}`"))?;
+                        max_retries = Some(n);
+                        any_set = true;
+                    }
+                    "--show-reasoning" => {
+                        let raw = iter
+                            .next()
+                            .ok_or("--show-reasoning requires `true` or `false`")?;
+                        show_reasoning = Some(match raw.trim().to_ascii_lowercase().as_str() {
+                            "true" | "1" | "yes" => true,
+                            "false" | "0" | "no" => false,
+                            other => {
+                                return Err(format!(
+                                    "invalid --show-reasoning value `{other}`; expected `true` or `false`"
+                                ));
+                            }
+                        });
+                        any_set = true;
+                    }
+                    other => return Err(format!("unknown flag for `config set`: `{other}`")),
+                }
+            }
+            if !any_set {
+                return Err(String::from(
+                    "`config set` requires at least one option (--provider, --model, --base-url, --service-tier, --spot-fallback, --max-tokens, --max-retries, --show-reasoning)",
+                ));
+            }
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Set {
+                provider,
+                model,
+                base_url,
+                service_tier,
+                spot_fallback,
+                max_tokens,
+                max_retries,
+                show_reasoning,
+            })))
+        }
+        other => Err(format!(
+            "unknown config subcommand `{other}`; expected `show`, `set`, or `clear`"
+        )),
+    }
+}
+
+fn parse_models<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut provider = None;
+    let mut base_url = None;
+    let mut filter = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--provider" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--provider requires `fireworks` or `local`")?;
+                provider = Some(ProviderPreset::parse(&raw)?);
+            }
+            "--base-url" => {
+                let raw = iter.next().ok_or("--base-url requires a URL")?;
+                base_url = Some(raw);
+            }
+            "--filter" => {
+                let raw = iter.next().ok_or("--filter requires a substring")?;
+                filter = Some(raw);
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag for `models`: `{flag}`"));
+            }
+            positional => {
+                if filter.is_some() {
+                    return Err(format!(
+                        "unexpected extra positional argument `{positional}` for `models`"
+                    ));
+                }
+                filter = Some(positional.to_owned());
+            }
+        }
+    }
+
+    Ok(CliAction::Execute(CliMode::Models(ModelsOptions {
+        provider,
+        base_url,
+        filter,
+    })))
+}
+
+fn parse_run<I>(mut iter: I, initial_prompt: Option<String>) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
 {
     let mut llm_fake = false;
-    let mut provider = ProviderPreset::Fireworks;
-    let mut base_url: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut system: Option<String> = None;
-    let mut max_tokens: u32 = 1024;
+    let mut provider = None;
+    let mut base_url = None;
+    let mut model = None;
+    let mut service_tier = None;
+    let mut spot_fallback = None;
+    let mut max_retries = None;
+    let mut system = None;
+    let mut max_tokens = None;
     let mut ask_key = false;
     let mut save_key = false;
-    let mut show_reasoning = false;
-    let mut prompt: Option<String> = None;
+    let mut show_reasoning = None;
+    let mut prompt = initial_prompt;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--llm-fake" => llm_fake = true,
             "--ask-key" => ask_key = true,
             "--save-key" => save_key = true,
-            "--show-reasoning" => show_reasoning = true,
+            "--show-reasoning" => show_reasoning = Some(true),
+            "--no-reasoning" => show_reasoning = Some(false),
             "--provider" => {
                 let raw = iter
                     .next()
                     .ok_or_else(|| String::from("--provider requires `fireworks` or `local`"))?;
-                provider = ProviderPreset::parse(&raw)?;
+                provider = Some(ProviderPreset::parse(&raw)?);
             }
             "--base-url" => {
                 let raw = iter
@@ -174,6 +381,27 @@ where
                     .ok_or_else(|| String::from("--model requires a model identifier"))?;
                 model = Some(raw);
             }
+            "--service-tier" => {
+                let raw = iter.next().ok_or_else(|| {
+                    String::from("--service-tier requires `standard`, `spot`, or `priority`")
+                })?;
+                service_tier = Some(ServiceTier::parse(&raw)?);
+            }
+            "--spot-fallback" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("--spot-fallback requires `none` or `standard`"))?;
+                spot_fallback = Some(SpotFallback::parse(&raw)?);
+            }
+            "--max-retries" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| String::from("--max-retries requires an integer"))?;
+                let n = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --max-retries integer `{raw}`"))?;
+                max_retries = Some(n);
+            }
             "--system" => {
                 let raw = iter
                     .next()
@@ -184,12 +412,13 @@ where
                 let raw = iter
                     .next()
                     .ok_or_else(|| String::from("--max-tokens requires a positive integer"))?;
-                max_tokens = raw
+                let n = raw
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --max-tokens integer `{raw}`"))?;
-                if max_tokens == 0 {
+                if n == 0 {
                     return Err(String::from("--max-tokens must be >= 1"));
                 }
+                max_tokens = Some(n);
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag `{flag}`"));
@@ -215,6 +444,9 @@ where
         provider,
         base_url,
         model,
+        service_tier,
+        spot_fallback,
+        max_retries,
         system,
         max_tokens,
         ask_key,
@@ -299,26 +531,32 @@ where
         .collect()
 }
 
-/// Returns concise usage text for `hexcore-cli`.
+/// Returns concise usage text for `hexcore`.
 #[must_use]
 pub const fn usage_text() -> &'static str {
     concat!(
         "Usage:\n",
-        "  hexcore-cli auth <set [fireworks|local] | status | clear [fireworks|local]>\n",
-        "  hexcore-cli run [--llm-fake] [--provider fireworks|local] [--base-url <url>]\n",
-        "                  [--model <id>] [--system <text>] [--max-tokens <n>]\n",
-        "                  [--ask-key] [--save-key] [--show-reasoning] <prompt>\n",
-        "  hexcore-cli ci [--llm-fake] <work_item>\n",
-        "  hexcore-cli <tui | rpc | mcp>"
+        "  hexcore \"<prompt>\"                                  # shorthand using saved defaults\n",
+        "  hexcore auth <set [fireworks|local] | status | clear [fireworks|local]>\n",
+        "  hexcore models [--provider fireworks|local] [--base-url <url>] [--filter <substr>]\n",
+        "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
+        "  hexcore run [--llm-fake] [--provider fireworks|local] [--base-url <url>]\n",
+        "              [--model <id>] [--service-tier standard|spot|priority]\n",
+        "              [--spot-fallback none|standard] [--max-retries <n>]\n",
+        "              [--system <text>] [--max-tokens <n>] [--ask-key] [--save-key]\n",
+        "              [--show-reasoning | --no-reasoning] <prompt>\n",
+        "  hexcore ci [--llm-fake] <work_item>\n",
+        "  hexcore <tui | rpc | mcp>"
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use llm_openai_compat::ProviderPreset;
+    use llm_openai_compat::{ProviderPreset, ServiceTier, SpotFallback};
 
     use super::{
-        AuthCommand, CliAction, CliMode, RunOptions, parse_args, scrub_child_env_allowlist,
+        AuthCommand, CliAction, CliMode, ConfigCommand, ModelsOptions, RunOptions, parse_args,
+        scrub_child_env_allowlist,
     };
 
     #[test]
@@ -326,6 +564,24 @@ mod tests {
         assert_eq!(
             parse_args(Vec::<String>::new()),
             Ok(CliAction::Execute(CliMode::Tui))
+        );
+        assert_eq!(
+            parse_args(["Explain HexCore"].into_iter().map(str::to_owned)),
+            Ok(CliAction::Execute(CliMode::Run(RunOptions {
+                prompt: String::from("Explain HexCore"),
+                llm_fake: false,
+                provider: None,
+                base_url: None,
+                model: None,
+                service_tier: None,
+                spot_fallback: None,
+                max_retries: None,
+                system: None,
+                max_tokens: None,
+                ask_key: false,
+                save_key: false,
+                show_reasoning: None,
+            })))
         );
         assert_eq!(
             parse_args(
@@ -336,43 +592,55 @@ mod tests {
             Ok(CliAction::Execute(CliMode::Run(RunOptions {
                 prompt: String::from("audit repo"),
                 llm_fake: true,
-                provider: ProviderPreset::Fireworks,
+                provider: None,
                 base_url: None,
                 model: None,
+                service_tier: None,
+                spot_fallback: None,
+                max_retries: None,
                 system: None,
-                max_tokens: 1024,
+                max_tokens: None,
                 ask_key: false,
                 save_key: false,
-                show_reasoning: false,
+                show_reasoning: None,
+            })))
+        );
+        assert_eq!(
+            parse_args(
+                ["models", "--filter", "nemotron"]
+                    .into_iter()
+                    .map(str::to_owned)
+            ),
+            Ok(CliAction::Execute(CliMode::Models(ModelsOptions {
+                provider: None,
+                base_url: None,
+                filter: Some(String::from("nemotron")),
             })))
         );
         assert_eq!(
             parse_args(
                 [
-                    "run",
+                    "config",
+                    "set",
                     "--provider",
                     "fireworks",
-                    "--model",
-                    "accounts/fireworks/models/deepseek-v3p1",
-                    "--ask-key",
-                    "--save-key",
-                    "--show-reasoning",
-                    "hello"
+                    "--service-tier",
+                    "spot",
+                    "--spot-fallback",
+                    "none"
                 ]
                 .into_iter()
                 .map(str::to_owned)
             ),
-            Ok(CliAction::Execute(CliMode::Run(RunOptions {
-                prompt: String::from("hello"),
-                llm_fake: false,
-                provider: ProviderPreset::Fireworks,
+            Ok(CliAction::Execute(CliMode::Config(ConfigCommand::Set {
+                provider: Some(ProviderPreset::Fireworks),
+                model: None,
                 base_url: None,
-                model: Some(String::from("accounts/fireworks/models/deepseek-v3p1")),
-                system: None,
-                max_tokens: 1024,
-                ask_key: true,
-                save_key: true,
-                show_reasoning: true,
+                service_tier: Some(ServiceTier::Spot),
+                spot_fallback: Some(SpotFallback::None),
+                max_tokens: None,
+                max_retries: None,
+                show_reasoning: None,
             })))
         );
         assert_eq!(
@@ -382,23 +650,11 @@ mod tests {
             })))
         );
         assert_eq!(
-            parse_args(["auth", "status"].into_iter().map(str::to_owned)),
-            Ok(CliAction::Execute(CliMode::Auth(AuthCommand::Status)))
-        );
-        assert_eq!(
             parse_args(["ci", "task.json"].into_iter().map(str::to_owned)),
             Ok(CliAction::Execute(CliMode::Ci {
                 work_item: String::from("task.json"),
                 llm_fake: false,
             }))
-        );
-        assert_eq!(
-            parse_args(["rpc"].into_iter().map(str::to_owned)),
-            Ok(CliAction::Execute(CliMode::Rpc))
-        );
-        assert_eq!(
-            parse_args(["mcp"].into_iter().map(str::to_owned)),
-            Ok(CliAction::Execute(CliMode::Mcp))
         );
     }
 

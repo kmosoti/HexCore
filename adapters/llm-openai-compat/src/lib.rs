@@ -34,8 +34,131 @@ use crate::json::{Json, push_json_str};
 /// Default Fireworks AI OpenAI-compatible base URL.
 pub const FIREWORKS_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
 
-/// Default Fireworks AI model identifier.
-pub const FIREWORKS_DEFAULT_MODEL: &str = "accounts/fireworks/models/deepseek-v3p1";
+/// Default Fireworks AI model identifier (override via `--model` or `hexcore config set`).
+pub const FIREWORKS_DEFAULT_MODEL: &str = "accounts/fireworks/models/deepseek-v4p1-flash-1017";
+
+/// Fireworks / OpenAI-compatible serverless execution tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceTier {
+    #[default]
+    Standard,
+    Spot,
+    Priority,
+}
+
+impl ServiceTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Spot => "spot",
+            Self::Priority => "priority",
+        }
+    }
+
+    /// Returns the JSON `service_tier` value to include in the request body,
+    /// omitting `standard` so local OpenAI-compatible servers stay unaffected.
+    #[must_use]
+    pub const fn wire_value(self) -> Option<&'static str> {
+        match self {
+            Self::Standard => None,
+            Self::Spot => Some("spot"),
+            Self::Priority => Some("priority"),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" => Ok(Self::Standard),
+            "spot" => Ok(Self::Spot),
+            "priority" => Ok(Self::Priority),
+            other => Err(format!(
+                "unsupported service tier `{other}`; expected `standard`, `spot`, or `priority`"
+            )),
+        }
+    }
+}
+
+/// Explicit fallback policy when Spot capacity retries are exhausted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpotFallback {
+    /// Never silently upgrade Spot to Standard (protects budget caps).
+    #[default]
+    None,
+    /// Explicitly allow falling back to Standard tier after Spot retries exhaust.
+    Standard,
+}
+
+impl SpotFallback {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Standard => "standard",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "standard" => Ok(Self::Standard),
+            other => Err(format!(
+                "unsupported spot fallback `{other}`; expected `none` or `standard`"
+            )),
+        }
+    }
+}
+
+/// Attempt-level capacity retry policy for HTTP `429` / `503` responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_capacity_retries: u32,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub spot_fallback: SpotFallback,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_capacity_retries: 3,
+            base_backoff_ms: 500,
+            max_backoff_ms: 15_000,
+            spot_fallback: SpotFallback::None,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Computes backoff delay in milliseconds using exponential backoff with
+    /// full jitter and an explicit `Retry-After` floor (`O(1)`).
+    #[must_use]
+    pub fn compute_backoff_ms(self, attempt: u32, retry_after_ms: u64, jitter_seed: u64) -> u64 {
+        let shift = attempt.min(16);
+        let exp = self
+            .base_backoff_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.max_backoff_ms);
+        let ceiling = exp
+            .max(retry_after_ms)
+            .min(self.max_backoff_ms.max(retry_after_ms));
+        if ceiling <= retry_after_ms {
+            return retry_after_ms;
+        }
+        let span = ceiling - retry_after_ms;
+        let mixed = jitter_seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        retry_after_ms.saturating_add(mixed % span.saturating_add(1))
+    }
+}
+
+/// Model descriptor returned by `GET <base_url>/models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub owned_by: Option<String>,
+}
 
 /// Default local OpenAI-compatible base URL (`vLLM` / `llama.cpp` / `Ollama`).
 pub const LOCAL_BASE_URL: &str = "http://127.0.0.1:8000/v1";
@@ -104,6 +227,8 @@ pub struct OpenAiCompatConfig {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<SecretLeaseMaterial>,
+    pub service_tier: ServiceTier,
+    pub retry_policy: RetryPolicy,
     pub timeout_secs: u64,
 }
 
@@ -114,6 +239,8 @@ impl OpenAiCompatConfig {
             base_url: preset.default_base_url().to_owned(),
             model: preset.default_model().to_owned(),
             api_key,
+            service_tier: ServiceTier::Standard,
+            retry_policy: RetryPolicy::default(),
             timeout_secs: 120,
         }
     }
@@ -191,21 +318,74 @@ impl OpenAiCompatAdapter {
             .extend_from_slice(&prompt.zone2_event_surface);
         Ok(())
     }
-}
 
-impl ModelStreamPort for OpenAiCompatAdapter {
-    type Err = ModelStreamError;
-    type Stream = OpenAiSseStream;
-
-    fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
-        let (endpoint, _) =
-            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
-        self.enforce_prefix_immutability(prompt)?;
-
-        let payload = build_chat_completions_payload(&self.config.model, prompt);
+    /// Lists available models from `GET <base_url>/models`.
+    pub fn list_models(&self) -> Result<Vec<ModelInfo>, ModelStreamError> {
+        let (models_url, _) =
+            normalize_models_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
         let mut req = self
             .agent
-            .post(&endpoint)
+            .get(&models_url)
+            .header("Accept", "application/json");
+        if let Some(secret) = &self.config.api_key {
+            let header_val = std::str::from_utf8(&secret.raw_value).map_err(|_| {
+                ModelStreamError::CredentialBoundaryViolation(String::from(
+                    "stored credential is not valid UTF-8",
+                ))
+            })?;
+            req = req.header(&secret.header_name, header_val);
+        }
+        let response = req.call().map_err(|err| ModelStreamError::ProviderFault {
+            status: 0,
+            message: format!("HTTP transport error: {err}"),
+        })?;
+        let status = response.status().as_u16();
+        let body = response.into_body().read_to_string().map_err(|err| {
+            ModelStreamError::ProviderFault {
+                status,
+                message: format!("failed to read /models response: {err}"),
+            }
+        })?;
+        if !(200..300).contains(&status) {
+            let trimmed: String = body.chars().take(512).collect();
+            return Err(ModelStreamError::ProviderFault {
+                status,
+                message: trimmed,
+            });
+        }
+        let root = Json::parse(&body).map_err(ModelStreamError::MalformedProtocolFrame)?;
+        let items = root.field("data").and_then(Json::as_array).ok_or_else(|| {
+            ModelStreamError::MalformedProtocolFrame(String::from(
+                "/models response missing `data` array",
+            ))
+        })?;
+        let mut models = Vec::with_capacity(items.len());
+        for entry in items {
+            if let Some(id) = entry.field("id").and_then(Json::as_str) {
+                let owned_by = entry
+                    .field("owned_by")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned);
+                models.push(ModelInfo {
+                    id: id.to_owned(),
+                    owned_by,
+                });
+            }
+        }
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(models)
+    }
+
+    fn send_stream_once(
+        &self,
+        endpoint: &str,
+        prompt: &StratifiedPrompt,
+        tier: ServiceTier,
+    ) -> Result<OpenAiSseStream, ModelStreamError> {
+        let payload = build_chat_completions_payload(&self.config.model, prompt, tier);
+        let mut req = self
+            .agent
+            .post(endpoint)
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream");
         if let Some(secret) = &self.config.api_key {
@@ -225,7 +405,7 @@ impl ModelStreamPort for OpenAiCompatAdapter {
                 })?;
 
         let status = response.status().as_u16();
-        if status == 429 {
+        if status == 429 || status == 503 {
             let retry_after_ms = response
                 .headers()
                 .get("retry-after")
@@ -248,6 +428,47 @@ impl ModelStreamPort for OpenAiCompatAdapter {
 
         let reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
         Ok(OpenAiSseStream::new(reader))
+    }
+}
+
+impl ModelStreamPort for OpenAiCompatAdapter {
+    type Err = ModelStreamError;
+    type Stream = OpenAiSseStream;
+
+    fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
+        let (endpoint, _) =
+            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
+        self.enforce_prefix_immutability(prompt)?;
+
+        let policy = self.config.retry_policy;
+        let mut active_tier = self.config.service_tier;
+        let mut attempt: u32 = 0;
+
+        loop {
+            match self.send_stream_once(&endpoint, prompt, active_tier) {
+                Ok(stream) => return Ok(stream),
+                Err(ModelStreamError::RateLimited { retry_after_ms }) => {
+                    if attempt < policy.max_capacity_retries {
+                        let seed = prompt
+                            .attempt_id
+                            .wrapping_add(u64::from(attempt))
+                            .wrapping_add(u64::from(std::process::id()));
+                        let delay_ms = policy.compute_backoff_ms(attempt, retry_after_ms, seed);
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        attempt += 1;
+                        continue;
+                    }
+                    if active_tier == ServiceTier::Spot
+                        && policy.spot_fallback == SpotFallback::Standard
+                    {
+                        active_tier = ServiceTier::Standard;
+                        return self.send_stream_once(&endpoint, prompt, active_tier);
+                    }
+                    return Err(ModelStreamError::RateLimited { retry_after_ms });
+                }
+                Err(other) => return Err(other),
+            }
+        }
     }
 }
 
@@ -483,7 +704,61 @@ pub fn normalize_and_validate_endpoint(
     Ok((endpoint, is_loopback))
 }
 
-fn build_chat_completions_payload(model: &str, prompt: &StratifiedPrompt) -> String {
+/// Validates transport security and normalizes the OpenAI `GET /models` URL.
+pub fn normalize_models_endpoint(
+    base_url: &str,
+    has_api_key: bool,
+) -> Result<(String, bool), ModelStreamError> {
+    let (chat_url, is_loopback) = normalize_and_validate_endpoint(base_url, has_api_key)?;
+    let root = chat_url
+        .strip_suffix("/chat/completions")
+        .unwrap_or(&chat_url);
+    Ok((format!("{root}/models"), is_loopback))
+}
+
+/// Returns up to `limit` model IDs from `available` best matching `requested`
+/// by case-insensitive token overlap (`O(M * T)`).
+#[must_use]
+pub fn suggest_models(requested: &str, available: &[ModelInfo], limit: usize) -> Vec<String> {
+    if limit == 0 || available.is_empty() {
+        return Vec::new();
+    }
+    let req_lower = requested.to_ascii_lowercase();
+    let req_leaf = req_lower.rsplit('/').next().unwrap_or(&req_lower);
+    let tokens: Vec<&str> = req_leaf
+        .split(['-', '_', '.', ' '])
+        .filter(|t| t.len() >= 2)
+        .collect();
+
+    let mut scored: Vec<(usize, &str)> = available
+        .iter()
+        .filter_map(|m| {
+            let id_lower = m.id.to_ascii_lowercase();
+            let mut score = 0usize;
+            if id_lower.contains(req_leaf) {
+                score += 100;
+            }
+            for tok in &tokens {
+                if id_lower.contains(tok) {
+                    score += tok.len();
+                }
+            }
+            (score > 0).then_some((score, m.id.as_str()))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, id)| id.to_owned())
+        .collect()
+}
+
+fn build_chat_completions_payload(
+    model: &str,
+    prompt: &StratifiedPrompt,
+    service_tier: ServiceTier,
+) -> String {
     let z1 = String::from_utf8_lossy(&prompt.zone1_immutable_prefix);
     let z2 = String::from_utf8_lossy(&prompt.zone2_event_surface);
     let z3 = String::from_utf8_lossy(&prompt.zone3_volatile_tail);
@@ -495,9 +770,13 @@ fn build_chat_completions_payload(model: &str, prompt: &StratifiedPrompt) -> Str
     }
     user_content.push_str(&z3);
 
-    let mut out = String::with_capacity(256 + z1.len() + user_content.len());
+    let mut out = String::with_capacity(288 + z1.len() + user_content.len());
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
+    if let Some(tier) = service_tier.wire_value() {
+        out.push_str(",\"service_tier\":");
+        push_json_str(&mut out, tier);
+    }
     out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":");
     out.push_str(&prompt.max_output_tokens.to_string());
     out.push_str(",\"messages\":[");
@@ -548,6 +827,65 @@ mod tests {
         (format!("http://{addr}/v1"), handle)
     }
 
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if expected_total.is_none()
+                && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let headers = String::from_utf8_lossy(&raw[..hdr_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(hdr_end + 4 + content_len);
+            }
+            if let Some(total) = expected_total
+                && raw.len() >= total
+            {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    fn spawn_seq_server(responses: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = thread::spawn(move || {
+            let mut reqs = Vec::with_capacity(responses.len());
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let req = read_http_request(&mut stream);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                reqs.push(req);
+            }
+            reqs
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn no_retry_policy() -> RetryPolicy {
+        RetryPolicy {
+            max_capacity_retries: 0,
+            base_backoff_ms: 1,
+            max_backoff_ms: 10,
+            spot_fallback: SpotFallback::None,
+        }
+    }
+
     fn sample_prompt(z1: &[u8], z2: &[u8], z3: &[u8]) -> StratifiedPrompt {
         StratifiedPrompt {
             zone1_immutable_prefix: z1.to_vec(),
@@ -577,6 +915,8 @@ mod tests {
             base_url,
             model: FIREWORKS_DEFAULT_MODEL.to_owned(),
             api_key: Some(OpenAiCompatConfig::bearer_secret("fw_test_secret")),
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
         .expect("adapter");
@@ -630,6 +970,8 @@ mod tests {
             base_url: url_429,
             model: String::from("m"),
             api_key: None,
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
         .expect("a1");
@@ -652,6 +994,8 @@ mod tests {
             base_url: url_eof,
             model: String::from("m"),
             api_key: None,
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
         .expect("a2");
@@ -677,6 +1021,8 @@ mod tests {
             base_url: url_bad,
             model: String::from("m"),
             api_key: None,
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
         .expect("a3");
@@ -694,6 +1040,8 @@ mod tests {
             base_url: String::from("http://api.fireworks.ai/inference/v1"),
             model: FIREWORKS_DEFAULT_MODEL.to_owned(),
             api_key: Some(OpenAiCompatConfig::bearer_secret("fw_live_key")),
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
         .err()
@@ -713,6 +1061,8 @@ mod tests {
             base_url: url,
             model: String::from("m"),
             api_key: None,
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
             timeout_secs: 5,
         })
         .expect("adapter");
@@ -734,5 +1084,108 @@ mod tests {
                 mismatch_offset: 5,
             }
         );
+    }
+
+    #[test]
+    fn lists_models_and_suggests_closest_matches() {
+        let body = r#"{"object":"list","data":[{"id":"accounts/fireworks/models/nemotron-3-5-lightning-30b-a3b","owned_by":"fireworks"},{"id":"accounts/fireworks/models/deepseek-v4p1-flash-1017","owned_by":"fireworks"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (url, h) = spawn_once_server(resp);
+        let adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url,
+            model: String::from("m"),
+            api_key: Some(OpenAiCompatConfig::bearer_secret("fw_key")),
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
+            timeout_secs: 5,
+        })
+        .expect("adapter");
+        let models = adapter.list_models().expect("list_models");
+        assert_eq!(models.len(), 2);
+        assert_eq!(
+            models[0].id,
+            "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+        );
+        assert_eq!(
+            models[1].id,
+            "accounts/fireworks/models/nemotron-3-5-lightning-30b-a3b"
+        );
+        let req = h.join().expect("server");
+        assert!(req.contains("GET /v1/models HTTP/1.1"));
+
+        let suggestions = suggest_models("deepseek-v3p1", &models, 3);
+        assert_eq!(
+            suggestions,
+            vec![String::from(
+                "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+            )]
+        );
+    }
+
+    #[test]
+    fn retries_503_spot_without_silent_fallback_and_respects_explicit_fallback() {
+        let ok_sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n".to_owned();
+        let err_503 =
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
+                .to_owned();
+
+        // Retry succeeds on attempt 2 while staying on Spot
+        let (url1, h1) = spawn_seq_server(vec![err_503.clone(), ok_sse.clone()]);
+        let mut a1 = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url1,
+            model: String::from("m"),
+            api_key: None,
+            service_tier: ServiceTier::Spot,
+            retry_policy: RetryPolicy {
+                max_capacity_retries: 2,
+                base_backoff_ms: 1,
+                max_backoff_ms: 5,
+                spot_fallback: SpotFallback::None,
+            },
+            timeout_secs: 5,
+        })
+        .expect("a1");
+        let deltas: Vec<_> = a1
+            .stream(&sample_prompt(b"s", b"u", b""))
+            .expect("retry succeeds")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("ok");
+        assert_eq!(
+            deltas[0],
+            ModelStreamDelta::VisibleTextDelta(String::from("ok"))
+        );
+        let reqs1 = h1.join().expect("reqs1");
+        assert_eq!(reqs1.len(), 2);
+        assert!(reqs1[0].contains("\"service_tier\":\"spot\""));
+        assert!(reqs1[1].contains("\"service_tier\":\"spot\""));
+
+        // Explicit SpotFallback::Standard drops service_tier after retries exhaust
+        let (url2, h2) = spawn_seq_server(vec![err_503, ok_sse]);
+        let mut a2 = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url2,
+            model: String::from("m"),
+            api_key: None,
+            service_tier: ServiceTier::Spot,
+            retry_policy: RetryPolicy {
+                max_capacity_retries: 0,
+                base_backoff_ms: 1,
+                max_backoff_ms: 5,
+                spot_fallback: SpotFallback::Standard,
+            },
+            timeout_secs: 5,
+        })
+        .expect("a2");
+        let _ = a2
+            .stream(&sample_prompt(b"s", b"u", b""))
+            .expect("fallback succeeds")
+            .collect::<Vec<_>>();
+        let reqs2 = h2.join().expect("reqs2");
+        assert_eq!(reqs2.len(), 2);
+        assert!(reqs2[0].contains("\"service_tier\":\"spot\""));
+        assert!(!reqs2[1].contains("\"service_tier\""));
     }
 }
