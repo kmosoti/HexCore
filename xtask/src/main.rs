@@ -8,6 +8,7 @@
 //! - `cargo xtask verify`: Slow lane (`wasm32` `no_std` check, workspace tests, `arch`, optional `cargo-deny`/`zizmor`).
 //! - `cargo xtask preflight-tag <tag>`: Validate SemVer release tag channel (`alpha`/`beta`/`rc`/`stable`) and version parity.
 //! - `cargo xtask package <tag> [--out <dir>]`: Build stripped release binary, scan for host-path leaks, emit `SHA256SUMS` and `RELEASE-MANIFEST.json`.
+//! - `cargo xtask bench [iters]`: Run release-profile offline 7-scenario state-machine profiler & benchmark (`$0` spend).
 //!
 //! Time complexity: O(F + B + C_ws), where F is repository files scanned,
 //! B is bytes read across docs/SVGs/metadata, and C_ws is workspace compilation/test cost.
@@ -75,9 +76,10 @@ fn main() -> ExitCode {
         Some("verify") => run_verify(),
         Some("preflight-tag") => run_preflight_tag_cmd(&mut args),
         Some("package") => run_package_cmd(&mut args),
+        Some("bench") => run_bench_cmd(&mut args),
         other => {
             eprintln!(
-                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, preflight-tag, package"
+                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, bench, preflight-tag, package"
             );
             return ExitCode::FAILURE;
         }
@@ -132,6 +134,38 @@ fn run_package_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String
         }
     }
     release::package_release(&root, &tag, &out_dir)
+}
+
+fn run_bench_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let iters = match args.next() {
+        Some(raw) => {
+            let n = raw
+                .parse::<u32>()
+                .map_err(|_| format!("invalid bench iteration count `{raw}`"))?;
+            if n == 0 {
+                return Err(String::from("bench iteration count must be >= 1"));
+            }
+            n
+        }
+        None => 250,
+    };
+    let root = repo_root()?;
+    let iters_str = iters.to_string();
+    run_cargo(
+        &root,
+        &[
+            "run",
+            "--release",
+            "--locked",
+            "-p",
+            "hexcore-cli",
+            "--",
+            "experiment",
+            "--llm-fake",
+            "--bench-iters",
+            &iters_str,
+        ],
+    )
 }
 
 fn run_ci() -> Result<(), String> {
