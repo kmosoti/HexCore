@@ -1,20 +1,50 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust repository automation and M0 CI governance runner.
+//! Pure-Rust repository automation, architecture fitness checks, and CI runner.
 //!
-//! Time complexity: O(F + B), where F is the number of repository files visited
-//! and B is the total bytes read across required governance/SVG files and PR_BODY.
-//! Space complexity: O(D + max_file_bytes), where D is directory depth.
+//! Commands:
+//! - `cargo xtask arch`: Verify 5 hexagonal dependency rules + negative ambient-effect probe.
+//! - `cargo xtask ci`: Fast lane (`fmt`, `clippy`, `arch`, core tests, governance, `zero_scripts`, PR gate).
+//! - `cargo xtask verify`: Slow lane (`wasm32` `no_std` check, workspace tests, `arch`, optional `cargo-deny`/`zizmor`).
+//!
+//! Time complexity: O(F + B + C_ws), where F is repository files scanned,
+//! B is bytes read across docs/SVGs/metadata, and C_ws is workspace compilation/test cost.
+//! Space complexity: O(D + V + E + B_meta), where D is directory depth and V, E are workspace crates/edges.
+
+mod arch;
+mod json;
 
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Passed,
+    Failed,
+    NotRun,
+    Skipped,
+    #[allow(dead_code)]
+    Inconclusive,
+}
+
+impl Status {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::NotRun => "not_run",
+            Self::Skipped => "skipped",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
 
 struct CheckResult {
     name: &'static str,
-    status: &'static str,
+    status: Status,
     scope: String,
 }
 
@@ -36,23 +66,181 @@ const REQUIRED_DOCS: &[&str] = &[
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("ci") => match run_ci() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("xtask ci failed: {err}");
-                ExitCode::FAILURE
-            }
-        },
+    let result = match args.next().as_deref() {
+        Some("arch") => run_arch_cmd(),
+        Some("ci") => run_ci(),
+        Some("verify") => run_verify(),
         other => {
-            eprintln!("xtask: unknown command {:?}. Available commands: ci", other);
+            eprintln!("xtask: unknown command {other:?}. Available commands: arch, ci, verify");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("xtask failed: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
+fn run_arch_cmd() -> Result<(), String> {
+    let root = repo_root()?;
+    let scope = arch::run_arch(&root)?;
+    let results = vec![CheckResult {
+        name: "arch",
+        status: Status::Passed,
+        scope,
+    }];
+    report_results("HexCore Architecture Fitness Receipt", &results)
+}
+
 fn run_ci() -> Result<(), String> {
     let root = repo_root()?;
+    let locked = env::var_os("CI").is_some();
+    let mut results = Vec::new();
+
+    run_cargo(&root, &["fmt", "--all", "--check"])?;
+    results.push(CheckResult {
+        name: "fmt",
+        status: Status::Passed,
+        scope: "cargo fmt --all --check".into(),
+    });
+
+    let mut clippy_args = vec!["clippy", "--workspace", "--all-targets"];
+    if locked {
+        clippy_args.push("--locked");
+    }
+    clippy_args.extend(["--", "-D", "warnings"]);
+    run_cargo(&root, &clippy_args)?;
+    results.push(CheckResult {
+        name: "clippy",
+        status: Status::Passed,
+        scope: "cargo clippy --workspace --all-targets -- -D warnings".into(),
+    });
+
+    let arch_scope = arch::run_arch(&root)?;
+    results.push(CheckResult {
+        name: "arch",
+        status: Status::Passed,
+        scope: arch_scope,
+    });
+
+    let test_scope = run_tests(
+        &root,
+        &["-p", "hexcore-kernel", "-p", "hexcore-ports"],
+        locked,
+    )?;
+    results.push(CheckResult {
+        name: "core_tests",
+        status: Status::Passed,
+        scope: test_scope,
+    });
+
+    results.extend(run_governance(&root)?);
+
+    let scanned = check_zero_scripts(&root)?;
+    results.push(CheckResult {
+        name: "zero_scripts",
+        status: Status::Passed,
+        scope: format!("0 .py/.sh files across {scanned} repository files"),
+    });
+
+    results.push(check_pr_complexity_gate()?);
+
+    report_results("HexCore Fast-Lane CI Receipt", &results)
+}
+
+fn run_verify() -> Result<(), String> {
+    let root = repo_root()?;
+    let locked = env::var_os("CI").is_some();
+    let mut results = Vec::new();
+
+    let mut wasm_args = vec![
+        "check",
+        "-p",
+        "hexcore-kernel",
+        "--target",
+        "wasm32-unknown-unknown",
+    ];
+    if locked {
+        wasm_args.push("--locked");
+    }
+    run_cargo(&root, &wasm_args)?;
+    results.push(CheckResult {
+        name: "wasm32_no_std",
+        status: Status::Passed,
+        scope: "hexcore-kernel compiled for wasm32-unknown-unknown (#![no_std] + alloc)".into(),
+    });
+
+    let test_scope = run_tests(&root, &["--workspace"], locked)?;
+    results.push(CheckResult {
+        name: "workspace_tests",
+        status: Status::Passed,
+        scope: test_scope,
+    });
+
+    let arch_scope = arch::run_arch(&root)?;
+    results.push(CheckResult {
+        name: "arch",
+        status: Status::Passed,
+        scope: arch_scope,
+    });
+
+    results.extend(run_governance(&root)?);
+
+    let scanned = check_zero_scripts(&root)?;
+    results.push(CheckResult {
+        name: "zero_scripts",
+        status: Status::Passed,
+        scope: format!("0 .py/.sh files across {scanned} repository files"),
+    });
+
+    if root.join("deny.toml").is_file() && tool_available("cargo-deny") {
+        run_cargo(&root, &["deny", "check"])?;
+        results.push(CheckResult {
+            name: "cargo_deny",
+            status: Status::Passed,
+            scope: "cargo deny check".into(),
+        });
+    } else {
+        results.push(CheckResult {
+            name: "cargo_deny",
+            status: Status::NotRun,
+            scope: "deny.toml or cargo-deny not installed".into(),
+        });
+    }
+
+    if tool_available("zizmor") {
+        let output = Command::new("zizmor")
+            .current_dir(&root)
+            .arg(".github/workflows")
+            .output()
+            .map_err(|e| format!("failed to run zizmor: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "zizmor workflow audit failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        results.push(CheckResult {
+            name: "zizmor",
+            status: Status::Passed,
+            scope: "zizmor .github/workflows".into(),
+        });
+    } else {
+        results.push(CheckResult {
+            name: "zizmor",
+            status: Status::NotRun,
+            scope: "zizmor not installed in environment".into(),
+        });
+    }
+
+    report_results("HexCore Slow-Lane Verify Receipt", &results)
+}
+
+fn run_governance(root: &Path) -> Result<Vec<CheckResult>, String> {
     let mut results = Vec::new();
 
     let license = fs::read_to_string(root.join("LICENSE"))
@@ -62,7 +250,7 @@ fn run_ci() -> Result<(), String> {
     }
     results.push(CheckResult {
         name: "license",
-        status: "passed",
+        status: Status::Passed,
         scope: "Apache-2.0 text verified".into(),
     });
 
@@ -73,8 +261,24 @@ fn run_ci() -> Result<(), String> {
     }
     results.push(CheckResult {
         name: "toolchain",
-        status: "passed",
+        status: Status::Passed,
         scope: "rust-toolchain.toml pinned to 1.100.1".into(),
+    });
+
+    let cargo_cfg = fs::read_to_string(root.join(".cargo/config.toml"))
+        .map_err(|e| format!("failed to read .cargo/config.toml: {e}"))?;
+    for required in [
+        "min-publish-age = \"7 days\"",
+        "incompatible-publish-age = \"deny\"",
+    ] {
+        if !cargo_cfg.contains(required) {
+            return Err(format!(".cargo/config.toml must set `{required}`"));
+        }
+    }
+    results.push(CheckResult {
+        name: "supply_chain_policy",
+        status: Status::Passed,
+        scope: ".cargo/config.toml min-publish-age=7 days & incompatible-publish-age=deny".into(),
     });
 
     for rel in REQUIRED_DOCS {
@@ -86,51 +290,84 @@ fn run_ci() -> Result<(), String> {
     }
     results.push(CheckResult {
         name: "required_docs",
-        status: "passed",
+        status: Status::Passed,
         scope: format!("{} documents present and non-empty", REQUIRED_DOCS.len()),
     });
 
     let svg_count = check_svgs(&root.join("assets/logo"))?;
     results.push(CheckResult {
         name: "svg_assets",
-        status: "passed",
+        status: Status::Passed,
         scope: format!("{svg_count} SVG assets verified"),
     });
 
-    let scanned = check_zero_scripts(&root)?;
-    results.push(CheckResult {
-        name: "zero_scripts",
-        status: "passed",
-        scope: format!("0 .py/.sh files across {scanned} repository files"),
-    });
+    Ok(results)
+}
 
+fn check_pr_complexity_gate() -> Result<CheckResult, String> {
     let event_name = env::var("EVENT_NAME").unwrap_or_default();
     if event_name == "pull_request" {
         let pr_body = env::var("PR_BODY").unwrap_or_default();
         check_pr_complexity(&pr_body)?;
-        results.push(CheckResult {
+        Ok(CheckResult {
             name: "pr_complexity_gate",
-            status: "passed",
+            status: Status::Passed,
             scope: "PR Time and Space Complexity section verified".into(),
-        });
+        })
     } else {
         let scope = if event_name.is_empty() {
             "Local invocation (non-PR)".into()
         } else {
             format!("Non-PR event ({event_name})")
         };
-        results.push(CheckResult {
+        Ok(CheckResult {
             name: "pr_complexity_gate",
-            status: "skipped",
+            status: Status::Skipped,
             scope,
-        });
+        })
     }
+}
 
-    write_step_summary(&results)?;
-    for r in &results {
-        println!("[{}] {}: {}", r.status, r.name, r.scope);
+fn run_tests(root: &Path, targets: &[&str], locked: bool) -> Result<String, String> {
+    let use_nextest = tool_available("cargo-nextest");
+    let mut args = if use_nextest {
+        vec!["nextest", "run"]
+    } else {
+        vec!["test"]
+    };
+    args.extend_from_slice(targets);
+    if locked {
+        args.push("--locked");
+    }
+    run_cargo(root, &args)?;
+    let runner = if use_nextest {
+        "cargo nextest run"
+    } else {
+        "cargo test"
+    };
+    Ok(format!("{runner} {}", targets.join(" ")))
+}
+
+fn run_cargo(root: &Path, args: &[&str]) -> Result<(), String> {
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to run `cargo {}`: {e}", args.join(" ")))?;
+    if !status.success() {
+        return Err(format!("`cargo {}` exited with {status}", args.join(" ")));
     }
     Ok(())
+}
+
+fn tool_available(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn repo_root() -> Result<PathBuf, String> {
@@ -215,7 +452,18 @@ fn check_pr_complexity(pr_body: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_step_summary(results: &[CheckResult]) -> Result<(), String> {
+fn report_results(title: &str, results: &[CheckResult]) -> Result<(), String> {
+    write_step_summary(title, results)?;
+    for r in results {
+        println!("[{}] {}: {}", r.status.as_str(), r.name, r.scope);
+    }
+    if results.iter().any(|r| r.status == Status::Failed) {
+        return Err("one or more checks failed".into());
+    }
+    Ok(())
+}
+
+fn write_step_summary(title: &str, results: &[CheckResult]) -> Result<(), String> {
     let Ok(summary_path) = env::var("GITHUB_STEP_SUMMARY") else {
         return Ok(());
     };
@@ -227,12 +475,18 @@ fn write_step_summary(results: &[CheckResult]) -> Result<(), String> {
         .append(true)
         .open(&summary_path)
         .map_err(|e| format!("failed to open GITHUB_STEP_SUMMARY: {e}"))?;
-    writeln!(file, "### HexCore M0 Verification Receipt\n").map_err(|e| e.to_string())?;
+    writeln!(file, "### {title}\n").map_err(|e| e.to_string())?;
     writeln!(file, "| Check | Status | Scope |").map_err(|e| e.to_string())?;
     writeln!(file, "| :--- | :--- | :--- |").map_err(|e| e.to_string())?;
     for r in results {
-        writeln!(file, "| `{}` | `{}` | {} |", r.name, r.status, r.scope)
-            .map_err(|e| e.to_string())?;
+        writeln!(
+            file,
+            "| `{}` | `{}` | {} |",
+            r.name,
+            r.status.as_str(),
+            r.scope
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

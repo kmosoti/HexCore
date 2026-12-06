@@ -35,16 +35,15 @@ jobs:
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: xtask
           prefix-key: fast
 
-      - name: Check formatting and Clippy lints on xtask
-        run: |
-          cargo fmt --manifest-path xtask/Cargo.toml --check
-          cargo clippy --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2
+        with:
+          tool: cargo-nextest
 
-      - name: Run pure-Rust xtask governance and PR complexity checks
+      - name: Run pure-Rust xtask fast-lane CI
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BODY: ${{ github.event.pull_request.body }}
-        run: cargo run --manifest-path xtask/Cargo.toml --locked -- ci
+        run: cargo run --package xtask --locked -- ci
