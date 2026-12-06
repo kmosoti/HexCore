@@ -175,7 +175,10 @@ fn dispatch_config(cmd: ConfigCommand) -> Result<(), String> {
                 "  spot_fallback  = {}",
                 cfg.spot_fallback.map_or("none", SpotFallback::as_str)
             );
-            println!("  max_tokens     = {}", cfg.max_tokens.unwrap_or(1024));
+            match cfg.max_tokens {
+                Some(n) => println!("  max_tokens     = {n}"),
+                None => println!("  max_tokens     = (model context window)"),
+            }
             println!("  max_retries    = {}", cfg.max_retries.unwrap_or(3));
             println!("  show_reasoning = {}", cfg.show_reasoning.unwrap_or(false));
             Ok(())
@@ -259,7 +262,11 @@ fn dispatch_models(opts: ModelsOptions) -> Result<(), String> {
         {
             continue;
         }
-        println!("{}", m.id);
+        if let Some(ctx) = m.context_length {
+            println!("{}  (ctx={ctx})", m.id);
+        } else {
+            println!("{}", m.id);
+        }
         shown += 1;
     }
     eprintln!(
@@ -364,7 +371,8 @@ fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result
         .and_then(|p| config::load_config(&p))
         .unwrap_or_default();
 
-    let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(1024);
+    // `0` omits `max_tokens` so the endpoint uses the model's full published context window.
+    let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(0);
     let show_reasoning = opts
         .show_reasoning
         .or(saved.show_reasoning)
