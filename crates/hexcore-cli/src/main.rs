@@ -4,11 +4,14 @@ mod bootstrap;
 mod cli;
 mod config;
 mod credentials;
+mod fabric;
+mod farm;
 
 use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use hexcore_ports::containment::SandboxBootstrapPort;
 use hexcore_ports::model::{ModelStreamDelta, ModelStreamError, ModelStreamPort, StratifiedPrompt};
@@ -24,7 +27,8 @@ use llm_openai_compat::{
 
 use crate::bootstrap::CliSandboxBootstrap;
 use crate::cli::{
-    AuthCommand, CliAction, CliMode, ConfigCommand, ExperimentOptions, ModelsOptions, RunOptions,
+    AuthCommand, CliAction, CliMode, ConfigCommand, ExperimentOptions, FarmOptions, ModelsOptions,
+    RunOptions,
 };
 
 const DEFAULT_SYSTEM_PROMPT: &str =
@@ -90,6 +94,19 @@ fn main() -> ExitCode {
             }
             Err(err) => {
                 eprintln!("hexcore experiment error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Execute(CliMode::Farm(opts)) => match dispatch_farm(opts) {
+            Ok(ok) => {
+                if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("hexcore farm error: {err}");
                 ExitCode::FAILURE
             }
         },
@@ -357,6 +374,123 @@ fn dispatch_experiment(opts: ExperimentOptions) -> Result<bool, String> {
     let report = run_state_machine_experiment(&mut adapter, budget);
     print!("{}", report.render_text());
     Ok(report.all_passed())
+}
+
+fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
+    let saved = config::default_config_path()
+        .and_then(|p| config::load_config(&p))
+        .unwrap_or_default();
+
+    let fabric_sink = if opts.no_fabric {
+        None
+    } else if let Some(sock) = fabric::resolve_spindle_socket(opts.fabric_socket.as_deref()) {
+        match fabric::FabricSink::connect(&sock, "hexcore-farm") {
+            Ok(sink) => {
+                eprintln!(
+                    "FabricO11y telemetry active: hexcore-farm -> {}",
+                    sink.socket().display()
+                );
+                Some(Arc::new(sink))
+            }
+            Err(err) => {
+                if opts.fabric_socket.is_some() {
+                    return Err(err);
+                }
+                eprintln!("FabricO11y unavailable (continuing without telemetry): {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let preset = opts
+        .provider
+        .or(saved.provider)
+        .unwrap_or(ProviderPreset::Fireworks);
+    let api_key = if opts.llm_fake {
+        None
+    } else {
+        credentials::resolve_api_key(preset, false, false)?
+    };
+    let mut adapter_cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+    if let Some(url) = opts.base_url.or(saved.base_url) {
+        adapter_cfg.base_url = url;
+    }
+    if let Some(model) = opts.model.or(saved.model) {
+        adapter_cfg.model = model;
+    }
+    adapter_cfg.service_tier = opts
+        .service_tier
+        .or(saved.service_tier)
+        .unwrap_or(ServiceTier::Standard);
+    adapter_cfg.retry_policy = RetryPolicy {
+        max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
+        spot_fallback: opts
+            .spot_fallback
+            .or(saved.spot_fallback)
+            .unwrap_or(SpotFallback::None),
+        ..RetryPolicy::default()
+    };
+
+    let out_display = opts.out_path.clone();
+    let budget_limit = opts.budget_usd;
+    let summary = farm::run_farm(
+        farm::FarmRunConfig {
+            adapter_template: adapter_cfg,
+            out_path: opts.out_path,
+            limit: opts.limit,
+            concurrency: opts.concurrency,
+            max_turns: opts.max_turns,
+            budget_usd: opts.budget_usd,
+            pricing: PricingSchedule::nemotron_3_5_lightning(),
+            llm_fake: opts.llm_fake,
+        },
+        fabric_sink,
+    )?;
+
+    let cache_pct = if summary.total_input_tokens == 0 {
+        0.0
+    } else {
+        (summary.total_cached_tokens as f64 / summary.total_input_tokens as f64) * 100.0
+    };
+    let spent_usd = summary.spent_nusd as f64 / 1_000_000_000.0;
+    let tok_s = if summary.wall_ms == 0 {
+        0.0
+    } else {
+        summary.total_output_tokens as f64 / (summary.wall_ms as f64 / 1_000.0)
+    };
+    println!("=== HexCore 50-Task Knowledge-Work Farm Receipt ===");
+    println!("  dataset_jsonl  = {out_display}");
+    println!(
+        "  tasks          = completed={} failed={} skipped_budget={}",
+        summary.completed, summary.failed, summary.skipped_budget
+    );
+    println!(
+        "  trajectory     = turns={} tool_calls={}",
+        summary.total_turns, summary.total_tool_calls
+    );
+    println!(
+        "  tokens         = input={} cached={} ({cache_pct:.1}%) output={} reasoning={}",
+        summary.total_input_tokens,
+        summary.total_cached_tokens,
+        summary.total_output_tokens,
+        summary.total_reasoning_tokens
+    );
+    println!(
+        "  performance    = wall={:.2}s agg_throughput={tok_s:.1} out_tok/s",
+        summary.wall_ms as f64 / 1_000.0
+    );
+    println!("  spend          = ${spent_usd:.6} / limit=${budget_limit:.6}");
+    if let Some(receipt) = summary.fabric_receipt {
+        println!(
+            "  fabric_o11y    = accepted={} custody={receipt}",
+            summary.fabric_accepted
+        );
+    } else {
+        println!("  fabric_o11y    = disabled");
+    }
+    Ok(summary.failed == 0)
 }
 
 fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result<(), String> {
