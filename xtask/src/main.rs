@@ -367,11 +367,30 @@ fn tool_available(name: &str) -> bool {
 }
 
 fn repo_root() -> Result<PathBuf, String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cwd = env::current_dir().ok();
+    resolve_repo_root(cwd.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+/// Resolves the repository root from `cwd` ancestors before falling back to
+/// the compile-time `CARGO_MANIFEST_DIR` parent so shared `target-dir` binaries
+/// operate on the caller's active checkout.
+fn resolve_repo_root(cwd: Option<&Path>, manifest_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(root) = cwd.and_then(find_workspace_root) {
+        return Ok(root);
+    }
     manifest_dir
         .parent()
         .map(Path::to_path_buf)
-        .ok_or_else(|| "unable to resolve repository root from CARGO_MANIFEST_DIR".into())
+        .ok_or_else(|| "unable to resolve repository root from cwd or CARGO_MANIFEST_DIR".into())
+}
+
+/// Walks ancestors of `start` to locate a checkout with both `Cargo.toml` and
+/// `xtask/Cargo.toml`.
+fn find_workspace_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| dir.join("Cargo.toml").is_file() && dir.join("xtask/Cargo.toml").is_file())
+        .map(Path::to_path_buf)
 }
 
 fn check_svgs(dir: &Path) -> Result<usize, String> {
@@ -485,4 +504,57 @@ fn write_step_summary(title: &str, results: &[CheckResult]) -> Result<(), String
         .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::TempDirGuard;
+
+    #[test]
+    fn resolves_repo_root_from_root_and_nested_subdirs_ignoring_stale_manifest_dir() {
+        let guard = TempDirGuard::create("hexcore-repo-root-ancestors").expect("temp dir");
+        let fake_root = guard.path.join("worktree-a");
+        let xtask_dir = fake_root.join("xtask");
+        let nested_dir = fake_root.join("crates/hexcore-kernel/src");
+        let unrelated_dir = guard.path.join("outside-cargo-project/sub");
+        let stale_manifest_dir = guard.path.join("worktree-b/xtask");
+
+        fs::create_dir_all(&xtask_dir).expect("create xtask dir");
+        fs::create_dir_all(&nested_dir).expect("create nested dir");
+        fs::create_dir_all(&unrelated_dir).expect("create unrelated dir");
+        fs::write(fake_root.join("Cargo.toml"), "[workspace]\n").expect("write root Cargo.toml");
+        fs::write(
+            xtask_dir.join("Cargo.toml"),
+            "[package]\nname = \"xtask\"\n",
+        )
+        .expect("write xtask Cargo.toml");
+        fs::write(
+            guard.path.join("outside-cargo-project/Cargo.toml"),
+            "[package]\nname = \"other\"\n",
+        )
+        .expect("write unrelated Cargo.toml");
+
+        assert_eq!(
+            resolve_repo_root(Some(&fake_root), &stale_manifest_dir).expect("from root"),
+            fake_root
+        );
+        assert_eq!(
+            resolve_repo_root(Some(&xtask_dir), &stale_manifest_dir).expect("from xtask subdir"),
+            fake_root
+        );
+        assert_eq!(
+            resolve_repo_root(Some(&nested_dir), &stale_manifest_dir).expect("from nested subdir"),
+            fake_root
+        );
+        assert_eq!(
+            resolve_repo_root(Some(&unrelated_dir), &stale_manifest_dir)
+                .expect("fallback from unrelated dir"),
+            stale_manifest_dir.parent().expect("parent")
+        );
+        assert_eq!(
+            resolve_repo_root(None, &stale_manifest_dir).expect("fallback when cwd missing"),
+            stale_manifest_dir.parent().expect("parent")
+        );
+    }
 }
