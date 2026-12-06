@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 330" role="img" aria-label="HexCore Nine-Phase Kernel Lifecycle">
+  <style>
+    :root {
+      --bg: #ffffff;
+      --card: #f8fafc;
+      --border: #cbd5e1;
+      --fg: #0f172a;
+      --muted: #475569;
+      --ok: #16a34a;
+      --warn: #d97706;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --card: #161b22;
+        --border: #30363d;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --ok: #3fb950;
+        --warn: #d29922;
+      }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted)" />
+    </marker>
+  </defs>
+
+  <rect width="100%" height="100%" rx="12" fill="var(--bg)" />
+
+  <!-- Row 1 Arrows (1 -> 2 -> 3 -> 4 -> 5) -->
+  <g fill="none" stroke="var(--muted)" stroke-width="1.4" opacity="0.65" marker-end="url(#arrow)">
+    <line x1="158" y1="68" x2="180" y2="68" />
+    <line x1="318" y1="68" x2="340" y2="68" />
+    <line x1="478" y1="68" x2="500" y2="68" />
+    <line x1="638" y1="68" x2="660" y2="68" />
+    <!-- Turn down from 5 to 6 -->
+    <path d="M 730 102 L 730 144 Q 730 156 718 156 L 690 156" />
+    <!-- Row 2 Arrows (6 -> 7 -> 8 -> 9 right-to-left for zero crossings) -->
+    <line x1="550" y1="156" x2="516" y2="156" />
+    <line x1="376" y1="156" x2="342" y2="156" />
+    <line x1="202" y1="156" x2="168" y2="156" />
+    <!-- Seal back to Phase 1 (next step) -->
+    <path d="M 94 124 L 94 104" />
+  </g>
+
+  <!-- Park & Compact Side Paths -->
+  <g fill="none" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4" opacity="0.65" marker-end="url(#arrow)">
+    <line x1="618" y1="190" x2="618" y2="230" />
+    <line x1="250" y1="102" x2="250" y2="230" />
+  </g>
+
+  <!-- Row 1: Phases 1..5 -->
+  <g>
+    <rect x="24" y="36" width="134" height="64" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="42" cy="57" r="4.5" fill="var(--ok)" />
+    <text x="54" y="61" font-size="13" font-weight="600" fill="var(--fg)">1. Fence</text>
+    <text x="40" y="83" font-size="12" fill="var(--muted)">Epoch &amp; dedup</text>
+
+    <rect x="184" y="36" width="134" height="64" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="202" cy="57" r="4.5" fill="var(--ok)" />
+    <text x="214" y="61" font-size="13" font-weight="600" fill="var(--fg)">2. Budget</text>
+    <text x="200" y="83" font-size="12" fill="var(--muted)">Token pressure</text>
+
+    <rect x="344" y="36" width="134" height="64" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="362" cy="57" r="4.5" fill="var(--ok)" />
+    <text x="374" y="61" font-size="13" font-weight="600" fill="var(--fg)">3. Context</text>
+    <text x="360" y="83" font-size="12" fill="var(--muted)">Three zones</text>
+
+    <rect x="504" y="36" width="134" height="64" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="522" cy="57" r="4.5" fill="var(--ok)" />
+    <text x="534" y="61" font-size="13" font-weight="600" fill="var(--fg)">4. Pre-Hooks</text>
+    <text x="520" y="83" font-size="12" fill="var(--muted)">Forward guards</text>
+
+    <rect x="664" y="36" width="132" height="64" rx="11" fill="var(--card)" stroke="var(--ok)" stroke-width="1.8" />
+    <circle cx="682" cy="57" r="4.5" fill="var(--ok)" />
+    <text x="694" y="61" font-size="13" font-weight="600" fill="var(--fg)">5. Stream</text>
+    <text x="680" y="83" font-size="12" fill="var(--muted)">Dual-channel</text>
+  </g>
+
+  <!-- Row 2: Phases 9 <- 8 <- 7 <- 6 -->
+  <g>
+    <rect x="24" y="124" width="140" height="64" rx="11" fill="var(--card)" stroke="var(--ok)" stroke-width="1.8" />
+    <circle cx="42" cy="145" r="4.5" fill="var(--ok)" />
+    <text x="54" y="149" font-size="13" font-weight="600" fill="var(--fg)">9. Seal</text>
+    <text x="40" y="171" font-size="12" fill="var(--muted)">Verify &amp; reclaim</text>
+
+    <rect x="204" y="124" width="134" height="64" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="222" cy="145" r="4.5" fill="var(--ok)" />
+    <text x="234" y="149" font-size="13" font-weight="600" fill="var(--fg)">8. Unwind</text>
+    <text x="220" y="171" font-size="12" fill="var(--muted)">After-hooks</text>
+
+    <rect x="378" y="124" width="134" height="64" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="396" cy="145" r="4.5" fill="var(--ok)" />
+    <text x="408" y="149" font-size="13" font-weight="600" fill="var(--fg)">7. Dispatch</text>
+    <text x="394" y="171" font-size="12" fill="var(--muted)">Claim &amp; run</text>
+
+    <rect x="552" y="124" width="134" height="64" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="570" cy="145" r="4.5" fill="var(--ok)" />
+    <text x="582" y="149" font-size="13" font-weight="600" fill="var(--fg)">6. Gate</text>
+    <text x="568" y="171" font-size="12" fill="var(--muted)">Check concrete</text>
+  </g>
+
+  <!-- Side Outcomes (Compaction & Parked Approval) -->
+  <g>
+    <rect x="160" y="234" width="180" height="50" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" stroke-dasharray="4 3" />
+    <circle cx="180" cy="259" r="4.5" fill="var(--ok)" />
+    <text x="194" y="256" font-size="13" font-weight="600" fill="var(--fg)">Sync Compaction</text>
+    <text x="194" y="273" font-size="12" fill="var(--muted)">On hard clamp</text>
+
+    <rect x="528" y="234" width="180" height="50" rx="11" fill="var(--card)" stroke="var(--border)" stroke-width="1.4" stroke-dasharray="4 3" />
+    <circle cx="548" cy="259" r="4.5" fill="var(--ok)" />
+    <text x="562" y="256" font-size="13" font-weight="600" fill="var(--fg)">Park &amp; Resume</text>
+    <text x="562" y="273" font-size="12" fill="var(--muted)">Next lease epoch</text>
+  </g>
+
+  <!-- Minimal Legend -->
+  <text x="24" y="312" font-size="12" fill="var(--muted)">Pure synchronous step() · Zero ambient I/O · Deterministic crash replay</text>
+</svg>
