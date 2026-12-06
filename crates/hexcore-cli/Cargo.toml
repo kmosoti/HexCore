@@ -9,6 +9,11 @@ publish = false
 [dependencies]
 hexcore-ports.workspace = true
 hexcore-runtime.workspace = true
+llm-fake.workspace = true
+llm-openai-compat.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

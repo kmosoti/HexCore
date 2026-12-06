@@ -7,6 +7,7 @@ members = [
     "crates/hexcore-runtime",
     "crates/hexcore-cli",
     "adapters/llm-fake",
+    "adapters/llm-openai-compat",
     "xtask",
 ]
 
@@ -23,6 +24,8 @@ unsafe_code = "deny"
 hexcore-kernel = { path = "crates/hexcore-kernel" }
 hexcore-ports = { path = "crates/hexcore-ports" }
 hexcore-runtime = { path = "crates/hexcore-runtime" }
+llm-fake = { path = "adapters/llm-fake" }
+llm-openai-compat = { path = "adapters/llm-openai-compat" }
 
 [profile.release]
 lto = "fat"

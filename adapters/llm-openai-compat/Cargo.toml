@@ -1,0 +1,13 @@
+[package]
+name = "llm-openai-compat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hexcore-ports = { workspace = true }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[lints]
+workspace = true
