@@ -4,7 +4,7 @@
 //!
 //! Commands:
 //! - `cargo xtask arch`: Verify 5 hexagonal dependency rules + negative ambient-effect probe.
-//! - `cargo xtask ci`: Fast lane (`fmt`, `clippy`, `arch`, core tests, governance, `zero_scripts`, PR gate).
+//! - `cargo xtask ci`: Fast lane (`fmt`, `clippy`, `arch`, workspace tests, governance, `zero_scripts`, PR gate).
 //! - `cargo xtask verify`: Slow lane (`wasm32` `no_std` check, workspace tests, `arch`, optional `cargo-deny`/`zizmor`).
 //!
 //! Time complexity: O(F + B + C_ws), where F is repository files scanned,
@@ -127,13 +127,9 @@ fn run_ci() -> Result<(), String> {
         scope: arch_scope,
     });
 
-    let test_scope = run_tests(
-        &root,
-        &["-p", "hexcore-kernel", "-p", "hexcore-ports"],
-        locked,
-    )?;
+    let test_scope = run_tests(&root, &["--workspace"], locked)?;
     results.push(CheckResult {
-        name: "core_tests",
+        name: "workspace_tests",
         status: Status::Passed,
         scope: test_scope,
     });

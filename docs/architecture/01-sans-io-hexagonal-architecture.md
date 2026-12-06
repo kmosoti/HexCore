@@ -204,7 +204,7 @@ Stabilized `DropGuard` with `dismiss` ties both Cordis-style reversible capabili
 ```rust
 let claim_guard = DropGuard::new(staged_claim, |claim| claim.rollback_lifo());
 // ... execute phase 7-8 ...
-let committed = claim_guard.dismiss(); // Disarms rollback only at atomic step seal
+let committed = DropGuard::dismiss(claim_guard); // Disarms rollback only at atomic step seal
 ```
 
 If a task cancels on user steering, hits a hook timeout, or fails verification, `DropGuard` executes cleanup in strict LIFO order without orphaned listeners or dangling leases.
