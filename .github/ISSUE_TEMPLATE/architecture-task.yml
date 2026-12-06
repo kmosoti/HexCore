@@ -14,7 +14,7 @@ body:
     id: layer
     attributes:
       label: Target Layer / Crate Boundary
-      description: For example, hexcore-core, hexcore-ports, adapters/arena, or supervisor.
+      description: For example, hexcore-kernel, hexcore-ports, adapters/arena, or supervisor.
     validations:
       required: true
   - type: textarea
@@ -22,6 +22,13 @@ body:
     attributes:
       label: Contract and Failure Condition
       description: Define inputs, outputs, invariants, and exact failure behavior at the boundary.
+    validations:
+      required: true
+  - type: textarea
+    id: complexity
+    attributes:
+      label: Time, Space, and Footprint Bounds
+      description: Specify worst-case/amortized time and space complexity ceilings, memory quotas, and minimal-code constraints.
     validations:
       required: true
   - type: textarea

@@ -1,6 +1,6 @@
 # Engineering and Design Philosophy
 
-HexCore is built on seven engineering commitments. Every architectural boundary, crate dependency, test harness, and repository rule derives from these mechanisms rather than framework conventions.
+HexCore is built on eight engineering commitments. Every architectural boundary, crate dependency, test harness, and repository rule derives from these mechanisms rather than framework conventions.
 
 ## 1. Discrete Units of Work Over Open-Ended Transcripts
 
@@ -39,3 +39,12 @@ System-prompt instructions, static abstract-syntax-tree (AST) checks, and intera
 HexCore is a Rust-first workspace. Repository automation, architecture fitness checks (`cargo xtask arch`), fast-lane checks (`cargo xtask ci`), and slow-lane release verification (`cargo xtask verify`) belong in `xtask` rather than ad-hoc Python or shell scripts (any pre-workspace bootstrap step in CI is strictly temporary until `#2` and `#3` land).
 
 Every architectural claim and verification check reports one of five explicit states (`passed`, `failed`, `not_run`, `skipped`, `inconclusive`) in which `not_run` is never silently promoted to `passed`. Upstream vendor benchmarks remain labeled as unverified external hypotheses until reproduced locally, and code-review findings are judged by concrete failure mechanisms on the reviewed revision rather than superficial style checklists.
+
+## 8. Asymptotic Complexity, Minimal Footprint, and Readable Craft
+
+Agent-authored patches fail in production when they hide quadratic scans, unbounded per-session allocations, or three layers of trait indirection behind green happy-path tests. HexCore enforces four craft constraints on every contribution:
+
+- **Explicit time and space complexity bounds.** Every pull request that adds or modifies data structures, state transitions, projections, arenas, or graph queries must state worst-case and amortized time and space complexity (`O(...)`) in terms of concrete dimensions (for example, event count `N`, active handles `H`, tool calls `K`, payload bytes `B`), including eviction and cloning multipliers.
+- **Minimal code and abstraction count.** Solve each contract with the smallest direct surface that preserves boundary invariants. Prefer concrete types, exhaustive `match` transitions, and straight-line control flow over procedural macros, speculative trait hierarchies, or pass-through wrapper structs.
+- **Readable, auditable control flow.** A reviewer must be able to trace state ownership, error propagation, and security preconditions line by line without jumping across macro expansions or hidden side channels.
+- **Novel, secure-by-construction mechanisms.** Favor algorithmic and Rust `1.100.1` type-level designs (such as `!` seam unification, quota-bounded `Allocator` arenas with `O(1)` step reset, `DropGuard` LIFO rollback, and zero-byte proof tokens) whenever they tighten asymptotic bounds, shrink trusted computing base, or turn runtime security checks into compile-time guarantees.
