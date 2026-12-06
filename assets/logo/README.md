@@ -1,42 +1,37 @@
-# HexCore Visual Identity (`Concept B: Monolith`)
+# HexCore Visual Identity (Canonical Port-Gate Hexagon)
 
-**Status:** Ratified (`Concept B: Monolith`, tracked in [#4](https://github.com/kmosoti/HexCore/issues/4)).
+**Status:** Canonicalized (tracked in [#4](https://github.com/kmosoti/HexCore/issues/4)).
 
-The canonical HexCore emblem adapts **Concept B (Monolith)** into crisp dark and light vector SVG lockups while retaining the original workshop concepts under `concepts/` for provenance.
+The canonical HexCore emblem pairs a solid copper-terracotta hexagonal kernel with six cyan port channels and a segmented slate containment perimeter.
 
 ## Geometric Semantics
 
-The nested hexagonal silhouette maps directly onto HexCore's concentric architecture:
+Each geometric layer maps directly onto HexCore's hexagonal runtime architecture:
 
-- **Solid Inner Kernel (`#C2410C` / `#EA580C`).** Represents `hexcore-kernel`: deterministic `#![no_std]` state transitions closed against ambient I/O.
-- **Terracotta Boundary Ring.** Represents `hexcore-ports`: the explicit trait and proof-token boundary separating the pure kernel from outer adapters.
-- **Segmented Outer Containment Ring (`#1E293B` / `#CBD5E1`).** Represents the split-trust supervisor, WebAssembly (WASM) script sandbox, and OS kernel confinement perimeter with gated port notches.
+- **Solid Inner Hexagon (`#EA580C` / `#C2410C` / `#B43B14`).** Represents `hexcore-kernel`: deterministic `#![no_std]` state transitions closed against ambient I/O.
+- **Six Radial Port Channels & Gate Nodes (`#38BDF8` / `#0284C7`).** Represents `hexcore-ports`: explicit, proof-gated trait channels connecting the pure kernel to outer adapters.
+- **Segmented Outer Hexagon (`#64748B` / `#334155`).** Represents the split-trust supervisor, WebAssembly (WASM) script sandbox, and OS kernel confinement perimeter.
 
 ## Canonical Vector Assets
 
-- [hexcore-mark.svg](hexcore-mark.svg): Square Monolith emblem for favicons, avatars, and badges (crisp at 16px, 32px, and large sizes).
-- [hexcore-wordmark-light.svg](hexcore-wordmark-light.svg): Horizontal lockup for light backgrounds (`#F8FAFC` card, `#1E293B` containment rings, `#C2410C` kernel, `#0F172A` wordmark).
-- [hexcore-wordmark-dark.svg](hexcore-wordmark-dark.svg): Horizontal lockup for dark backgrounds (`#0F172A` card, `#CBD5E1` containment rings, `#EA580C` kernel, `#F8FAFC` wordmark).
+- [hexcore-mark.svg](hexcore-mark.svg): Square geometric mark for favicons, avatars, and badges.
+- [hexcore-wordmark-light.svg](hexcore-wordmark-light.svg): Horizontal lockup for light backgrounds (`#F8FAFC` card, `#334155` containment perimeter, `#0284C7` port gates, copper-terracotta kernel, `#0F172A` wordmark).
+- [hexcore-wordmark-dark.svg](hexcore-wordmark-dark.svg): Horizontal lockup for dark backgrounds (`#0F172A` card, `#64748B` containment perimeter, `#38BDF8` port gates, copper-terracotta kernel, `#F8FAFC` wordmark).
 
 ## Palette Tokens
 
 | Token | Hex | Role |
 | :--- | :--- | :--- |
-| **Kernel Terracotta** | `#C2410C` / `#EA580C` | Pure Rust Sans-I/O kernel and ports ring |
-| **Containment Slate** | `#1E293B` / `#CBD5E1` | Outer split-trust containment perimeter |
+| **Kernel Copper** | `#EA580C` / `#C2410C` / `#B43B14` | Pure Rust Sans-I/O kernel core |
+| **Port-Gate Cyan** | `#38BDF8` / `#0284C7` | Explicit hexagonal port channels and gate nodes |
+| **Containment Slate** | `#64748B` / `#334155` | Outer split-trust containment perimeter |
 | **Backdrop Dark** | `#0F172A` | Dark-mode header backdrop |
 | **Surface Paper** | `#F8FAFC` | Light-mode header backdrop |
 
-## Archived Workshop Concepts
+## Archived Exploration Concepts
 
-| Concept | File | Decision |
-| :--- | :--- | :--- |
-| **A: Prism** | [concept-a-prism.png](concepts/concept-a-prism.png) | Archived (higher stroke complexity at 16px icon scale) |
-| **B: Monolith** | [concept-b-monolith.png](concepts/concept-b-monolith.png) | **Ratified** (clearest nested-boundary silhouette across monochrome and small icon sizes) |
-| **C: Emblem** | [concept-c-emblem.png](concepts/concept-c-emblem.png) | Archived (reads more as a monogram than a concentric boundary) |
+Earlier visual exploration concepts remain under `concepts/` for historical provenance:
 
-### Concept Previews
-
-| Concept A (Prism) | Concept B (Monolith — Ratified) | Concept C (Emblem) |
-| :---: | :---: | :---: |
-| ![Concept A Prism](concepts/concept-a-prism.png) | ![Concept B Monolith](concepts/concept-b-monolith.png) | ![Concept C Emblem](concepts/concept-c-emblem.png) |
+- [concept-a-prism.png](concepts/concept-a-prism.png)
+- [concept-b-monolith.png](concepts/concept-b-monolith.png)
+- [concept-c-emblem.png](concepts/concept-c-emblem.png)

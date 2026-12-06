@@ -1,0 +1,738 @@
+#![forbid(unsafe_code)]
+
+//! OpenAI-compatible HTTP/SSE streaming adapter (`ModelStreamPort`) for
+//! Fireworks AI and local OpenAI-compatible inference servers (`vLLM`,
+//! `llama.cpp`, `Ollama`, `mistral.rs`).
+//!
+//! Security & prefix-cache invariants:
+//! - Raw API keys are held in zeroizing [`SecretString`] values and injected
+//!   exclusively at this L7 egress boundary; plaintext `http://` with an API
+//!   key is rejected fail-closed for non-loopback hosts.
+//! - Zone 1 and Zone 2 byte prefixes are tracked across turns and checked for
+//!   immutability before any HTTP request is dispatched.
+//! - Routine unit and integration tests run offline against an in-process
+//!   loopback `127.0.0.1` server (`$0` live LLM spend).
+//!
+//! Time complexity: O(B_req + B_sse), where B_req is the serialized request
+//! payload size and B_sse is the total SSE response stream size.
+//! Space complexity: O(B_z1 + B_z2 + B_line), holding the tracked prefix
+//! bytes and a single bounded SSE line buffer.
+
+mod json;
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
+use std::time::Duration;
+
+use hexcore_ports::containment::SecretLeaseMaterial;
+use hexcore_ports::model::{
+    ModelStreamDelta, ModelStreamError, ModelStreamPort, StopReason, StratifiedPrompt,
+};
+
+use crate::json::{Json, push_json_str};
+
+/// Default Fireworks AI OpenAI-compatible base URL.
+pub const FIREWORKS_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
+
+/// Default Fireworks AI model identifier.
+pub const FIREWORKS_DEFAULT_MODEL: &str = "accounts/fireworks/models/deepseek-v3p1";
+
+/// Default local OpenAI-compatible base URL (`vLLM` / `llama.cpp` / `Ollama`).
+pub const LOCAL_BASE_URL: &str = "http://127.0.0.1:8000/v1";
+
+/// Default local model identifier.
+pub const LOCAL_DEFAULT_MODEL: &str = "local-model";
+
+/// Well-known OpenAI-compatible provider presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderPreset {
+    Fireworks,
+    Local,
+}
+
+impl ProviderPreset {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fireworks => "fireworks",
+            Self::Local => "local",
+        }
+    }
+
+    #[must_use]
+    pub const fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Fireworks => FIREWORKS_BASE_URL,
+            Self::Local => LOCAL_BASE_URL,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::Fireworks => FIREWORKS_DEFAULT_MODEL,
+            Self::Local => LOCAL_DEFAULT_MODEL,
+        }
+    }
+
+    #[must_use]
+    pub const fn env_var_name(self) -> &'static str {
+        match self {
+            Self::Fireworks => "FIREWORKS_API_KEY",
+            Self::Local => "OPENAI_API_KEY",
+        }
+    }
+
+    #[must_use]
+    pub const fn requires_api_key(self) -> bool {
+        matches!(self, Self::Fireworks)
+    }
+
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fireworks" => Ok(Self::Fireworks),
+            "local" => Ok(Self::Local),
+            other => Err(format!(
+                "unsupported provider `{other}`; expected `fireworks` or `local`"
+            )),
+        }
+    }
+}
+
+/// Configuration for [`OpenAiCompatAdapter`].
+pub struct OpenAiCompatConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<SecretLeaseMaterial>,
+    pub timeout_secs: u64,
+}
+
+impl OpenAiCompatConfig {
+    #[must_use]
+    pub fn from_preset(preset: ProviderPreset, api_key: Option<SecretLeaseMaterial>) -> Self {
+        Self {
+            base_url: preset.default_base_url().to_owned(),
+            model: preset.default_model().to_owned(),
+            api_key,
+            timeout_secs: 120,
+        }
+    }
+
+    /// Wraps a raw bearer API key into a zeroizing [`SecretLeaseMaterial`].
+    #[must_use]
+    pub fn bearer_secret(raw_key: &str) -> SecretLeaseMaterial {
+        SecretLeaseMaterial {
+            header_name: String::from("Authorization"),
+            raw_value: format!("Bearer {}", raw_key.trim()).into_bytes(),
+        }
+    }
+}
+
+/// Driven HTTP/SSE adapter implementing [`ModelStreamPort`].
+pub struct OpenAiCompatAdapter {
+    config: OpenAiCompatConfig,
+    agent: ureq::Agent,
+    committed_zone1: Option<Vec<u8>>,
+    committed_zone2: Vec<u8>,
+}
+
+impl OpenAiCompatAdapter {
+    /// Creates a new adapter after validating the configured egress URL and
+    /// credential transport policy.
+    pub fn new(config: OpenAiCompatConfig) -> Result<Self, ModelStreamError> {
+        let (_endpoint, is_loopback) =
+            normalize_and_validate_endpoint(&config.base_url, config.api_key.is_some())?;
+        let timeout = Duration::from_secs(config.timeout_secs.max(1));
+        let mut builder = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(timeout));
+        if is_loopback {
+            builder = builder.proxy(None);
+        }
+        let agent_cfg = builder.build();
+        Ok(Self {
+            config,
+            agent: ureq::Agent::new_with_config(agent_cfg),
+            committed_zone1: None,
+            committed_zone2: Vec::new(),
+        })
+    }
+
+    fn enforce_prefix_immutability(
+        &mut self,
+        prompt: &StratifiedPrompt,
+    ) -> Result<(), ModelStreamError> {
+        if let Some(prev_z1) = &self.committed_zone1 {
+            if prompt.zone1_immutable_prefix != *prev_z1 {
+                let mismatch = first_mismatch(prev_z1, &prompt.zone1_immutable_prefix);
+                return Err(ModelStreamError::PrefixCacheMutationViolation {
+                    zone: "zone1",
+                    expected_len: prev_z1.len(),
+                    mismatch_offset: mismatch,
+                });
+            }
+        } else {
+            self.committed_zone1 = Some(prompt.zone1_immutable_prefix.clone());
+        }
+
+        if !prompt
+            .zone2_event_surface
+            .starts_with(&self.committed_zone2)
+        {
+            let mismatch = first_mismatch(&self.committed_zone2, &prompt.zone2_event_surface);
+            return Err(ModelStreamError::PrefixCacheMutationViolation {
+                zone: "zone2",
+                expected_len: self.committed_zone2.len(),
+                mismatch_offset: mismatch,
+            });
+        }
+        self.committed_zone2.clear();
+        self.committed_zone2
+            .extend_from_slice(&prompt.zone2_event_surface);
+        Ok(())
+    }
+}
+
+impl ModelStreamPort for OpenAiCompatAdapter {
+    type Err = ModelStreamError;
+    type Stream = OpenAiSseStream;
+
+    fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
+        let (endpoint, _) =
+            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
+        self.enforce_prefix_immutability(prompt)?;
+
+        let payload = build_chat_completions_payload(&self.config.model, prompt);
+        let mut req = self
+            .agent
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream");
+        if let Some(secret) = &self.config.api_key {
+            let header_val = std::str::from_utf8(&secret.raw_value).map_err(|_| {
+                ModelStreamError::CredentialBoundaryViolation(String::from(
+                    "stored credential is not valid UTF-8",
+                ))
+            })?;
+            req = req.header(&secret.header_name, header_val);
+        }
+
+        let response =
+            req.send(payload.as_bytes())
+                .map_err(|err| ModelStreamError::ProviderFault {
+                    status: 0,
+                    message: format!("HTTP transport error: {err}"),
+                })?;
+
+        let status = response.status().as_u16();
+        if status == 429 {
+            let retry_after_ms = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map_or(1_000, |secs| secs.saturating_mul(1_000));
+            return Err(ModelStreamError::RateLimited { retry_after_ms });
+        }
+        if !(200..300).contains(&status) {
+            let body = response
+                .into_body()
+                .read_to_string()
+                .unwrap_or_else(|_| String::from("<unreadable error body>"));
+            let trimmed: String = body.chars().take(512).collect();
+            return Err(ModelStreamError::ProviderFault {
+                status,
+                message: trimmed,
+            });
+        }
+
+        let reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
+        Ok(OpenAiSseStream::new(reader))
+    }
+}
+
+/// Streaming SSE iterator translating OpenAI-compatible `data:` frames into
+/// normalized [`ModelStreamDelta`] events.
+pub struct OpenAiSseStream {
+    reader: BufReader<Box<dyn Read + Send>>,
+    pending: VecDeque<ModelStreamDelta>,
+    line_buf: String,
+    partial_visible_bytes: usize,
+    pending_stop: Option<StopReason>,
+    finished: bool,
+}
+
+impl OpenAiSseStream {
+    fn new(reader: Box<dyn Read + Send>) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            pending: VecDeque::new(),
+            line_buf: String::new(),
+            partial_visible_bytes: 0,
+            pending_stop: None,
+            finished: false,
+        }
+    }
+
+    fn parse_sse_data(&mut self, data: &str) -> Result<(), ModelStreamError> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == "[DONE]" {
+            let reason = self.pending_stop.take().unwrap_or(StopReason::EndTurn);
+            self.pending.push_back(ModelStreamDelta::Terminal(reason));
+            self.finished = true;
+            return Ok(());
+        }
+
+        let root = Json::parse(trimmed)
+            .map_err(|err| ModelStreamError::MalformedProtocolFrame(format!("{err}: {trimmed}")))?;
+
+        if let Some(choices) = root.field("choices").and_then(Json::as_array)
+            && let Some(first) = choices.first()
+        {
+            if let Some(delta) = first.field("delta") {
+                if let Some(reasoning) = delta
+                    .field("reasoning_content")
+                    .or_else(|| delta.field("reasoning"))
+                    .and_then(Json::as_str)
+                    && !reasoning.is_empty()
+                {
+                    self.pending
+                        .push_back(ModelStreamDelta::ReasoningDelta(reasoning.to_owned()));
+                }
+                if let Some(content) = delta.field("content").and_then(Json::as_str)
+                    && !content.is_empty()
+                {
+                    self.partial_visible_bytes += content.len();
+                    self.pending
+                        .push_back(ModelStreamDelta::VisibleTextDelta(content.to_owned()));
+                }
+                if let Some(tool_calls) = delta.field("tool_calls").and_then(Json::as_array) {
+                    for tc in tool_calls {
+                        let index = tc
+                            .field("index")
+                            .and_then(Json::as_u64)
+                            .unwrap_or(0)
+                            .min(u64::from(u16::MAX)) as u16;
+                        let call_id = tc
+                            .field("id")
+                            .and_then(Json::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let func = tc.field("function");
+                        let tool_name = func
+                            .and_then(|f| f.field("name"))
+                            .and_then(Json::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let json_args_fragment = func
+                            .and_then(|f| f.field("arguments"))
+                            .and_then(Json::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        self.pending.push_back(ModelStreamDelta::ToolCallFragment {
+                            index,
+                            call_id,
+                            tool_name,
+                            json_args_fragment,
+                        });
+                    }
+                }
+            }
+
+            if let Some(reason_str) = first.field("finish_reason").and_then(Json::as_str) {
+                self.pending_stop = Some(match reason_str {
+                    "stop" => StopReason::EndTurn,
+                    "tool_calls" => StopReason::ToolUse,
+                    "length" => StopReason::MaxTokens,
+                    other => StopReason::Fault(format!("unexpected finish_reason `{other}`")),
+                });
+            }
+        }
+
+        if let Some(usage) = root.field("usage")
+            && usage.field("prompt_tokens").is_some()
+        {
+            let input_tokens = usage
+                .field("prompt_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let cached_input_tokens = usage
+                .field("prompt_tokens_details")
+                .and_then(|d| d.field("cached_tokens"))
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let output_tokens = usage
+                .field("completion_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let reasoning_tokens = usage
+                .field("completion_tokens_details")
+                .and_then(|d| d.field("reasoning_tokens"))
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
+            let pressure_tokens = usage
+                .field("total_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+            self.pending.push_back(ModelStreamDelta::UsageTelemetry {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                pressure_tokens,
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl Iterator for OpenAiSseStream {
+    type Item = Result<ModelStreamDelta, ModelStreamError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(delta) = self.pending.pop_front() {
+                return Some(Ok(delta));
+            }
+            if self.finished {
+                return None;
+            }
+            self.line_buf.clear();
+            match self.reader.read_line(&mut self.line_buf) {
+                Ok(0) => {
+                    self.finished = true;
+                    return Some(Err(ModelStreamError::StreamDisconnected {
+                        partial_visible_bytes: self.partial_visible_bytes,
+                    }));
+                }
+                Ok(_) => {
+                    let mut buf = std::mem::take(&mut self.line_buf);
+                    let res = if let Some(data) =
+                        buf.trim_end_matches(['\r', '\n']).strip_prefix("data:")
+                    {
+                        self.parse_sse_data(data)
+                    } else {
+                        Ok(())
+                    };
+                    buf.clear();
+                    self.line_buf = buf;
+                    if let Err(err) = res {
+                        self.finished = true;
+                        return Some(Err(err));
+                    }
+                }
+                Err(_) => {
+                    self.finished = true;
+                    return Some(Err(ModelStreamError::StreamDisconnected {
+                        partial_visible_bytes: self.partial_visible_bytes,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+/// Validates transport security and normalizes the OpenAI Chat Completions URL,
+/// returning `(endpoint_url, is_loopback)`.
+pub fn normalize_and_validate_endpoint(
+    base_url: &str,
+    has_api_key: bool,
+) -> Result<(String, bool), ModelStreamError> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(ModelStreamError::CredentialBoundaryViolation(format!(
+            "unsupported endpoint scheme in `{base_url}`; expected https:// or loopback http://"
+        )));
+    };
+
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map_or("", |s| s.trim_start_matches('['))
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(ModelStreamError::CredentialBoundaryViolation(format!(
+            "missing host in endpoint `{base_url}`"
+        )));
+    }
+
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    if !is_https && has_api_key && !is_loopback {
+        return Err(ModelStreamError::CredentialBoundaryViolation(format!(
+            "refusing to transmit bearer credential over plaintext http:// to non-loopback host `{host}`"
+        )));
+    }
+
+    let endpoint = if trimmed.ends_with("/chat/completions") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/chat/completions")
+    };
+    Ok((endpoint, is_loopback))
+}
+
+fn build_chat_completions_payload(model: &str, prompt: &StratifiedPrompt) -> String {
+    let z1 = String::from_utf8_lossy(&prompt.zone1_immutable_prefix);
+    let z2 = String::from_utf8_lossy(&prompt.zone2_event_surface);
+    let z3 = String::from_utf8_lossy(&prompt.zone3_volatile_tail);
+
+    let mut user_content = String::with_capacity(z2.len() + z3.len() + 2);
+    user_content.push_str(&z2);
+    if !z2.is_empty() && !z3.is_empty() {
+        user_content.push_str("\n\n");
+    }
+    user_content.push_str(&z3);
+
+    let mut out = String::with_capacity(256 + z1.len() + user_content.len());
+    out.push_str("{\"model\":");
+    push_json_str(&mut out, model);
+    out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":");
+    out.push_str(&prompt.max_output_tokens.to_string());
+    out.push_str(",\"messages\":[");
+    let mut need_comma = false;
+    if !z1.is_empty() {
+        out.push_str("{\"role\":\"system\",\"content\":");
+        push_json_str(&mut out, &z1);
+        out.push('}');
+        need_comma = true;
+    }
+    if need_comma {
+        out.push(',');
+    }
+    out.push_str("{\"role\":\"user\",\"content\":");
+    push_json_str(&mut out, &user_content);
+    out.push_str("}]}");
+    out
+}
+
+fn first_mismatch(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .position(|(x, y)| x != y)
+        .unwrap_or_else(|| a.len().min(b.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use hexcore_ports::model::{ModelStreamDelta, ModelStreamError, ModelStreamPort, StopReason};
+
+    use super::*;
+
+    fn spawn_once_server(response: String) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn sample_prompt(z1: &[u8], z2: &[u8], z3: &[u8]) -> StratifiedPrompt {
+        StratifiedPrompt {
+            zone1_immutable_prefix: z1.to_vec(),
+            zone2_event_surface: z2.to_vec(),
+            cache_breakpoint_id: 1,
+            zone3_volatile_tail: z3.to_vec(),
+            max_output_tokens: 256,
+            attempt_id: 1,
+        }
+    }
+
+    #[test]
+    fn streams_fireworks_sse_reasoning_visible_tools_and_usage() {
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Fireworks!\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":80},\"completion_tokens\":25,\"completion_tokens_details\":{\"reasoning_tokens\":10},\"total_tokens\":125}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, handle) = spawn_once_server(sse.to_owned());
+        let mut adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url,
+            model: FIREWORKS_DEFAULT_MODEL.to_owned(),
+            api_key: Some(OpenAiCompatConfig::bearer_secret("fw_test_secret")),
+            timeout_secs: 5,
+        })
+        .expect("adapter");
+
+        let prompt = sample_prompt(b"You are HexCore.", b"Say hi.", b"cwd=/repo");
+        let deltas: Vec<_> = adapter
+            .stream(&prompt)
+            .expect("stream")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("all deltas ok");
+
+        assert_eq!(
+            deltas,
+            vec![
+                ModelStreamDelta::ReasoningDelta(String::from("think ")),
+                ModelStreamDelta::VisibleTextDelta(String::from("Hello ")),
+                ModelStreamDelta::VisibleTextDelta(String::from("Fireworks!")),
+                ModelStreamDelta::ToolCallFragment {
+                    index: 0,
+                    call_id: String::from("call_1"),
+                    tool_name: String::from("read_file"),
+                    json_args_fragment: String::from("{\"path\":\"README.md\"}"),
+                },
+                ModelStreamDelta::UsageTelemetry {
+                    input_tokens: 100,
+                    cached_input_tokens: 80,
+                    output_tokens: 25,
+                    reasoning_tokens: 10,
+                    pressure_tokens: 125,
+                },
+                ModelStreamDelta::Terminal(StopReason::ToolUse),
+            ]
+        );
+
+        let raw_req = handle.join().expect("server thread");
+        assert!(raw_req.contains("POST /v1/chat/completions HTTP/1.1"));
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fw_test_secret")
+        );
+    }
+
+    #[test]
+    fn maps_429_disconnect_and_malformed_frames() {
+        let (url_429, h1) = spawn_once_server(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 0\r\n\r\n"
+                .to_owned(),
+        );
+        let mut a1 = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url_429,
+            model: String::from("m"),
+            api_key: None,
+            timeout_secs: 5,
+        })
+        .expect("a1");
+        let err = a1
+            .stream(&sample_prompt(b"s", b"u", b""))
+            .err()
+            .expect("429");
+        assert_eq!(
+            err,
+            ModelStreamError::RateLimited {
+                retry_after_ms: 3000
+            }
+        );
+        let _ = h1.join();
+
+        let (url_eof, h2) = spawn_once_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"abc\"}}]}\n\n".to_owned(),
+        );
+        let mut a2 = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url_eof,
+            model: String::from("m"),
+            api_key: None,
+            timeout_secs: 5,
+        })
+        .expect("a2");
+        let items: Vec<_> = a2
+            .stream(&sample_prompt(b"s", b"u", b""))
+            .expect("s")
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                Ok(ModelStreamDelta::VisibleTextDelta(String::from("abc"))),
+                Err(ModelStreamError::StreamDisconnected {
+                    partial_visible_bytes: 3,
+                }),
+            ]
+        );
+        let _ = h2.join();
+
+        let (url_bad, h3) = spawn_once_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {not-json}\n\n".to_owned(),
+        );
+        let mut a3 = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url_bad,
+            model: String::from("m"),
+            api_key: None,
+            timeout_secs: 5,
+        })
+        .expect("a3");
+        let mut stream = a3.stream(&sample_prompt(b"s", b"u", b"")).expect("s");
+        assert!(matches!(
+            stream.next(),
+            Some(Err(ModelStreamError::MalformedProtocolFrame(_)))
+        ));
+        let _ = h3.join();
+    }
+
+    #[test]
+    fn rejects_plaintext_bearer_credential_on_non_loopback_host() {
+        let err = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: String::from("http://api.fireworks.ai/inference/v1"),
+            model: FIREWORKS_DEFAULT_MODEL.to_owned(),
+            api_key: Some(OpenAiCompatConfig::bearer_secret("fw_live_key")),
+            timeout_secs: 5,
+        })
+        .err()
+        .expect("must fail closed");
+        assert!(matches!(
+            err,
+            ModelStreamError::CredentialBoundaryViolation(_)
+        ));
+    }
+
+    #[test]
+    fn enforces_prefix_cache_immutability_across_turns() {
+        let (url, h) = spawn_once_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n".to_owned(),
+        );
+        let mut adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url,
+            model: String::from("m"),
+            api_key: None,
+            timeout_secs: 5,
+        })
+        .expect("adapter");
+        let _ = adapter
+            .stream(&sample_prompt(b"zone1", b"turn1", b"tail1"))
+            .expect("first turn")
+            .collect::<Vec<_>>();
+        let _ = h.join();
+
+        let err = adapter
+            .stream(&sample_prompt(b"zone1-mutated", b"turn1", b"tail2"))
+            .err()
+            .expect("zone1 mutation must fail");
+        assert_eq!(
+            err,
+            ModelStreamError::PrefixCacheMutationViolation {
+                zone: "zone1",
+                expected_len: 5,
+                mismatch_offset: 5,
+            }
+        );
+    }
+}
