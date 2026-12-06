@@ -1,6 +1,6 @@
 # Delivery Sequence: M0 Initiate (Experimental)
 
-This document sequences the HexCore Sans-I/O hexagonal architecture into an experimental initiation milestone ([M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1), target `2026-12-31`), tracked in the [HexCore — M0: Initiate Project](https://github.com/users/kmosoti/projects/11) across six Epics and nineteen child issues. Every task maps directly to a boundary and verification gate in [01-sans-io-hexagonal-architecture.md](01-sans-io-hexagonal-architecture.md).
+This document sequences the HexCore Sans-I/O hexagonal architecture into an experimental initiation milestone ([M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1), target `2026-12-31`), tracked in the [HexCore — M0: Initiate Project](https://github.com/users/kmosoti/projects/11) across seven Epics and twenty-three child issues. Every task maps directly to a boundary and verification gate in [01-sans-io-hexagonal-architecture.md](01-sans-io-hexagonal-architecture.md).
 
 ## Phase Dependency Graph
 
@@ -13,6 +13,9 @@ flowchart TD
     E4 --> E5["Epic #19: Split-Trust Supervisor, WASM Bridge & OS Sandbox"]
     E2 --> E6["Epic #23: Progressive Topologies & Anti-Mocking Gates"]
     E5 --> E6
+    E2 --> E7["Epic #55: Sans-I/O Observability, Token Conservation & Custody"]
+    E3 --> E7
+    E4 --> E7
 ```
 
 ## Milestone and Epics Overview
@@ -25,6 +28,7 @@ flowchart TD
 | **[Epic #14](https://github.com/kmosoti/HexCore/issues/14)** | `phase:3-seams` | `hexcore-ports`, Adapters | Define Cordis-style Tripartite Seams (`!` and `DropGuard`), precedence interventions, custom-`Allocator` Handle Arena, and deferred MCP/Knowledge Graph ports. |
 | **[Epic #19](https://github.com/kmosoti/HexCore/issues/19)** | `phase:4-containment` | Supervisor & Sandbox | Define zero-syscall WASM script sandbox with runtime-value gating, Split-Trust Supervisor egress proxy, and OS kernel confinement. |
 | **[Epic #23](https://github.com/kmosoti/HexCore/issues/23)** | `phase:5-topologies` | Topology Adapters & Auditors | Define opt-in topologies (Single-Thread through Teamwork) with Git worktree isolation and `floor(log2(b))` anti-mocking gates. |
+| **[Epic #55](https://github.com/kmosoti/HexCore/issues/55)** | `phase:6-observability` | `hexcore-kernel`, `hexcore-ports`, Adapters | Enforce token conservation, orthogonal model-vs-harness inefficiency attribution, non-blocking FabricO11y pipelines, and grounded full-trajectory custody. |
 
 ## Sequenced Child Issues
 
@@ -76,3 +80,12 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | [#24](https://github.com/kmosoti/HexCore/issues/24) | Specify progressive opt-in topologies (Single-Thread, Planner/Executor, Swarm, Teamwork) with worktree isolation | `adapters/topology` | Escalation criteria, zero-token Swarm sleep board rules, Git worktree binding, and milestone successor rotation spec. |
 | [#25](https://github.com/kmosoti/HexCore/issues/25) | Specify Critic, Challenger, and Anti-Mocking Auditor gates with `floor(log2(b))` budget-halving bound | `adapters/verification` | Anti-mocking terminal proof checks and mathematical retry-budget halving termination invariant. |
+
+### Epic #55: Sans-I/O Observability, Token Conservation, and Trajectory Custody
+
+| Issue | Title | Target Boundary | Exit Evidence |
+| :--- | :--- | :--- | :--- |
+| [#56](https://github.com/kmosoti/HexCore/issues/56) | Define TokenBreakdown conservation laws and orthogonal Model vs. Harness inefficiency taxonomy in hexcore-kernel | `hexcore-kernel` | Conserved integer token accounting and pure `ClassificationInput` tests under `#![no_std]` and `wasm32-unknown-unknown`. |
+| [#57](https://github.com/kmosoti/HexCore/issues/57) | Define TelemetryPort in hexcore-ports and add intra-turn reasoning passback plus SSE timing in llm-openai-compat | `hexcore-ports`, `adapters/llm-openai-compat` | `TelemetryPort` trait contracts, intra-turn `reasoning_content` serialization, and SSE frame/TTFT timing tests. |
+| [#58](https://github.com/kmosoti/HexCore/issues/58) | Extract non-blocking FabricSpindlePipeline and InMemoryTelemetrySink into adapters/telemetry-fabrico11y | `adapters/telemetry-fabrico11y` | Bounded-channel backpressure, `<= 64` flat `json_log` keys, finite `metric` checks, and `xtask verify` inward-only compliance. |
+| [#59](https://github.com/kmosoti/HexCore/issues/59) | Route hexcore farm through kernel::step + PolicyGate with grounded repo tools and lossless full-trajectory JSONL | `hexcore-cli`, `hexcore-runtime` | Offline manifest and repo-confined fake test asserting `InMemoryTelemetrySink` records, citation verification, and JSONL schema. |

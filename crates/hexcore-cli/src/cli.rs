@@ -75,7 +75,7 @@ pub struct ExperimentOptions {
     pub bench_iters: u32,
 }
 
-/// Options for `hexcore farm` (50-task multi-turn tool-calling dataset farmer).
+/// Options for `hexcore farm` (multi-turn tool-calling dataset farmer & audit runner).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FarmOptions {
     pub llm_fake: bool,
@@ -86,6 +86,9 @@ pub struct FarmOptions {
     pub spot_fallback: Option<SpotFallback>,
     pub max_retries: Option<u32>,
     pub out_path: String,
+    pub manifest: Option<String>,
+    pub repos: Vec<(String, String)>,
+    pub reports_dir: Option<String>,
     pub limit: usize,
     pub concurrency: usize,
     pub max_turns: usize,
@@ -100,7 +103,7 @@ pub enum CliMode {
     Tui,
     Run(RunOptions),
     Experiment(ExperimentOptions),
-    Farm(FarmOptions),
+    Farm(Box<FarmOptions>),
     Ci { work_item: String, llm_fake: bool },
     Auth(AuthCommand),
     Config(ConfigCommand),
@@ -477,6 +480,9 @@ where
     let mut spot_fallback = None;
     let mut max_retries = None;
     let mut out_path = String::from("hexcore-farm.jsonl");
+    let mut manifest = None;
+    let mut repos: Vec<(String, String)> = Vec::new();
+    let mut reports_dir = None;
     let mut limit = 50usize;
     let mut concurrency = 4usize;
     let mut max_turns = 6usize;
@@ -521,6 +527,27 @@ where
             }
             "--out" => {
                 out_path = iter.next().ok_or("--out requires a file path")?;
+            }
+            "--manifest" => {
+                manifest = Some(iter.next().ok_or("--manifest requires a JSONL path")?);
+            }
+            "--repo" => {
+                let spec = iter.next().ok_or("--repo requires `<alias>=<directory>`")?;
+                let (alias, dir) = spec
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --repo `{spec}`; expected `<alias>=<dir>`"))?;
+                if alias.trim().is_empty() || dir.trim().is_empty() {
+                    return Err(format!(
+                        "invalid --repo `{spec}`; alias and directory must be non-empty"
+                    ));
+                }
+                repos.push((alias.trim().to_owned(), dir.trim().to_owned()));
+            }
+            "--reports-dir" => {
+                reports_dir = Some(
+                    iter.next()
+                        .ok_or("--reports-dir requires a directory path")?,
+                );
             }
             "--limit" => {
                 let raw = iter.next().ok_or("--limit requires a positive integer")?;
@@ -575,7 +602,7 @@ where
         }
     }
 
-    Ok(CliAction::Execute(CliMode::Farm(FarmOptions {
+    Ok(CliAction::Execute(CliMode::Farm(Box::new(FarmOptions {
         llm_fake,
         provider,
         base_url,
@@ -584,13 +611,16 @@ where
         spot_fallback,
         max_retries,
         out_path,
+        manifest,
+        repos,
+        reports_dir,
         limit,
         concurrency,
         max_turns,
         budget_usd,
         fabric_socket,
         no_fabric,
-    })))
+    }))))
 }
 
 fn parse_run<I>(mut iter: I, initial_prompt: Option<String>) -> Result<CliAction, String>
@@ -797,7 +827,8 @@ pub const fn usage_text() -> &'static str {
         "  hexcore experiment [--llm-fake] [--provider fireworks|local] [--model <id>]\n",
         "                     [--service-tier standard|spot|priority] [--budget-usd <usd>]\n",
         "                     [--bench-iters <n>]\n",
-        "  hexcore farm [--out <jsonl>] [--limit <1..50>] [--concurrency <n>] [--max-turns <n>]\n",
+        "  hexcore farm [--manifest <jsonl>] [--repo <alias>=<dir>]... [--reports-dir <dir>]\n",
+        "               [--out <jsonl>] [--limit <n>] [--concurrency <n>] [--max-turns <n>]\n",
         "               [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric] [--llm-fake]\n",
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
         "  hexcore run [--llm-fake] [--provider fireworks|local] [--base-url <url>]\n",
@@ -957,6 +988,53 @@ mod tests {
                 (String::from("PATH"), String::from("/usr/bin")),
                 (String::from("TERM"), String::from("xterm-256color")),
             ]
+        );
+    }
+
+    #[test]
+    fn parses_farm_manifest_repos_and_reports_flags() {
+        let parsed = parse_args(
+            [
+                "farm",
+                "--manifest",
+                "manifest.jsonl",
+                "--repo",
+                "fabrico11y=repo_a",
+                "--repo",
+                "hexcore=repo_b",
+                "--reports-dir",
+                "reports",
+                "--limit",
+                "60",
+                "--max-turns",
+                "10",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        match parsed {
+            Ok(CliAction::Execute(CliMode::Farm(opts))) => {
+                assert_eq!(opts.manifest.as_deref(), Some("manifest.jsonl"));
+                assert_eq!(
+                    opts.repos,
+                    vec![
+                        (String::from("fabrico11y"), String::from("repo_a")),
+                        (String::from("hexcore"), String::from("repo_b")),
+                    ]
+                );
+                assert_eq!(opts.reports_dir.as_deref(), Some("reports"));
+                assert_eq!(opts.limit, 60);
+                assert_eq!(opts.max_turns, 10);
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+        assert!(
+            parse_args(
+                ["farm", "--repo", "missing_equals"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
         );
     }
 }

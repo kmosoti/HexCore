@@ -83,11 +83,13 @@ dependencies = [
 name = "hexcore-cli"
 version = "0.1.0"
 dependencies = [
+ "hexcore-kernel",
  "hexcore-ports",
  "hexcore-runtime",
  "libc",
  "llm-fake",
  "llm-openai-compat",
+ "telemetry-fabrico11y",
 ]
 
 [[package]]
@@ -449,6 +451,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "telemetry-fabrico11y"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
 ]
 
 [[package]]

@@ -22,7 +22,7 @@ mod json;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hexcore_ports::containment::SecretLeaseMaterial;
 use hexcore_ports::model::{
@@ -186,6 +186,7 @@ pub enum ChatMessage {
     User(String),
     Assistant {
         content: String,
+        reasoning_content: Option<String>,
         tool_calls: Vec<ToolCallRecord>,
     },
     Tool {
@@ -488,7 +489,10 @@ impl OpenAiCompatAdapter {
         loop {
             let payload = build_payload(active_tier);
             match self.send_payload_once(endpoint, &payload) {
-                Ok(stream) => return Ok(stream),
+                Ok(mut stream) => {
+                    stream.capacity_retries = attempt;
+                    return Ok(stream);
+                }
                 Err(ModelStreamError::RateLimited { retry_after_ms }) => {
                     if attempt < policy.max_capacity_retries {
                         let seed = attempt_seed
@@ -504,7 +508,9 @@ impl OpenAiCompatAdapter {
                     {
                         active_tier = ServiceTier::Standard;
                         let fallback_payload = build_payload(active_tier);
-                        return self.send_payload_once(endpoint, &fallback_payload);
+                        let mut stream = self.send_payload_once(endpoint, &fallback_payload)?;
+                        stream.capacity_retries = attempt;
+                        return Ok(stream);
                     }
                     return Err(ModelStreamError::RateLimited { retry_after_ms });
                 }
@@ -553,6 +559,11 @@ pub struct OpenAiSseStream {
     partial_visible_bytes: usize,
     pending_stop: Option<StopReason>,
     finished: bool,
+    dispatch_instant: Instant,
+    ttft_ns: Option<u64>,
+    stream_ns: u64,
+    sse_frames: u32,
+    capacity_retries: u32,
 }
 
 impl OpenAiSseStream {
@@ -564,7 +575,30 @@ impl OpenAiSseStream {
             partial_visible_bytes: 0,
             pending_stop: None,
             finished: false,
+            dispatch_instant: Instant::now(),
+            ttft_ns: None,
+            stream_ns: 0,
+            sse_frames: 0,
+            capacity_retries: 0,
         }
+    }
+
+    /// Returns measured stream timing `(ttft_ns, stream_ns, sse_frames, capacity_retries)` (`O(1)`).
+    #[must_use]
+    pub fn timing(&self) -> (u64, u64, u32, u32) {
+        (
+            self.ttft_ns.unwrap_or(self.stream_ns),
+            self.stream_ns,
+            self.sse_frames,
+            self.capacity_retries,
+        )
+    }
+
+    fn elapsed_ns(&self) -> u64 {
+        self.dispatch_instant
+            .elapsed()
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64
     }
 
     fn parse_sse_data(&mut self, data: &str) -> Result<(), ModelStreamError> {
@@ -573,11 +607,17 @@ impl OpenAiSseStream {
             return Ok(());
         }
         if trimmed == "[DONE]" {
+            self.stream_ns = self.elapsed_ns();
             let reason = self.pending_stop.take().unwrap_or(StopReason::EndTurn);
             self.pending.push_back(ModelStreamDelta::Terminal(reason));
             self.finished = true;
             return Ok(());
         }
+
+        if self.ttft_ns.is_none() {
+            self.ttft_ns = Some(self.elapsed_ns());
+        }
+        self.sse_frames = self.sse_frames.saturating_add(1);
 
         let root = Json::parse(trimmed)
             .map_err(|err| ModelStreamError::MalformedProtocolFrame(format!("{err}: {trimmed}")))?;
@@ -697,6 +737,7 @@ impl Iterator for OpenAiSseStream {
             self.line_buf.clear();
             match self.reader.read_line(&mut self.line_buf) {
                 Ok(0) => {
+                    self.stream_ns = self.elapsed_ns();
                     self.finished = true;
                     return Some(Err(ModelStreamError::StreamDisconnected {
                         partial_visible_bytes: self.partial_visible_bytes,
@@ -714,11 +755,13 @@ impl Iterator for OpenAiSseStream {
                     buf.clear();
                     self.line_buf = buf;
                     if let Err(err) = res {
+                        self.stream_ns = self.elapsed_ns();
                         self.finished = true;
                         return Some(Err(err));
                     }
                 }
                 Err(_) => {
+                    self.stream_ns = self.elapsed_ns();
                     self.finished = true;
                     return Some(Err(ModelStreamError::StreamDisconnected {
                         partial_visible_bytes: self.partial_visible_bytes,
@@ -929,6 +972,7 @@ fn build_conversation_payload(
             }
             ChatMessage::Assistant {
                 content,
+                reasoning_content,
                 tool_calls,
             } => {
                 out.push_str("{\"role\":\"assistant\",\"content\":");
@@ -936,6 +980,12 @@ fn build_conversation_payload(
                     out.push_str("null");
                 } else {
                     push_json_str(&mut out, content);
+                }
+                if let Some(rc) = reasoning_content
+                    && !rc.is_empty()
+                {
+                    out.push_str(",\"reasoning_content\":");
+                    push_json_str(&mut out, rc);
                 }
                 if !tool_calls.is_empty() {
                     out.push_str(",\"tool_calls\":[");
@@ -1365,5 +1415,67 @@ mod tests {
         assert_eq!(reqs2.len(), 2);
         assert!(reqs2[0].contains("\"service_tier\":\"spot\""));
         assert!(!reqs2[1].contains("\"service_tier\""));
+    }
+
+    #[test]
+    fn conversation_payload_preserves_reasoning_content_and_sse_timing_records_frames() {
+        let msgs = vec![
+            ChatMessage::System(String::from("sys")),
+            ChatMessage::User(String::from("audit")),
+            ChatMessage::Assistant {
+                content: String::new(),
+                reasoning_content: Some(String::from("checking tool first")),
+                tool_calls: vec![ToolCallRecord {
+                    id: String::from("call_1"),
+                    name: String::from("read_file_slice"),
+                    arguments_json: String::from("{\"path\":\"lib.rs\"}"),
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: String::from("call_1"),
+                name: String::from("read_file_slice"),
+                content: String::from("fn ok() {}"),
+            },
+        ];
+        let payload = build_conversation_payload("m", &msgs, &[], 512, ServiceTier::Standard);
+        assert!(payload.contains("\"reasoning_content\":\"checking tool first\""));
+
+        let ok_sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step1\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":8},\"completion_tokens\":5,\"completion_tokens_details\":{\"reasoning_tokens\":3},\"total_tokens\":15}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned();
+        let err_429 =
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
+                .to_owned();
+        let (url, h) = spawn_seq_server(vec![err_429, ok_sse]);
+        let adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url,
+            model: String::from("m"),
+            api_key: None,
+            service_tier: ServiceTier::Standard,
+            retry_policy: RetryPolicy {
+                max_capacity_retries: 1,
+                base_backoff_ms: 1,
+                max_backoff_ms: 5,
+                spot_fallback: SpotFallback::None,
+            },
+            timeout_secs: 5,
+        })
+        .expect("adapter");
+        let mut stream = adapter
+            .stream_conversation(&msgs, &[], 512, 1)
+            .expect("stream");
+        let deltas: Vec<_> = (&mut stream)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("deltas");
+        assert!(deltas.len() >= 3);
+        let (ttft_ns, stream_ns, sse_frames, capacity_retries) = stream.timing();
+        assert!(stream_ns >= ttft_ns);
+        assert_eq!(sse_frames, 2);
+        assert_eq!(capacity_retries, 1);
+        let _ = h.join();
     }
 }

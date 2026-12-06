@@ -15,6 +15,7 @@ pub mod context;
 pub mod lease;
 pub mod ledger;
 pub mod step;
+pub mod telemetry;
 
 use alloc::vec::Vec;
 

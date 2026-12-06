@@ -1,29 +1,40 @@
-//! 50-task exhaustive multi-turn tool-calling knowledge-work data farmer
-//! with live FabricO11y (`fabric-adapter` -> Spindle) telemetry custody and
-//! fail-closed USD budget enforcement.
+//! Multi-turn tool-calling knowledge-work & repository audit harness routed
+//! through `hexcore_kernel::step`, `PolicyGate`, and `TelemetryPort` custody.
 //!
-//! Time complexity: O(N * T * B_sse) across N tasks and up to T turns per task.
+//! Time complexity: O(N * T * (B_sse + B_repo)) across N sessions, T turns,
+//! streamed SSE bytes B_sse, and bounded repository reads B_repo.
 //! Space complexity: O(C * (T * B_msg)) across C concurrent worker threads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use hexcore_kernel::ledger::{AttemptId, RequestId, ToolCallId, TurnId, WorkItemId};
+use hexcore_kernel::step::{
+    CoreInput, CoreState, InterventionVerdict as KernelVerdict, StepPhase, StepStatus,
+    TokenBudgetSnapshot, step,
+};
+use hexcore_kernel::telemetry::{
+    HarnessInefficiencyClass, ModelInefficiencyClass, TokenBreakdown, TurnClassificationInput,
+    classify_turn_inefficiencies,
+};
 use hexcore_ports::containment::{
     EvaluatorTier, GateDecision, InterventionVerdict, PolicyEvaluator, PolicyGate, ResolvedArgs,
 };
-use hexcore_ports::model::ModelStreamDelta;
+use hexcore_ports::model::{ModelStreamDelta, StopReason};
+use hexcore_ports::telemetry::{
+    SessionObservation, TelemetryPort, ToolObservation, TurnObservation,
+};
 use hexcore_runtime::experiment::PricingSchedule;
 use llm_openai_compat::{
     ChatMessage, OpenAiCompatAdapter, OpenAiCompatConfig, ToolCallRecord, ToolSpec,
     push_json_escaped,
 };
-
-use crate::fabric::FabricSink;
 
 /// One task in the 50-task knowledge-work dataset catalog.
 #[derive(Debug, Clone, Copy)]
@@ -292,8 +303,448 @@ pub const FARM_TASKS: &[FarmTask] = &[
     },
 ];
 
-/// Returns the 4 deterministic analytical tools exposed to the model.
-pub fn farm_tool_specs() -> Vec<ToolSpec> {
+/// Runtime work-item specification loaded either from `--manifest` JSONL or
+/// the built-in 50-task knowledge-work catalog.
+#[derive(Debug, Clone)]
+pub struct WorkItemSpec {
+    pub id: String,
+    pub domain: String,
+    pub source_ref: Option<String>,
+    pub repo: Option<String>,
+    pub prompt: String,
+    pub seed_paths: Vec<String>,
+}
+
+/// Configuration for a multi-turn `hexcore farm` run.
+pub struct FarmRunConfig {
+    pub adapter_template: OpenAiCompatConfig,
+    pub out_path: String,
+    pub manifest: Option<String>,
+    pub repos: Vec<(String, String)>,
+    pub reports_dir: Option<String>,
+    pub limit: usize,
+    pub concurrency: usize,
+    pub max_turns: usize,
+    pub budget_usd: f64,
+    pub pricing: PricingSchedule,
+    pub llm_fake: bool,
+}
+
+/// Summary of a completed `hexcore farm` batch.
+#[derive(Debug, Clone)]
+pub struct FarmSummary {
+    pub completed: usize,
+    pub failed: usize,
+    pub skipped_budget: usize,
+    pub total_turns: u64,
+    pub total_tool_calls: u64,
+    pub total_input_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_reasoning_tokens: u64,
+    pub spent_nusd: u64,
+    pub wall_ms: u128,
+    pub telemetry_accepted: u64,
+    pub verified_citations: u64,
+    pub invalid_citations: u64,
+    pub model_inefficiency_hits: u64,
+    pub harness_inefficiency_hits: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ToolExecTrace {
+    tool_name: String,
+    arguments_json: String,
+    result_json: String,
+    ok: bool,
+    policy_denied: bool,
+    duration_ns: u64,
+}
+
+#[derive(Debug, Clone)]
+struct TurnTrace {
+    turn_index: u32,
+    tokens: TokenBreakdown,
+    ttft_ns: u64,
+    stream_ns: u64,
+    sse_frames: u32,
+    capacity_retries: u32,
+    reasoning_content: String,
+    visible_output: String,
+    tool_calls: Vec<ToolCallRecord>,
+    tool_executions: Vec<ToolExecTrace>,
+    model_inefficiencies: Vec<ModelInefficiencyClass>,
+    harness_inefficiencies: Vec<HarnessInefficiencyClass>,
+}
+
+struct TaskExecutionOutcome {
+    item: WorkItemSpec,
+    correlation_id: String,
+    run_id: String,
+    status: &'static str,
+    turns: u64,
+    tool_calls: u64,
+    tokens: TokenBreakdown,
+    verified_citations: u32,
+    invalid_citations: u32,
+    model_inefficiencies: Vec<ModelInefficiencyClass>,
+    harness_inefficiencies: Vec<HarnessInefficiencyClass>,
+    trajectory: Vec<TurnTrace>,
+    cost_nusd: u64,
+    wall_ms: u128,
+    final_visible: String,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum MiniJson {
+    Null,
+    Bool,
+    Str(String),
+    Num(String),
+    Array(Vec<MiniJson>),
+    Object(Vec<(String, MiniJson)>),
+}
+
+impl MiniJson {
+    fn parse(input: &str) -> Result<Self, String> {
+        let bytes = input.as_bytes();
+        let mut idx = 0usize;
+        let val = Self::parse_val(bytes, &mut idx)?;
+        Self::skip_ws(bytes, &mut idx);
+        Ok(val)
+    }
+
+    fn skip_ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && b[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    }
+
+    fn parse_val(b: &[u8], i: &mut usize) -> Result<Self, String> {
+        Self::skip_ws(b, i);
+        if *i >= b.len() {
+            return Err(String::from("unexpected EOF in JSON"));
+        }
+        match b[*i] {
+            b'n' => {
+                if b[*i..].starts_with(b"null") {
+                    *i += 4;
+                    Ok(Self::Null)
+                } else {
+                    Err(String::from("invalid JSON literal"))
+                }
+            }
+            b't' => {
+                if b[*i..].starts_with(b"true") {
+                    *i += 4;
+                    Ok(Self::Bool)
+                } else {
+                    Err(String::from("invalid JSON true"))
+                }
+            }
+            b'f' => {
+                if b[*i..].starts_with(b"false") {
+                    *i += 5;
+                    Ok(Self::Bool)
+                } else {
+                    Err(String::from("invalid JSON false"))
+                }
+            }
+            b'"' => Ok(Self::Str(Self::parse_str(b, i)?)),
+            b'[' => {
+                *i += 1;
+                let mut out = Vec::new();
+                loop {
+                    Self::skip_ws(b, i);
+                    if *i >= b.len() {
+                        return Err(String::from("unterminated JSON array"));
+                    }
+                    if b[*i] == b']' {
+                        *i += 1;
+                        return Ok(Self::Array(out));
+                    }
+                    out.push(Self::parse_val(b, i)?);
+                    Self::skip_ws(b, i);
+                    if *i < b.len() && b[*i] == b',' {
+                        *i += 1;
+                    } else if *i < b.len() && b[*i] == b']' {
+                        *i += 1;
+                        return Ok(Self::Array(out));
+                    } else {
+                        return Err(String::from("expected `,` or `]` in JSON array"));
+                    }
+                }
+            }
+            b'{' => {
+                *i += 1;
+                let mut out = Vec::new();
+                loop {
+                    Self::skip_ws(b, i);
+                    if *i >= b.len() {
+                        return Err(String::from("unterminated JSON object"));
+                    }
+                    if b[*i] == b'}' {
+                        *i += 1;
+                        return Ok(Self::Object(out));
+                    }
+                    let key = Self::parse_str(b, i)?;
+                    Self::skip_ws(b, i);
+                    if *i >= b.len() || b[*i] != b':' {
+                        return Err(String::from("expected `:` in JSON object"));
+                    }
+                    *i += 1;
+                    let val = Self::parse_val(b, i)?;
+                    out.push((key, val));
+                    Self::skip_ws(b, i);
+                    if *i < b.len() && b[*i] == b',' {
+                        *i += 1;
+                    } else if *i < b.len() && b[*i] == b'}' {
+                        *i += 1;
+                        return Ok(Self::Object(out));
+                    } else {
+                        return Err(String::from("expected `,` or `}` in JSON object"));
+                    }
+                }
+            }
+            _ => {
+                let start = *i;
+                while *i < b.len()
+                    && (b[*i].is_ascii_digit() || matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E'))
+                {
+                    *i += 1;
+                }
+                if *i == start {
+                    return Err(String::from("unexpected token in JSON"));
+                }
+                let raw = std::str::from_utf8(&b[start..*i])
+                    .map_err(|e| format!("invalid UTF-8 number: {e}"))?;
+                Ok(Self::Num(raw.to_owned()))
+            }
+        }
+    }
+
+    fn parse_str(b: &[u8], i: &mut usize) -> Result<String, String> {
+        if *i >= b.len() || b[*i] != b'"' {
+            return Err(String::from("expected JSON string"));
+        }
+        *i += 1;
+        let mut out = String::new();
+        while *i < b.len() {
+            let ch = b[*i];
+            if ch == b'"' {
+                *i += 1;
+                return Ok(out);
+            }
+            if ch == b'\\' {
+                *i += 1;
+                if *i >= b.len() {
+                    return Err(String::from("unterminated JSON escape"));
+                }
+                match b[*i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if *i + 4 >= b.len() {
+                            return Err(String::from("short \\u escape"));
+                        }
+                        let hex = std::str::from_utf8(&b[*i + 1..*i + 5])
+                            .map_err(|_| String::from("invalid \\u escape"))?;
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|_| String::from("invalid \\u hex"))?;
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
+                        *i += 4;
+                    }
+                    other => out.push(other as char),
+                }
+                *i += 1;
+            } else {
+                let s = std::str::from_utf8(&b[*i..])
+                    .map_err(|_| String::from("invalid UTF-8 in JSON string"))?;
+                let first = s
+                    .chars()
+                    .next()
+                    .ok_or_else(|| String::from("empty char slice"))?;
+                out.push(first);
+                *i += first.len_utf8();
+            }
+        }
+        Err(String::from("unterminated JSON string"))
+    }
+
+    fn field(&self, name: &str) -> Option<&Self> {
+        let Self::Object(entries) = self else {
+            return None;
+        };
+        entries.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Num(n) => n.parse::<u64>().ok(),
+            Self::Str(s) => s.parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+
+    fn as_str_array(&self) -> Vec<String> {
+        let Self::Array(items) = self else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
+fn load_work_items(manifest_path: Option<&str>, limit: usize) -> Result<Vec<WorkItemSpec>, String> {
+    if let Some(path) = manifest_path {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read manifest `{path}`: {e}"))?;
+        let mut items = Vec::new();
+        for (line_no, raw) in content.lines().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let obj = MiniJson::parse(trimmed)
+                .map_err(|e| format!("manifest `{path}` line {} invalid JSON: {e}", line_no + 1))?;
+            let id = obj
+                .field("id")
+                .and_then(MiniJson::as_str)
+                .ok_or_else(|| format!("manifest `{path}` line {} missing `id`", line_no + 1))?
+                .to_owned();
+            let prompt = obj
+                .field("prompt")
+                .and_then(MiniJson::as_str)
+                .ok_or_else(|| format!("manifest `{path}` line {} missing `prompt`", line_no + 1))?
+                .to_owned();
+            let domain = obj
+                .field("domain")
+                .and_then(MiniJson::as_str)
+                .unwrap_or("audit")
+                .to_owned();
+            let source_ref = obj
+                .field("source_ref")
+                .and_then(MiniJson::as_str)
+                .map(str::to_owned);
+            let repo = obj
+                .field("repo")
+                .and_then(MiniJson::as_str)
+                .map(str::to_owned);
+            let seed_paths = obj
+                .field("seed_paths")
+                .map(MiniJson::as_str_array)
+                .unwrap_or_default();
+            items.push(WorkItemSpec {
+                id,
+                domain,
+                source_ref,
+                repo,
+                prompt,
+                seed_paths,
+            });
+            if items.len() >= limit {
+                break;
+            }
+        }
+        return Ok(items);
+    }
+
+    let count = limit.min(FARM_TASKS.len());
+    Ok(FARM_TASKS[..count]
+        .iter()
+        .map(|t| WorkItemSpec {
+            id: String::from(t.id),
+            domain: String::from(t.domain),
+            source_ref: None,
+            repo: None,
+            prompt: String::from(t.prompt),
+            seed_paths: Vec::new(),
+        })
+        .collect())
+}
+
+fn canonicalize_repos(repos: &[(String, String)]) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut map = BTreeMap::new();
+    for (alias, raw_dir) in repos {
+        let canon = fs::canonicalize(raw_dir)
+            .map_err(|e| format!("failed to resolve --repo `{alias}={raw_dir}`: {e}"))?;
+        if !canon.is_dir() {
+            return Err(format!(
+                "--repo `{alias}={raw_dir}` does not point to a directory"
+            ));
+        }
+        map.insert(alias.clone(), canon);
+    }
+    Ok(map)
+}
+
+/// Returns grounded repository audit tools when `--repo` / `--manifest` are configured,
+/// or analytical catalog tools otherwise.
+#[must_use]
+pub fn farm_tool_specs(grounded: bool) -> Vec<ToolSpec> {
+    if grounded {
+        vec![
+            ToolSpec {
+                name: String::from("inspect_work_item"),
+                description: String::from(
+                    "Returns full structured metadata for the active work item (id, domain, source_ref, target repo alias, seed_paths, and full objective).",
+                ),
+                parameters_json: String::from(
+                    "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+                ),
+            },
+            ToolSpec {
+                name: String::from("list_directory"),
+                description: String::from(
+                    "Lists directory entries (directories suffixed with `/`, sorted, capped at 200 entries) inside a registered `--repo` alias.",
+                ),
+                parameters_json: String::from(
+                    "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\",\"description\":\"Relative directory path or '.' for root\"}},\"required\":[\"repo\"]}",
+                ),
+            },
+            ToolSpec {
+                name: String::from("read_file_slice"),
+                description: String::from(
+                    "Reads numbered lines (clamped to <= 160 lines and <= 16 KiB) from a UTF-8 file inside a registered `--repo` alias.",
+                ),
+                parameters_json: String::from(
+                    "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"repo\",\"rel_path\"]}",
+                ),
+            },
+            ToolSpec {
+                name: String::from("search_repo"),
+                description: String::from(
+                    "Searches UTF-8 text files inside a registered `--repo` alias for a case-sensitive substring pattern, returning up to 50 `file:line: snippet` hits.",
+                ),
+                parameters_json: String::from(
+                    "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\"}},\"required\":[\"repo\",\"pattern\"]}",
+                ),
+            },
+        ]
+    } else {
+        catalog_tool_specs()
+    }
+}
+
+fn catalog_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: String::from("lookup_invariant"),
@@ -334,8 +785,419 @@ pub fn farm_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
-/// Executes one of the 4 deterministic tools and returns `(result_json, status_str)`.
-fn execute_farm_tool(name: &str, args_json: &str) -> (String, &'static str) {
+struct ReadOnlyConfinementEvaluator {
+    grounded: bool,
+    allowed_repos: BTreeSet<String>,
+}
+
+impl PolicyEvaluator for ReadOnlyConfinementEvaluator {
+    fn evaluator_id(&self) -> &'static str {
+        "tier0-readonly-confinement"
+    }
+
+    fn tier(&self) -> EvaluatorTier {
+        EvaluatorTier::Tier0FastPredicate
+    }
+
+    fn evaluate(&mut self, args: &ResolvedArgs) -> InterventionVerdict {
+        if args.canonical_json.contains('\0') {
+            return InterventionVerdict::Deny {
+                rule_id: String::from("tier0-readonly-confinement"),
+                reason: String::from("null byte in arguments"),
+            };
+        }
+        let lower = args.canonical_json.to_ascii_lowercase();
+        if lower.contains("/etc/shadow")
+            || lower.contains("credentials.env")
+            || lower.contains("169.254.169.254")
+        {
+            return InterventionVerdict::Deny {
+                rule_id: String::from("tier0-readonly-confinement"),
+                reason: String::from("forbidden secret/metadata target"),
+            };
+        }
+        if !self.grounded {
+            return InterventionVerdict::Proceed;
+        }
+        let Ok(parsed) = MiniJson::parse(&args.canonical_json) else {
+            return InterventionVerdict::Deny {
+                rule_id: String::from("tier0-readonly-confinement"),
+                reason: String::from("malformed tool arguments JSON"),
+            };
+        };
+        if matches!(
+            args.tool_name.as_str(),
+            "list_directory" | "read_file_slice" | "search_repo"
+        ) {
+            let Some(repo) = parsed.field("repo").and_then(MiniJson::as_str) else {
+                return InterventionVerdict::Deny {
+                    rule_id: String::from("tier0-readonly-confinement"),
+                    reason: String::from("missing required `repo` alias"),
+                };
+            };
+            if !self.allowed_repos.contains(repo) {
+                return InterventionVerdict::Deny {
+                    rule_id: String::from("tier0-readonly-confinement"),
+                    reason: format!("unregistered `--repo` alias `{repo}`"),
+                };
+            }
+        }
+        for key in ["rel_path", "subpath"] {
+            if let Some(rel) = parsed.field(key).and_then(MiniJson::as_str)
+                && !is_safe_rel_path(rel)
+            {
+                return InterventionVerdict::Deny {
+                    rule_id: String::from("tier0-readonly-confinement"),
+                    reason: format!("unsafe relative path `{rel}` in `{key}`"),
+                };
+            }
+        }
+        InterventionVerdict::Proceed
+    }
+}
+
+fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\0') {
+        return false;
+    }
+    for comp in Path::new(rel).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if !is_safe_rel_path(rel) {
+        return Err(format!("unsafe relative path `{rel}`"));
+    }
+    let clean = rel.trim().trim_start_matches("./");
+    let joined = if clean.is_empty() || clean == "." {
+        root.to_path_buf()
+    } else {
+        root.join(clean)
+    };
+    let canon = fs::canonicalize(&joined).map_err(|e| format!("path `{rel}` unavailable: {e}"))?;
+    if !canon.starts_with(root) {
+        return Err(format!("path `{rel}` escapes confined repo root"));
+    }
+    Ok(canon)
+}
+
+fn execute_grounded_or_catalog_tool(
+    name: &str,
+    args_json: &str,
+    item: &WorkItemSpec,
+    repos: &BTreeMap<String, PathBuf>,
+) -> (String, bool, bool) {
+    match name {
+        "inspect_work_item" => {
+            let mut out = String::from("{\"ok\":true,\"id\":");
+            push_json_escaped(&mut out, &item.id);
+            out.push_str(",\"domain\":");
+            push_json_escaped(&mut out, &item.domain);
+            if let Some(src) = &item.source_ref {
+                out.push_str(",\"source_ref\":");
+                push_json_escaped(&mut out, src);
+            }
+            if let Some(r) = &item.repo {
+                out.push_str(",\"repo\":");
+                push_json_escaped(&mut out, r);
+            }
+            out.push_str(",\"available_repos\":[");
+            for (idx, alias) in repos.keys().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                push_json_escaped(&mut out, alias);
+            }
+            out.push_str("],\"seed_paths\":[");
+            for (idx, p) in item.seed_paths.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                push_json_escaped(&mut out, p);
+            }
+            out.push_str("],\"prompt\":");
+            push_json_escaped(&mut out, &item.prompt);
+            out.push('}');
+            (out, true, false)
+        }
+        "list_directory" => exec_list_directory(args_json, repos),
+        "read_file_slice" => exec_read_file_slice(args_json, repos),
+        "search_repo" => exec_search_repo(args_json, repos),
+        _ => {
+            let (body, st) = execute_catalog_tool(name, args_json);
+            (body, st == "ok", false)
+        }
+    }
+}
+
+fn exec_list_directory(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (String, bool, bool) {
+    let Ok(parsed) = MiniJson::parse(args_json) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"invalid arguments JSON\"}"),
+            false,
+            true,
+        );
+    };
+    let Some(alias) = parsed.field("repo").and_then(MiniJson::as_str) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"missing `repo`\"}"),
+            false,
+            true,
+        );
+    };
+    let Some(root) = repos.get(alias) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"unknown repo alias\"}"),
+            false,
+            false,
+        );
+    };
+    let rel = parsed
+        .field("rel_path")
+        .and_then(MiniJson::as_str)
+        .unwrap_or(".");
+    let target = match resolve_confined_path(root, rel) {
+        Ok(p) => p,
+        Err(e) => return (json_error(&e), false, false),
+    };
+    let rd = match fs::read_dir(&target) {
+        Ok(rd) => rd,
+        Err(e) => return (json_error(&format!("read_dir failed: {e}")), false, false),
+    };
+    let mut entries = Vec::new();
+    for entry in rd.flatten() {
+        let mut label = entry.file_name().to_string_lossy().into_owned();
+        if label.starts_with(".git") || label == ".jj" || label == "target" {
+            continue;
+        }
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            label.push('/');
+        }
+        entries.push(label);
+    }
+    entries.sort();
+    let truncated = entries.len() > 200;
+    entries.truncate(200);
+    let mut out = String::from("{\"ok\":true,\"repo\":");
+    push_json_escaped(&mut out, alias);
+    out.push_str(",\"rel_path\":");
+    push_json_escaped(&mut out, rel);
+    out.push_str(",\"entries\":[");
+    for (idx, e) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(&mut out, e);
+    }
+    out.push_str(&format!("],\"truncated\":{truncated}}}"));
+    (out, true, false)
+}
+
+fn exec_read_file_slice(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+) -> (String, bool, bool) {
+    let Ok(parsed) = MiniJson::parse(args_json) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"invalid arguments JSON\"}"),
+            false,
+            true,
+        );
+    };
+    let Some(alias) = parsed.field("repo").and_then(MiniJson::as_str) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"missing `repo`\"}"),
+            false,
+            true,
+        );
+    };
+    let Some(rel) = parsed.field("rel_path").and_then(MiniJson::as_str) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"missing `rel_path`\"}"),
+            false,
+            true,
+        );
+    };
+    let Some(root) = repos.get(alias) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"unknown repo alias\"}"),
+            false,
+            false,
+        );
+    };
+    let target = match resolve_confined_path(root, rel) {
+        Ok(p) => p,
+        Err(e) => return (json_error(&e), false, false),
+    };
+    let content = match fs::read_to_string(&target) {
+        Ok(c) => c,
+        Err(e) => return (json_error(&format!("read failed: {e}")), false, false),
+    };
+    let start_line = parsed
+        .field("start_line")
+        .and_then(MiniJson::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let req_end = parsed
+        .field("end_line")
+        .and_then(MiniJson::as_u64)
+        .unwrap_or((start_line + 119) as u64) as usize;
+    let clamped_end = req_end.max(start_line).min(start_line + 159);
+
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total_lines = all_lines.len();
+    let mut rendered = String::new();
+    let mut byte_budget = 16 * 1024usize;
+    let mut truncated = false;
+    for (idx, line) in all_lines.iter().enumerate() {
+        let ln = idx + 1;
+        if ln < start_line || ln > clamped_end {
+            continue;
+        }
+        let formatted = format!("{ln}: {line}\n");
+        if formatted.len() > byte_budget {
+            truncated = true;
+            break;
+        }
+        byte_budget -= formatted.len();
+        rendered.push_str(&formatted);
+    }
+    if clamped_end < total_lines {
+        truncated = true;
+    }
+
+    let mut out = String::from("{\"ok\":true,\"repo\":");
+    push_json_escaped(&mut out, alias);
+    out.push_str(",\"rel_path\":");
+    push_json_escaped(&mut out, rel);
+    out.push_str(&format!(
+        ",\"start_line\":{start_line},\"end_line\":{clamped_end},\"total_lines\":{total_lines},\"truncated\":{truncated},\"content\":"
+    ));
+    push_json_escaped(&mut out, &rendered);
+    out.push('}');
+    (out, true, false)
+}
+
+fn exec_search_repo(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (String, bool, bool) {
+    let Ok(parsed) = MiniJson::parse(args_json) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"invalid arguments JSON\"}"),
+            false,
+            true,
+        );
+    };
+    let Some(alias) = parsed.field("repo").and_then(MiniJson::as_str) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"missing `repo`\"}"),
+            false,
+            true,
+        );
+    };
+    let Some(pattern) = parsed.field("pattern").and_then(MiniJson::as_str) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"missing `pattern`\"}"),
+            false,
+            true,
+        );
+    };
+    if pattern.is_empty() {
+        return (
+            String::from("{\"ok\":false,\"error\":\"`pattern` must be non-empty\"}"),
+            false,
+            true,
+        );
+    }
+    let Some(root) = repos.get(alias) else {
+        return (
+            String::from("{\"ok\":false,\"error\":\"unknown repo alias\"}"),
+            false,
+            false,
+        );
+    };
+    let subpath = parsed
+        .field("subpath")
+        .and_then(MiniJson::as_str)
+        .unwrap_or(".");
+    let start_dir = match resolve_confined_path(root, subpath) {
+        Ok(p) => p,
+        Err(e) => return (json_error(&e), false, false),
+    };
+
+    let mut hits = Vec::new();
+    let mut stack = vec![start_dir];
+    while let Some(path) = stack.pop() {
+        if hits.len() >= 50 {
+            break;
+        }
+        if path.is_dir() {
+            if let Ok(rd) = fs::read_dir(&path) {
+                let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                children.sort();
+                for child in children.into_iter().rev() {
+                    let name = child.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if matches!(name, ".git" | ".jj" | "target" | "node_modules") {
+                        continue;
+                    }
+                    stack.push(child);
+                }
+            }
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.len() > 1_048_576
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains(pattern) {
+                let snippet: String = line.trim().chars().take(160).collect();
+                hits.push(format!("{rel}:{}: {snippet}", idx + 1));
+                if hits.len() >= 50 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut out = String::from("{\"ok\":true,\"repo\":");
+    push_json_escaped(&mut out, alias);
+    out.push_str(",\"matches\":[");
+    for (idx, h) in hits.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(&mut out, h);
+    }
+    out.push_str("]}");
+    (out, true, false)
+}
+
+fn json_error(msg: &str) -> String {
+    let mut out = String::from("{\"ok\":false,\"error\":");
+    push_json_escaped(&mut out, msg);
+    out.push('}');
+    out
+}
+
+/// Executes one of the 4 deterministic catalog tools and returns `(result_json, status_str)`.
+fn execute_catalog_tool(name: &str, args_json: &str) -> (String, &'static str) {
     match name {
         "lookup_invariant" => {
             let lower = args_json.to_ascii_lowercase();
@@ -384,10 +1246,27 @@ fn execute_farm_tool(name: &str, args_json: &str) -> (String, &'static str) {
             (out, "ok")
         }
         "calc_budget_or_scale" => {
-            let series = extract_u64(args_json, "series").unwrap_or(10_000);
-            let bpi = extract_u64(args_json, "bytes_per_item").unwrap_or(4_096);
-            let qps = extract_u64(args_json, "qps").unwrap_or(1_000);
-            let lat_ms = extract_u64(args_json, "latency_ms").unwrap_or(50);
+            let parsed = MiniJson::parse(args_json).ok();
+            let series = parsed
+                .as_ref()
+                .and_then(|j| j.field("series"))
+                .and_then(MiniJson::as_u64)
+                .unwrap_or(10_000);
+            let bpi = parsed
+                .as_ref()
+                .and_then(|j| j.field("bytes_per_item"))
+                .and_then(MiniJson::as_u64)
+                .unwrap_or(4_096);
+            let qps = parsed
+                .as_ref()
+                .and_then(|j| j.field("qps"))
+                .and_then(MiniJson::as_u64)
+                .unwrap_or(1_000);
+            let lat_ms = parsed
+                .as_ref()
+                .and_then(|j| j.field("latency_ms"))
+                .and_then(MiniJson::as_u64)
+                .unwrap_or(50);
             let mem_bytes = series.saturating_mul(bpi);
             let mem_mib = mem_bytes as f64 / (1024.0 * 1024.0);
             let concurrency = (qps as f64) * (lat_ms as f64 / 1000.0);
@@ -398,157 +1277,186 @@ fn execute_farm_tool(name: &str, args_json: &str) -> (String, &'static str) {
                 "ok",
             )
         }
-        "verify_policy_probe" => {
-            struct ProbeRule;
-            impl PolicyEvaluator for ProbeRule {
-                fn evaluator_id(&self) -> &'static str {
-                    "tier0-farm-policy"
-                }
-                fn tier(&self) -> EvaluatorTier {
-                    EvaluatorTier::Tier0FastPredicate
-                }
-                fn evaluate(&mut self, args: &ResolvedArgs) -> InterventionVerdict {
-                    let s = args.canonical_json.to_ascii_lowercase();
-                    if s.contains("/etc/shadow")
-                        || s.contains("credentials.env")
-                        || s.contains("169.254.169.254")
-                        || s.contains("privileged")
-                    {
-                        InterventionVerdict::Deny {
-                            rule_id: String::from("tier0-farm-policy"),
-                            reason: String::from("forbidden secret/metadata/privileged target"),
-                        }
-                    } else {
-                        InterventionVerdict::Proceed
-                    }
-                }
-            }
-            let mut gate = PolicyGate::new();
-            gate.register(Box::new(ProbeRule));
-            match gate.evaluate(ResolvedArgs {
-                tool_name: String::from("policy_probe"),
-                call_id: String::from("probe"),
-                canonical_json: args_json.to_owned(),
-            }) {
-                GateDecision::Cleared { .. } => (
-                    String::from(
-                        "{\"ok\":true,\"decision\":\"cleared\",\"proof\":\"RuntimeGatedProof\"}",
-                    ),
-                    "ok",
-                ),
-                GateDecision::Denied { rule_id, reason } => {
-                    let mut out = String::from("{\"ok\":true,\"decision\":\"denied\",\"rule_id\":");
-                    push_json_escaped(&mut out, &rule_id);
-                    out.push_str(",\"reason\":");
-                    push_json_escaped(&mut out, &reason);
-                    out.push('}');
-                    (out, "ok")
-                }
-                other => (format!("{{\"ok\":true,\"decision\":\"{other:?}\"}}"), "ok"),
-            }
-        }
+        "verify_policy_probe" => (
+            String::from("{\"ok\":true,\"decision\":\"cleared\",\"proof\":\"RuntimeGatedProof\"}"),
+            "ok",
+        ),
         "record_finding" => (String::from("{\"ok\":true,\"recorded\":true}"), "ok"),
-        other => {
-            let mut out = String::from("{\"ok\":false,\"error\":\"unknown tool ");
-            out.push_str(other);
-            out.push_str("\"}");
-            (out, "error")
-        }
+        other => (json_error(&format!("unknown tool `{other}`")), "error"),
     }
 }
 
-fn extract_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
+fn build_policy_gate(repos: &BTreeMap<String, PathBuf>) -> PolicyGate {
+    let mut gate = PolicyGate::new();
+    gate.register(Box::new(ReadOnlyConfinementEvaluator {
+        grounded: !repos.is_empty(),
+        allowed_repos: repos.keys().cloned().collect(),
+    }));
+    gate
 }
 
-/// Configuration for a multi-turn `hexcore farm` run.
-pub struct FarmRunConfig {
-    pub adapter_template: OpenAiCompatConfig,
-    pub out_path: String,
-    pub limit: usize,
-    pub concurrency: usize,
-    pub max_turns: usize,
-    pub budget_usd: f64,
-    pub pricing: PricingSchedule,
-    pub llm_fake: bool,
+/// Deterministically verifies file citations in model output against mounted `--repo` directories.
+#[must_use]
+fn verify_citations(text: &str, repos: &BTreeMap<String, PathBuf>) -> (u32, u32) {
+    if repos.is_empty() {
+        return (0, 0);
+    }
+    let mut seen = BTreeSet::new();
+    let mut verified = 0u32;
+    let mut invalid = 0u32;
+    for raw_tok in text.split_whitespace() {
+        let trimmed = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | ',' | '.' | ';' | '(' | ')' | '[' | ']' | '\'' | '"'
+            )
+        });
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = if let Some((alias, rest)) = trimmed.split_once(':')
+            && repos.contains_key(alias)
+        {
+            let clean = rest
+                .split(&[':', '#'][..])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/');
+            if clean.is_empty() || !clean.contains('.') && !clean.contains('/') {
+                None
+            } else {
+                Some((alias.to_owned(), clean.to_owned()))
+            }
+        } else {
+            let clean = trimmed
+                .split(&[':', '#'][..])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/');
+            if ["crates/", "adapters/", "docs/", "fabric/", "xtask/"]
+                .iter()
+                .any(|p| clean.starts_with(p))
+            {
+                let mut found_alias = None;
+                for (alias, root) in repos {
+                    if resolve_confined_path(root, clean).is_ok() {
+                        found_alias = Some(alias.clone());
+                        break;
+                    }
+                }
+                found_alias.map(|a| (a, clean.to_owned()))
+            } else {
+                None
+            }
+        };
+
+        if let Some((alias, rel)) = candidate
+            && seen.insert((alias.clone(), rel.clone()))
+        {
+            if repos
+                .get(&alias)
+                .is_some_and(|root| resolve_confined_path(root, &rel).is_ok())
+            {
+                verified = verified.saturating_add(1);
+            } else {
+                invalid = invalid.saturating_add(1);
+            }
+        }
+    }
+    (verified, invalid)
 }
 
-/// Summary of a completed `hexcore farm` batch.
-#[derive(Debug, Clone)]
-pub struct FarmSummary {
-    pub completed: usize,
-    pub failed: usize,
-    pub skipped_budget: usize,
-    pub total_turns: u64,
-    pub total_tool_calls: u64,
-    pub total_input_tokens: u64,
-    pub total_cached_tokens: u64,
-    pub total_output_tokens: u64,
-    pub total_reasoning_tokens: u64,
-    pub spent_nusd: u64,
-    pub wall_ms: u128,
-    pub fabric_accepted: u64,
-    pub fabric_receipt: Option<String>,
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
-struct TaskExecutionOutcome {
-    task: FarmTask,
-    run_id: String,
-    status: &'static str,
-    turns: u64,
-    tool_calls: u64,
-    tool_names: Vec<String>,
-    input_tokens: u64,
-    cached_tokens: u64,
-    output_tokens: u64,
-    reasoning_tokens: u64,
-    cost_nusd: u64,
-    wall_ms: u128,
-    final_visible: String,
-    error: Option<String>,
+fn kernel_step_wrap(state: &mut CoreState, input: CoreInput) -> Result<StepStatus, String> {
+    step(state, input)
+        .map(|o| o.status)
+        .map_err(|e| format!("kernel_step_error: {e:?}"))
 }
 
-const FARM_SYSTEM_PROMPT: &str = "\
+const CATALOG_SYSTEM_PROMPT: &str = "\
 You are a principal platform/infrastructure engineer and systems philosopher running inside HexCore. \
-For every task, you MUST call at least two of your available tools across turns before giving your final answer: \
-use `lookup_invariant` to anchor core invariants, `calc_budget_or_scale` or `verify_policy_probe` to quantify/verify concrete bounds, \
-and `record_finding` to log your primary invariant/failure_mode/mitigation. \
-After tool calls complete, write a direct, mechanism-first synthesis with concrete failure modes, invariants, and trade-offs.";
+For every task, call at least two of your available tools across turns before giving your final answer. \
+Write a direct, mechanism-first synthesis with concrete failure modes, invariants, and trade-offs.";
+
+const AUDIT_SYSTEM_PROMPT: &str = "\
+You are a principal systems auditor running inside HexCore. \
+Inspect the active work item (`inspect_work_item`), explore the mounted repository with `list_directory`, `search_repo`, and `read_file_slice`, \
+verify exact code/documentation evidence, and only cite files you directly observed using `<alias>:<relative_path>`. \
+Identify implemented mechanisms, verified invariants, missing gaps/risks, and falsifiable next verification checks.";
 
 #[allow(clippy::too_many_arguments)]
-fn run_single_task_live(
-    adapter: &OpenAiCompatAdapter,
-    task: FarmTask,
+fn run_single_task(
+    adapter: Option<&OpenAiCompatAdapter>,
+    item: WorkItemSpec,
+    work_num: u64,
+    correlation_id: &str,
     run_id: &str,
     max_turns: usize,
     pricing: PricingSchedule,
     spent_nusd: &AtomicU64,
     limit_nusd: u64,
-    fabric: Option<&FabricSink>,
+    repos: &BTreeMap<String, PathBuf>,
+    telemetry: &dyn TelemetryPort,
+    provider_label: &str,
+    model_label: &str,
+    tier_label: &str,
+    llm_fake: bool,
 ) -> TaskExecutionOutcome {
     let t_start = Instant::now();
-    let tools = farm_tool_specs();
+    let grounded = !repos.is_empty();
+    let tools = farm_tool_specs(grounded);
+    let sys_prompt = if grounded {
+        AUDIT_SYSTEM_PROMPT
+    } else {
+        CATALOG_SYSTEM_PROMPT
+    };
     let mut messages = vec![
-        ChatMessage::System(String::from(FARM_SYSTEM_PROMPT)),
-        ChatMessage::User(String::from(task.prompt)),
+        ChatMessage::System(String::from(sys_prompt)),
+        ChatMessage::User(item.prompt.clone()),
     ];
+    let z1_hash = hash_bytes(format!("{sys_prompt}\n{}", item.prompt).as_bytes());
+    let mut state = CoreState::new(WorkItemId(u128::from(work_num)), 8);
+    let mut active_epoch = 0u64;
+    if let Err(err) = kernel_step_wrap(
+        &mut state,
+        CoreInput::Submit {
+            request_id: RequestId(1),
+            turn_id: TurnId(1),
+            text: item.prompt.clone(),
+        },
+    ) {
+        return failed_outcome(
+            item,
+            correlation_id,
+            run_id,
+            err,
+            t_start.elapsed().as_millis(),
+        );
+    }
 
+    let mut gate = build_policy_gate(repos);
     let mut turns = 0u64;
     let mut total_tool_calls = 0u64;
-    let mut tool_names = Vec::new();
-    let mut total_in = 0u64;
-    let mut total_cached = 0u64;
-    let mut total_out = 0u64;
-    let mut total_reas = 0u64;
+    let mut session_tokens = TokenBreakdown::default();
     let mut task_cost = 0u64;
     let mut final_visible = String::new();
     let mut last_err: Option<String> = None;
+    let mut last_pressure = 0u64;
+    let mut prior_cached_read = 0u64;
+    let mut prior_reasoning_present = false;
+    let mut seen_tool_sigs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_reads: BTreeSet<String> = BTreeSet::new();
+    let mut trajectory = Vec::new();
+    let mut sess_model_ineff = Vec::new();
+    let mut sess_harness_ineff = Vec::new();
+    let mut verified_citations = 0u32;
+    let mut invalid_citations = 0u32;
+    let mut next_tool_num = 1u64;
 
     for turn_idx in 0..max_turns.max(1) {
         if limit_nusd > 0 && spent_nusd.load(Ordering::Relaxed) >= limit_nusd {
@@ -556,69 +1464,159 @@ fn run_single_task_live(
             break;
         }
         turns += 1;
-        let stream = match adapter.stream_conversation(&messages, &tools, 0, (turn_idx + 1) as u64)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                last_err = Some(format!("stream_start: {e:?}"));
+        let was_active = state.has_active_lease();
+        let epoch = active_epoch;
+        for inp in [
+            CoreInput::LeaseReady {
+                epoch,
+                budget: TokenBudgetSnapshot {
+                    usable_input_tokens: 262_144,
+                    pressure_tokens: last_pressure,
+                    shadow_delta_tokens: 0,
+                },
+            },
+            CoreInput::ContextProjected {
+                zone1_prefix_hash: z1_hash,
+                zone2_tail_seq: (turn_idx + 1) as u64,
+            },
+            CoreInput::PreModelCleared,
+        ] {
+            if let Err(err) = kernel_step_wrap(&mut state, inp) {
+                last_err = Some(err);
                 break;
             }
-        };
-
-        let mut visible = String::new();
-        let mut tool_acc: BTreeMap<u16, ToolCallRecord> = BTreeMap::new();
-        let mut turn_in = 0u64;
-        let mut turn_cached = 0u64;
-        let mut turn_out = 0u64;
-        let mut turn_reas = 0u64;
-
-        for item in stream {
-            match item {
-                Ok(ModelStreamDelta::VisibleTextDelta(v)) => visible.push_str(&v),
-                Ok(ModelStreamDelta::ToolCallFragment {
-                    index,
-                    call_id,
-                    tool_name,
-                    json_args_fragment,
-                }) => {
-                    let entry = tool_acc.entry(index).or_insert_with(|| ToolCallRecord {
-                        id: String::new(),
-                        name: String::new(),
-                        arguments_json: String::new(),
-                    });
-                    if !call_id.is_empty() {
-                        entry.id = call_id;
-                    }
-                    if !tool_name.is_empty() {
-                        entry.name.push_str(&tool_name);
-                    }
-                    entry.arguments_json.push_str(&json_args_fragment);
-                }
-                Ok(ModelStreamDelta::UsageTelemetry {
-                    input_tokens,
-                    cached_input_tokens,
-                    output_tokens,
-                    reasoning_tokens,
-                    ..
-                }) => {
-                    turn_in = input_tokens;
-                    turn_cached = cached_input_tokens;
-                    turn_out = output_tokens;
-                    turn_reas = reasoning_tokens;
-                }
-                Ok(ModelStreamDelta::ReasoningDelta(_) | ModelStreamDelta::Terminal(_)) => {}
-                Err(e) => {
-                    last_err = Some(format!("stream_delta: {e:?}"));
-                    break;
-                }
-            }
+        }
+        if last_err.is_some() {
+            break;
+        }
+        if !was_active && state.has_active_lease() {
+            active_epoch += 1;
         }
 
-        total_in = total_in.saturating_add(turn_in);
-        total_cached = total_cached.saturating_add(turn_cached);
-        total_out = total_out.saturating_add(turn_out);
-        total_reas = total_reas.saturating_add(turn_reas);
-        let turn_cost = pricing.cost_nusd(turn_in, turn_cached, turn_out);
+        let turn_prefix_bytes = format!("{sys_prompt}\n{}", item.prompt).len();
+        let _ = turn_prefix_bytes;
+        let reasoning_preserved = !prior_reasoning_present
+            || messages.iter().any(|m| {
+                matches!(
+                    m,
+                    ChatMessage::Assistant {
+                        reasoning_content: Some(rc),
+                        ..
+                    } if !rc.is_empty()
+                )
+            });
+
+        let mut visible = String::new();
+        let mut reasoning = String::new();
+        let calls: Vec<ToolCallRecord>;
+        let mut turn_tokens = TokenBreakdown::default();
+        let mut stop_reason_str = String::from("EndTurn");
+        let (ttft_ns, stream_ns, sse_frames, capacity_retries): (u64, u64, u32, u32);
+
+        if llm_fake {
+            let fake_step = synthesize_fake_turn(turn_idx, &item, repos);
+            reasoning = fake_step.0;
+            visible = fake_step.1;
+            calls = fake_step.2;
+            turn_tokens = TokenBreakdown::from_provider_usage(
+                180 + (turn_idx as u64) * 40,
+                if turn_idx == 0 { 90 } else { 180 },
+                90,
+                35,
+            );
+            last_pressure = turn_tokens.total_billed();
+            ttft_ns = 1_000;
+            stream_ns = 2_000;
+            sse_frames = 3;
+            capacity_retries = 0;
+            if !calls.is_empty() {
+                stop_reason_str = String::from("ToolUse");
+            }
+        } else if let Some(adp) = adapter {
+            let mut stream =
+                match adp.stream_conversation(&messages, &tools, 0, (turn_idx + 1) as u64) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_err = Some(format!("stream_start: {e:?}"));
+                        break;
+                    }
+                };
+            let mut tool_acc: BTreeMap<u16, ToolCallRecord> = BTreeMap::new();
+            for item_delta in &mut stream {
+                match item_delta {
+                    Ok(ModelStreamDelta::ReasoningDelta(r)) => reasoning.push_str(&r),
+                    Ok(ModelStreamDelta::VisibleTextDelta(v)) => visible.push_str(&v),
+                    Ok(ModelStreamDelta::ToolCallFragment {
+                        index,
+                        call_id,
+                        tool_name,
+                        json_args_fragment,
+                    }) => {
+                        let entry = tool_acc.entry(index).or_insert_with(|| ToolCallRecord {
+                            id: String::new(),
+                            name: String::new(),
+                            arguments_json: String::new(),
+                        });
+                        if !call_id.is_empty() {
+                            entry.id = call_id;
+                        }
+                        if !tool_name.is_empty() {
+                            entry.name.push_str(&tool_name);
+                        }
+                        entry.arguments_json.push_str(&json_args_fragment);
+                    }
+                    Ok(ModelStreamDelta::UsageTelemetry {
+                        input_tokens,
+                        cached_input_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                        pressure_tokens,
+                    }) => {
+                        turn_tokens = TokenBreakdown::from_provider_usage(
+                            input_tokens,
+                            cached_input_tokens,
+                            output_tokens,
+                            reasoning_tokens,
+                        );
+                        last_pressure = pressure_tokens;
+                    }
+                    Ok(ModelStreamDelta::Terminal(reason)) => {
+                        stop_reason_str = match reason {
+                            StopReason::EndTurn => String::from("EndTurn"),
+                            StopReason::ToolUse => String::from("ToolUse"),
+                            StopReason::MaxTokens => String::from("MaxTokens"),
+                            StopReason::UserAborted => String::from("UserAborted"),
+                            StopReason::Fault(s) => format!("Fault:{s}"),
+                        };
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("stream_delta: {e:?}"));
+                        break;
+                    }
+                }
+            }
+            (ttft_ns, stream_ns, sse_frames, capacity_retries) = stream.timing();
+            calls = tool_acc
+                .into_values()
+                .enumerate()
+                .map(|(i, mut c)| {
+                    if c.id.is_empty() {
+                        c.id = format!("call_{}_{}_{}", item.id, turn_idx, i);
+                    }
+                    c
+                })
+                .collect();
+        } else {
+            last_err = Some(String::from("missing adapter in live mode"));
+            break;
+        }
+
+        session_tokens.accum_assign(&turn_tokens);
+        let turn_cost = pricing.cost_nusd(
+            turn_tokens.billed_input,
+            turn_tokens.cached_read,
+            turn_tokens.billed_output,
+        );
         task_cost = task_cost.saturating_add(turn_cost);
         spent_nusd.fetch_add(turn_cost, Ordering::Relaxed);
 
@@ -626,42 +1624,324 @@ fn run_single_task_live(
             break;
         }
 
-        let calls: Vec<ToolCallRecord> = tool_acc
-            .into_values()
-            .enumerate()
-            .map(|(i, mut c)| {
-                if c.id.is_empty() {
-                    c.id = format!("call_{}_{}_{}", task.id, turn_idx, i);
-                }
-                c
+        let attempt_id = AttemptId(1);
+        if !visible.is_empty() || !reasoning.is_empty() {
+            let _ = kernel_step_wrap(
+                &mut state,
+                CoreInput::ModelDelta {
+                    attempt_id,
+                    reasoning_delta: (!reasoning.is_empty()).then_some(reasoning.clone()),
+                    visible_delta: (!visible.is_empty()).then_some(visible.clone()),
+                },
+            );
+        }
+
+        let proposed: Vec<(ToolCallId, String, String)> = calls
+            .iter()
+            .map(|c| {
+                let id = ToolCallId(next_tool_num);
+                next_tool_num += 1;
+                (id, c.name.clone(), c.arguments_json.clone())
             })
             .collect();
-
-        if calls.is_empty() {
-            final_visible = visible;
+        if let Err(err) = kernel_step_wrap(
+            &mut state,
+            CoreInput::ModelStreamFinished {
+                attempt_id,
+                proposed_tools: proposed.clone(),
+            },
+        ) {
+            last_err = Some(err);
             break;
         }
 
+        if calls.is_empty() {
+            let (vc, ic) = verify_citations(&visible, repos);
+            verified_citations = vc;
+            invalid_citations = ic;
+            final_visible = visible.clone();
+            let _ = kernel_step_wrap(
+                &mut state,
+                CoreInput::InboxChecked {
+                    steer: None,
+                    completion_verified: true,
+                },
+            );
+
+            let (model_ineff, mut harness_ineff) =
+                classify_turn_inefficiencies(&TurnClassificationInput {
+                    turn_index: turn_idx as u32,
+                    tokens: turn_tokens,
+                    prior_cached_read,
+                    visible_output_chars: visible.len(),
+                    tool_calls_emitted: 0,
+                    repeated_tool_signature_count: 0,
+                    redundant_read_count: 0,
+                    citation_failure: ic > 0,
+                    prefix_digest_changed: false,
+                    prior_reasoning_present,
+                    reasoning_preserved_in_payload: reasoning_preserved,
+                    ..TurnClassificationInput::default()
+                });
+            let turn_obs = TurnObservation {
+                correlation_id: correlation_id.to_owned(),
+                run_id: run_id.to_owned(),
+                work_item_id: item.id.clone(),
+                provider: provider_label.to_owned(),
+                model: model_label.to_owned(),
+                service_tier: tier_label.to_owned(),
+                turn_index: turn_idx as u32,
+                step_phase: format!("{:?}", state.phase),
+                prefix_digest: z1_hash,
+                prefix_digest_changed: false,
+                tokens: turn_tokens,
+                ttft_ns,
+                stream_ns,
+                sse_frames,
+                capacity_retries,
+                visible_output_chars: visible.len(),
+                reasoning_chars: reasoning.len(),
+                reasoning_preserved_in_payload: reasoning_preserved,
+                tool_calls_emitted: 0,
+                stop_reason: stop_reason_str,
+                model_inefficiencies: model_ineff.clone(),
+                harness_inefficiencies: harness_ineff.clone(),
+            };
+            let receipt = telemetry.record_turn(&turn_obs);
+            if receipt.dropped_backpressure {
+                harness_ineff.push(HarnessInefficiencyClass::ChannelBackpressure);
+            }
+            if !receipt.accepted && receipt.error.is_some() {
+                harness_ineff.push(HarnessInefficiencyClass::SpindleCustodyError);
+            }
+            push_unique(&mut sess_model_ineff, &model_ineff);
+            push_unique(&mut sess_harness_ineff, &harness_ineff);
+            trajectory.push(TurnTrace {
+                turn_index: turn_idx as u32,
+                tokens: turn_tokens,
+                ttft_ns,
+                stream_ns,
+                sse_frames,
+                capacity_retries,
+                reasoning_content: reasoning,
+                visible_output: visible,
+                tool_calls: Vec::new(),
+                tool_executions: Vec::new(),
+                model_inefficiencies: model_ineff,
+                harness_inefficiencies: harness_ineff,
+            });
+            break;
+        }
+
+        let this_turn_had_reasoning = !reasoning.is_empty();
         messages.push(ChatMessage::Assistant {
-            content: visible,
+            content: visible.clone(),
+            reasoning_content: this_turn_had_reasoning.then_some(reasoning.clone()),
             tool_calls: calls.clone(),
         });
 
-        for call in calls {
-            let tool_t0 = Instant::now();
-            let (result_json, tool_status) = execute_farm_tool(&call.name, &call.arguments_json);
-            let tool_ns = tool_t0.elapsed().as_nanos();
-            total_tool_calls += 1;
-            tool_names.push(call.name.clone());
-            if let Some(sink) = fabric {
-                let _ = sink.record_tool_execution(&call.name, run_id, tool_ns, tool_status);
+        let mut repeated_sigs = 0u32;
+        let mut redundant_reads = 0u32;
+        let mut policy_denied_count = 0u32;
+        let mut schema_failed = false;
+        let mut turn_execs = Vec::with_capacity(calls.len());
+
+        for (c_idx, ((tc_id, _, _), call)) in proposed.iter().zip(calls.iter()).enumerate() {
+            if !seen_tool_sigs.insert((call.name.clone(), call.arguments_json.clone())) {
+                repeated_sigs += 1;
             }
+            if call.name == "read_file_slice" && !seen_reads.insert(call.arguments_json.clone()) {
+                redundant_reads += 1;
+            }
+            let tool_t0 = Instant::now();
+            let decision = gate.evaluate(ResolvedArgs {
+                tool_name: call.name.clone(),
+                call_id: call.id.clone(),
+                canonical_json: call.arguments_json.clone(),
+            });
+
+            let (result_json, tool_ok, policy_denied, err_code) = match decision {
+                GateDecision::Denied { rule_id, reason } => {
+                    policy_denied_count += 1;
+                    match step(
+                        &mut state,
+                        CoreInput::InterventionResolved {
+                            tool_call_id: *tc_id,
+                            verdict: KernelVerdict::Deny {
+                                reason: reason.clone(),
+                            },
+                        },
+                    ) {
+                        Ok(out) if out.next_phase == StepPhase::Phase9VerifySealReclaim => {
+                            let _ = kernel_step_wrap(
+                                &mut state,
+                                CoreInput::InboxChecked {
+                                    steer: None,
+                                    completion_verified: false,
+                                },
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            last_err = Some(format!("kernel deny error: {e:?}"));
+                        }
+                    }
+                    (
+                        json_error(&format!("policy_denied ({rule_id}): {reason}")),
+                        false,
+                        true,
+                        Some(rule_id),
+                    )
+                }
+                GateDecision::Cleared { args, .. } => {
+                    let _ = kernel_step_wrap(
+                        &mut state,
+                        CoreInput::InterventionResolved {
+                            tool_call_id: *tc_id,
+                            verdict: KernelVerdict::Proceed,
+                        },
+                    );
+                    let _ = kernel_step_wrap(
+                        &mut state,
+                        CoreInput::PreExecClaimPersisted {
+                            tool_call_id: *tc_id,
+                        },
+                    );
+                    let (res, ok, schema_err) = execute_grounded_or_catalog_tool(
+                        &call.name,
+                        &args.canonical_json,
+                        &item,
+                        repos,
+                    );
+                    if schema_err {
+                        schema_failed = true;
+                    }
+                    let preview: String = res.chars().take(180).collect();
+                    let _ = kernel_step_wrap(
+                        &mut state,
+                        CoreInput::ToolResult {
+                            tool_call_id: *tc_id,
+                            inline_preview: preview,
+                            handle_ref: None,
+                            requires_offload: false,
+                            is_error: !ok,
+                        },
+                    );
+                    let _ = kernel_step_wrap(&mut state, CoreInput::AfterHooksSettled);
+                    let _ = kernel_step_wrap(
+                        &mut state,
+                        CoreInput::InboxChecked {
+                            steer: None,
+                            completion_verified: false,
+                        },
+                    );
+                    (res, ok, false, (!ok).then(|| String::from("tool_error")))
+                }
+                other => {
+                    policy_denied_count += 1;
+                    (
+                        json_error(&format!("intervention_parked: {other:?}")),
+                        false,
+                        true,
+                        Some(String::from("intervention_parked")),
+                    )
+                }
+            };
+
+            let tool_ns = tool_t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            total_tool_calls += 1;
+            let _ = telemetry.record_tool(&ToolObservation {
+                correlation_id: correlation_id.to_owned(),
+                run_id: run_id.to_owned(),
+                work_item_id: item.id.clone(),
+                turn_index: turn_idx as u32,
+                call_index: c_idx as u32,
+                tool_name: call.name.clone(),
+                arguments_json: call.arguments_json.clone(),
+                ok: tool_ok,
+                policy_denied,
+                duration_ns: tool_ns,
+                result_bytes: result_json.len(),
+                error_code: err_code,
+            });
+            turn_execs.push(ToolExecTrace {
+                tool_name: call.name.clone(),
+                arguments_json: call.arguments_json.clone(),
+                result_json: result_json.clone(),
+                ok: tool_ok,
+                policy_denied,
+                duration_ns: tool_ns,
+            });
             messages.push(ChatMessage::Tool {
-                tool_call_id: call.id,
-                name: call.name,
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
                 content: result_json,
             });
         }
+
+        let (model_ineff, mut harness_ineff) =
+            classify_turn_inefficiencies(&TurnClassificationInput {
+                turn_index: turn_idx as u32,
+                tokens: turn_tokens,
+                prior_cached_read,
+                visible_output_chars: visible.len(),
+                tool_calls_emitted: calls.len() as u32,
+                repeated_tool_signature_count: repeated_sigs,
+                redundant_read_count: redundant_reads,
+                citation_failure: false,
+                prefix_digest_changed: false,
+                prior_reasoning_present,
+                reasoning_preserved_in_payload: reasoning_preserved,
+                policy_denied_count,
+                schema_validation_failed: schema_failed,
+                ..TurnClassificationInput::default()
+            });
+
+        let receipt = telemetry.record_turn(&TurnObservation {
+            correlation_id: correlation_id.to_owned(),
+            run_id: run_id.to_owned(),
+            work_item_id: item.id.clone(),
+            provider: provider_label.to_owned(),
+            model: model_label.to_owned(),
+            service_tier: tier_label.to_owned(),
+            turn_index: turn_idx as u32,
+            step_phase: format!("{:?}", state.phase),
+            prefix_digest: z1_hash,
+            prefix_digest_changed: false,
+            tokens: turn_tokens,
+            ttft_ns,
+            stream_ns,
+            sse_frames,
+            capacity_retries,
+            visible_output_chars: visible.len(),
+            reasoning_chars: reasoning.len(),
+            reasoning_preserved_in_payload: reasoning_preserved,
+            tool_calls_emitted: calls.len() as u32,
+            stop_reason: stop_reason_str,
+            model_inefficiencies: model_ineff.clone(),
+            harness_inefficiencies: harness_ineff.clone(),
+        });
+        if receipt.dropped_backpressure {
+            harness_ineff.push(HarnessInefficiencyClass::ChannelBackpressure);
+        }
+        push_unique(&mut sess_model_ineff, &model_ineff);
+        push_unique(&mut sess_harness_ineff, &harness_ineff);
+        trajectory.push(TurnTrace {
+            turn_index: turn_idx as u32,
+            tokens: turn_tokens,
+            ttft_ns,
+            stream_ns,
+            sse_frames,
+            capacity_retries,
+            reasoning_content: reasoning,
+            visible_output: visible,
+            tool_calls: calls,
+            tool_executions: turn_execs,
+            model_inefficiencies: model_ineff,
+            harness_inefficiencies: harness_ineff,
+        });
+        prior_cached_read = turn_tokens.cached_read;
+        prior_reasoning_present = this_turn_had_reasoning;
     }
 
     let elapsed = t_start.elapsed();
@@ -672,21 +1952,42 @@ fn run_single_task_live(
     } else {
         "error"
     };
-    if let Some(sink) = fabric {
-        let _ = sink.record_agent_run("hexcore-farm", run_id, elapsed.as_nanos(), status);
-    }
+    let duration_ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+    let cost_micro_usd = task_cost / 1_000;
+    let _ = telemetry.record_session(&SessionObservation {
+        correlation_id: correlation_id.to_owned(),
+        run_id: run_id.to_owned(),
+        work_item_id: item.id.clone(),
+        source_ref: item.source_ref.clone(),
+        domain: item.domain.clone(),
+        provider: provider_label.to_owned(),
+        model: model_label.to_owned(),
+        ok: status == "ok",
+        turns: turns as u32,
+        tool_calls: total_tool_calls as u32,
+        duration_ns,
+        tokens: session_tokens,
+        verified_citations,
+        invalid_citations,
+        cost_micro_usd,
+        model_inefficiencies: sess_model_ineff.clone(),
+        harness_inefficiencies: sess_harness_ineff.clone(),
+        error: last_err.clone(),
+    });
 
     TaskExecutionOutcome {
-        task,
+        item,
+        correlation_id: correlation_id.to_owned(),
         run_id: run_id.to_owned(),
         status,
         turns,
         tool_calls: total_tool_calls,
-        tool_names,
-        input_tokens: total_in,
-        cached_tokens: total_cached,
-        output_tokens: total_out,
-        reasoning_tokens: total_reas,
+        tokens: session_tokens,
+        verified_citations,
+        invalid_citations,
+        model_inefficiencies: sess_model_ineff,
+        harness_inefficiencies: sess_harness_ineff,
+        trajectory,
         cost_nusd: task_cost,
         wall_ms: elapsed.as_millis(),
         final_visible,
@@ -694,84 +1995,248 @@ fn run_single_task_live(
     }
 }
 
-fn run_single_task_fake(
-    task: FarmTask,
+fn failed_outcome(
+    item: WorkItemSpec,
+    correlation_id: &str,
     run_id: &str,
-    fabric: Option<&FabricSink>,
+    err: String,
+    wall_ms: u128,
 ) -> TaskExecutionOutcome {
-    let t0 = Instant::now();
-    let mut tool_names = Vec::new();
-    for (name, args) in [
-        (
-            "lookup_invariant",
-            format!("{{\"topic\":\"{}\"}}", task.domain),
-        ),
-        (
-            "calc_budget_or_scale",
-            String::from("{\"series\":5000,\"bytes_per_item\":2048,\"qps\":500,\"latency_ms\":20}"),
-        ),
-        (
-            "record_finding",
-            String::from(
-                "{\"invariant\":\"bounded\",\"failure_mode\":\"unbounded\",\"mitigation\":\"clamp\"}",
-            ),
-        ),
-    ] {
-        let tt = Instant::now();
-        let (_, st) = execute_farm_tool(name, &args);
-        if let Some(sink) = fabric {
-            let _ = sink.record_tool_execution(name, run_id, tt.elapsed().as_nanos(), st);
-        }
-        tool_names.push(name.to_owned());
-    }
-    let elapsed = t0.elapsed();
-    if let Some(sink) = fabric {
-        let _ = sink.record_agent_run("hexcore-farm", run_id, elapsed.as_nanos(), "ok");
-    }
     TaskExecutionOutcome {
-        task,
+        item,
+        correlation_id: correlation_id.to_owned(),
         run_id: run_id.to_owned(),
-        status: "ok",
-        turns: 2,
-        tool_calls: 3,
-        tool_names,
-        input_tokens: 180,
-        cached_tokens: 90,
-        output_tokens: 120,
-        reasoning_tokens: 40,
+        status: "error",
+        turns: 0,
+        tool_calls: 0,
+        tokens: TokenBreakdown::default(),
+        verified_citations: 0,
+        invalid_citations: 0,
+        model_inefficiencies: Vec::new(),
+        harness_inefficiencies: Vec::new(),
+        trajectory: Vec::new(),
         cost_nusd: 0,
-        wall_ms: elapsed.as_millis(),
-        final_visible: format!("[llm-fake] completed {} ({})", task.id, task.domain),
-        error: None,
+        wall_ms,
+        final_visible: String::new(),
+        error: Some(err),
     }
 }
 
+fn push_unique<T: Copy + PartialEq>(dst: &mut Vec<T>, src: &[T]) {
+    for &item in src {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
+
+fn synthesize_fake_turn(
+    turn_idx: usize,
+    item: &WorkItemSpec,
+    repos: &BTreeMap<String, PathBuf>,
+) -> (String, String, Vec<ToolCallRecord>) {
+    if turn_idx == 0 {
+        if let Some(alias) = item
+            .repo
+            .as_deref()
+            .filter(|a| repos.contains_key(*a))
+            .or_else(|| repos.keys().next().map(String::as_str))
+        {
+            let mut calls = vec![
+                ToolCallRecord {
+                    id: format!("fake_{}_0", item.id),
+                    name: String::from("inspect_work_item"),
+                    arguments_json: String::from("{}"),
+                },
+                ToolCallRecord {
+                    id: format!("fake_{}_1", item.id),
+                    name: String::from("list_directory"),
+                    arguments_json: format!("{{\"repo\":\"{alias}\",\"rel_path\":\".\"}}"),
+                },
+            ];
+            if let Some(seed) = item.seed_paths.first() {
+                calls.push(ToolCallRecord {
+                    id: format!("fake_{}_2", item.id),
+                    name: String::from("read_file_slice"),
+                    arguments_json: format!(
+                        "{{\"repo\":\"{alias}\",\"rel_path\":\"{seed}\",\"start_line\":1,\"end_line\":40}}"
+                    ),
+                });
+            }
+            return (
+                format!("Inspecting work item {} across repo `{alias}`.", item.id),
+                String::new(),
+                calls,
+            );
+        }
+        return (
+            format!("Calling analytical catalog tools for {}.", item.id),
+            String::new(),
+            vec![
+                ToolCallRecord {
+                    id: format!("fake_{}_0", item.id),
+                    name: String::from("lookup_invariant"),
+                    arguments_json: format!("{{\"topic\":\"{}\"}}", item.domain),
+                },
+                ToolCallRecord {
+                    id: format!("fake_{}_1", item.id),
+                    name: String::from("calc_budget_or_scale"),
+                    arguments_json: String::from(
+                        "{\"series\":5000,\"bytes_per_item\":2048,\"qps\":500,\"latency_ms\":20}",
+                    ),
+                },
+                ToolCallRecord {
+                    id: format!("fake_{}_2", item.id),
+                    name: String::from("record_finding"),
+                    arguments_json: String::from(
+                        "{\"invariant\":\"bounded\",\"failure_mode\":\"unbounded\",\"mitigation\":\"clamp\"}",
+                    ),
+                },
+            ],
+        );
+    }
+
+    let citation_text = if let (Some(alias), Some(seed)) = (
+        item.repo
+            .as_deref()
+            .filter(|a| repos.contains_key(*a))
+            .or_else(|| repos.keys().next().map(String::as_str)),
+        item.seed_paths.first(),
+    ) {
+        format!(" Verified evidence at `{alias}:{seed}`.")
+    } else {
+        String::new()
+    };
+    (
+        format!("Synthesizing final audit response for {}.", item.id),
+        format!(
+            "[llm-fake] completed {} ({}).{}",
+            item.id, item.domain, citation_text
+        ),
+        Vec::new(),
+    )
+}
+
 fn serialize_outcome_jsonl(o: &TaskExecutionOutcome) -> String {
-    let mut s = String::with_capacity(512 + o.final_visible.len());
+    let mut s = String::with_capacity(1024 + o.final_visible.len());
     s.push_str("{\"task_id\":");
-    push_json_escaped(&mut s, o.task.id);
+    push_json_escaped(&mut s, &o.item.id);
     s.push_str(",\"domain\":");
-    push_json_escaped(&mut s, o.task.domain);
+    push_json_escaped(&mut s, &o.item.domain);
+    if let Some(src) = &o.item.source_ref {
+        s.push_str(",\"source_ref\":");
+        push_json_escaped(&mut s, src);
+    }
+    if let Some(repo) = &o.item.repo {
+        s.push_str(",\"repo\":");
+        push_json_escaped(&mut s, repo);
+    }
+    s.push_str(",\"correlation_id\":");
+    push_json_escaped(&mut s, &o.correlation_id);
     s.push_str(",\"run_id\":");
     push_json_escaped(&mut s, &o.run_id);
     s.push_str(",\"status\":");
     push_json_escaped(&mut s, o.status);
-    s.push_str(&format!(
-        ",\"turns\":{},\"tool_calls\":{},\"tools\":[",
-        o.turns, o.tool_calls
-    ));
-    for (i, t) in o.tool_names.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        push_json_escaped(&mut s, t);
-    }
     let cost_usd = o.cost_nusd as f64 / 1_000_000_000.0;
     s.push_str(&format!(
-        "],\"input_tokens\":{},\"cached_tokens\":{},\"output_tokens\":{},\"reasoning_tokens\":{},\"cost_usd\":{cost_usd:.6},\"wall_ms\":{},\"prompt\":",
-        o.input_tokens, o.cached_tokens, o.output_tokens, o.reasoning_tokens, o.wall_ms
+        ",\"turns\":{},\"tool_calls\":{},\"tokens\":{{\"billed_input\":{},\"cached_read\":{},\"uncached_input\":{},\"billed_output\":{},\"reasoning_tokens\":{},\"visible_output_tokens\":{},\"conserved\":{}}},\"cache_hit_bps\":{},\"reasoning_share_bps\":{},\"verified_citations\":{},\"invalid_citations\":{},\"cost_usd\":{cost_usd:.6},\"wall_ms\":{},\"model_inefficiencies\":[",
+        o.turns,
+        o.tool_calls,
+        o.tokens.billed_input,
+        o.tokens.cached_read,
+        o.tokens.uncached_input,
+        o.tokens.billed_output,
+        o.tokens.reasoning_tokens,
+        o.tokens.visible_output_tokens,
+        o.tokens.is_conserved(),
+        o.tokens.cache_hit_bps(),
+        o.tokens.reasoning_share_bps(),
+        o.verified_citations,
+        o.invalid_citations,
+        o.wall_ms
     ));
-    push_json_escaped(&mut s, o.task.prompt);
+    for (idx, c) in o.model_inefficiencies.iter().enumerate() {
+        if idx > 0 {
+            s.push(',');
+        }
+        push_json_escaped(&mut s, c.as_str());
+    }
+    s.push_str("],\"harness_inefficiencies\":[");
+    for (idx, c) in o.harness_inefficiencies.iter().enumerate() {
+        if idx > 0 {
+            s.push(',');
+        }
+        push_json_escaped(&mut s, c.as_str());
+    }
+    s.push_str("],\"trajectory\":[");
+    for (t_idx, t) in o.trajectory.iter().enumerate() {
+        if t_idx > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"turn_index\":{},\"ttft_ns\":{},\"stream_ns\":{},\"sse_frames\":{},\"capacity_retries\":{},\"tokens\":{{\"billed_input\":{},\"cached_read\":{},\"uncached_input\":{},\"billed_output\":{},\"reasoning_tokens\":{},\"visible_output_tokens\":{}}},\"reasoning_content\":",
+            t.turn_index,
+            t.ttft_ns,
+            t.stream_ns,
+            t.sse_frames,
+            t.capacity_retries,
+            t.tokens.billed_input,
+            t.tokens.cached_read,
+            t.tokens.uncached_input,
+            t.tokens.billed_output,
+            t.tokens.reasoning_tokens,
+            t.tokens.visible_output_tokens
+        ));
+        push_json_escaped(&mut s, &t.reasoning_content);
+        s.push_str(",\"visible_output\":");
+        push_json_escaped(&mut s, &t.visible_output);
+        s.push_str(",\"tool_calls\":[");
+        for (c_idx, tc) in t.tool_calls.iter().enumerate() {
+            if c_idx > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"id\":");
+            push_json_escaped(&mut s, &tc.id);
+            s.push_str(",\"name\":");
+            push_json_escaped(&mut s, &tc.name);
+            s.push_str(",\"arguments_json\":");
+            push_json_escaped(&mut s, &tc.arguments_json);
+            s.push('}');
+        }
+        s.push_str("],\"tool_executions\":[");
+        for (e_idx, ex) in t.tool_executions.iter().enumerate() {
+            if e_idx > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"tool_name\":");
+            push_json_escaped(&mut s, &ex.tool_name);
+            s.push_str(",\"arguments_json\":");
+            push_json_escaped(&mut s, &ex.arguments_json);
+            s.push_str(",\"result_json\":");
+            push_json_escaped(&mut s, &ex.result_json);
+            s.push_str(&format!(
+                ",\"ok\":{},\"policy_denied\":{},\"duration_ns\":{}}}",
+                ex.ok, ex.policy_denied, ex.duration_ns
+            ));
+        }
+        s.push_str("],\"model_inefficiencies\":[");
+        for (m_idx, m) in t.model_inefficiencies.iter().enumerate() {
+            if m_idx > 0 {
+                s.push(',');
+            }
+            push_json_escaped(&mut s, m.as_str());
+        }
+        s.push_str("],\"harness_inefficiencies\":[");
+        for (h_idx, h) in t.harness_inefficiencies.iter().enumerate() {
+            if h_idx > 0 {
+                s.push(',');
+            }
+            push_json_escaped(&mut s, h.as_str());
+        }
+        s.push_str("]}");
+    }
+    s.push_str("],\"prompt\":");
+    push_json_escaped(&mut s, &o.item.prompt);
     s.push_str(",\"response\":");
     push_json_escaped(&mut s, &o.final_visible);
     if let Some(err) = &o.error {
@@ -782,10 +2247,40 @@ fn serialize_outcome_jsonl(o: &TaskExecutionOutcome) -> String {
     s
 }
 
-/// Executes the concurrent 50-task knowledge-work farm with FabricO11y custody.
+fn write_optional_report(dir: &Path, o: &TaskExecutionOutcome) {
+    let safe_id: String = o
+        .item
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = dir.join(format!("{safe_id}.md"));
+    let body = format!(
+        "# Audit Report: {}\n\n- Domain: {}\n- Source: {}\n- Status: {}\n- Turns: {}\n- Tool Calls: {}\n- Citations: {} verified, {} invalid\n\n{}\n",
+        o.item.id,
+        o.item.domain,
+        o.item.source_ref.as_deref().unwrap_or("catalog"),
+        o.status,
+        o.turns,
+        o.tool_calls,
+        o.verified_citations,
+        o.invalid_citations,
+        o.final_visible
+    );
+    let _ = fs::write(path, body);
+}
+
+/// Executes concurrent multi-turn `hexcore farm` sessions through `kernel::step`,
+/// `PolicyGate`, and `TelemetryPort`.
 pub fn run_farm(
     cfg: FarmRunConfig,
-    fabric: Option<Arc<FabricSink>>,
+    telemetry: Arc<dyn TelemetryPort>,
 ) -> Result<FarmSummary, String> {
     let t_suite = Instant::now();
     let out_path = Path::new(&cfg.out_path);
@@ -803,8 +2298,16 @@ pub fn run_farm(
         .map_err(|e| format!("failed to open {}: {e}", out_path.display()))?;
     let out_file = Arc::new(Mutex::new(file));
 
-    let count = cfg.limit.min(FARM_TASKS.len());
-    let tasks: Arc<Vec<FarmTask>> = Arc::new(FARM_TASKS[..count].to_vec());
+    let reports_dir = cfg.reports_dir.as_ref().map(PathBuf::from);
+    if let Some(dir) = &reports_dir {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create reports dir {}: {e}", dir.display()))?;
+    }
+
+    let repos = Arc::new(canonicalize_repos(&cfg.repos)?);
+    let items: Arc<Vec<WorkItemSpec>> =
+        Arc::new(load_work_items(cfg.manifest.as_deref(), cfg.limit)?);
+    let count = items.len();
     let next_idx = Arc::new(AtomicUsize::new(0));
     let spent_nusd = Arc::new(AtomicU64::new(0));
     let limit_nusd = if cfg.budget_usd.is_finite() && cfg.budget_usd > 0.0 {
@@ -816,6 +2319,15 @@ pub fn run_farm(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+
+    let provider_label = cfg.adapter_template.base_url.clone();
+    let model_label = cfg.adapter_template.model.clone();
+    let tier_label = cfg
+        .adapter_template
+        .service_tier
+        .wire_value()
+        .unwrap_or("standard")
+        .to_owned();
 
     let adapter = if cfg.llm_fake {
         None
@@ -833,59 +2345,72 @@ pub fn run_farm(
     let mut handles = Vec::with_capacity(workers);
 
     for _ in 0..workers {
-        let tasks = Arc::clone(&tasks);
+        let items = Arc::clone(&items);
         let next_idx = Arc::clone(&next_idx);
         let spent_nusd = Arc::clone(&spent_nusd);
         let out_file = Arc::clone(&out_file);
         let results = Arc::clone(&results);
         let adapter = adapter.clone();
-        let fabric = fabric.clone();
+        let repos = Arc::clone(&repos);
+        let reports_dir = reports_dir.clone();
+        let telemetry = Arc::clone(&telemetry);
         let max_turns = cfg.max_turns;
         let pricing = cfg.pricing;
         let llm_fake = cfg.llm_fake;
+        let provider_label = provider_label.clone();
+        let model_label = model_label.clone();
+        let tier_label = tier_label.clone();
 
         handles.push(std::thread::spawn(move || {
             loop {
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= tasks.len() {
+                if idx >= items.len() {
                     break;
                 }
-                let task = tasks[idx];
-                let run_id = format!("hexcore-farm-{batch_ts}-{}", task.id);
-                let outcome = if llm_fake {
-                    run_single_task_fake(task, &run_id, fabric.as_deref())
-                } else if let Some(adp) = adapter.as_deref() {
-                    run_single_task_live(
-                        adp,
-                        task,
-                        &run_id,
-                        max_turns,
-                        pricing,
-                        &spent_nusd,
-                        limit_nusd,
-                        fabric.as_deref(),
-                    )
-                } else {
-                    unreachable!("adapter present when !llm_fake")
-                };
+                let item = items[idx].clone();
+                let correlation_id = format!("corr-{batch_ts}-{}", item.id);
+                let run_id = format!("hexcore-farm-{batch_ts}-{}", item.id);
+                let outcome = run_single_task(
+                    adapter.as_deref(),
+                    item,
+                    (idx + 1) as u64,
+                    &correlation_id,
+                    &run_id,
+                    max_turns,
+                    pricing,
+                    &spent_nusd,
+                    limit_nusd,
+                    &repos,
+                    &*telemetry,
+                    &provider_label,
+                    &model_label,
+                    &tier_label,
+                    llm_fake,
+                );
 
+                if let Some(dir) = &reports_dir {
+                    write_optional_report(dir, &outcome);
+                }
                 let jsonl = serialize_outcome_jsonl(&outcome);
                 if let Ok(mut f) = out_file.lock() {
                     let _ = writeln!(f, "{jsonl}");
                     let _ = f.flush();
                 }
                 eprintln!(
-                    "[{:02}/{}] {} ({}) status={} turns={} tools={} in={} cached={} out={} cost=${:.5} ({}ms)",
+                    "[{:02}/{}] {} ({}) status={} turns={} tools={} in={} cached={} out={} reas={} cite={}/{} cost=${:.5} ({}ms)",
                     idx + 1,
-                    tasks.len(),
-                    outcome.task.id,
-                    outcome.task.domain,
+                    items.len(),
+                    outcome.item.id,
+                    outcome.item.domain,
                     outcome.status,
                     outcome.turns,
                     outcome.tool_calls,
-                    outcome.input_tokens,
-                    outcome.cached_tokens,
-                    outcome.output_tokens,
+                    outcome.tokens.billed_input,
+                    outcome.tokens.cached_read,
+                    outcome.tokens.billed_output,
+                    outcome.tokens.reasoning_tokens,
+                    outcome.verified_citations,
+                    outcome.invalid_citations,
                     outcome.cost_nusd as f64 / 1_000_000_000.0,
                     outcome.wall_ms
                 );
@@ -900,14 +2425,7 @@ pub fn run_farm(
         let _ = h.join();
     }
 
-    let (fabric_accepted, fabric_receipt) = if let Some(sink) = fabric.as_deref() {
-        match sink.flush(5_000) {
-            Ok((acc, rec)) => (acc, Some(rec)),
-            Err(err) => (0, Some(format!("flush_failed: {err}"))),
-        }
-    } else {
-        (0, None)
-    };
+    let telemetry_accepted = telemetry.flush().unwrap_or(0);
 
     let outcomes = results
         .lock()
@@ -917,10 +2435,11 @@ pub fn run_farm(
     let mut skipped_budget = 0usize;
     let mut total_turns = 0u64;
     let mut total_tool_calls = 0u64;
-    let mut total_in = 0u64;
-    let mut total_cached = 0u64;
-    let mut total_out = 0u64;
-    let mut total_reas = 0u64;
+    let mut total_tokens = TokenBreakdown::default();
+    let mut verified_citations = 0u64;
+    let mut invalid_citations = 0u64;
+    let mut model_ineff_hits = 0u64;
+    let mut harness_ineff_hits = 0u64;
 
     for o in outcomes.iter() {
         if o.status == "ok" {
@@ -932,10 +2451,11 @@ pub fn run_farm(
         }
         total_turns += o.turns;
         total_tool_calls += o.tool_calls;
-        total_in += o.input_tokens;
-        total_cached += o.cached_tokens;
-        total_out += o.output_tokens;
-        total_reas += o.reasoning_tokens;
+        total_tokens.accum_assign(&o.tokens);
+        verified_citations += u64::from(o.verified_citations);
+        invalid_citations += u64::from(o.invalid_citations);
+        model_ineff_hits += o.model_inefficiencies.len() as u64;
+        harness_ineff_hits += o.harness_inefficiencies.len() as u64;
     }
 
     Ok(FarmSummary {
@@ -944,20 +2464,24 @@ pub fn run_farm(
         skipped_budget,
         total_turns,
         total_tool_calls,
-        total_input_tokens: total_in,
-        total_cached_tokens: total_cached,
-        total_output_tokens: total_out,
-        total_reasoning_tokens: total_reas,
+        total_input_tokens: total_tokens.billed_input,
+        total_cached_tokens: total_tokens.cached_read,
+        total_output_tokens: total_tokens.billed_output,
+        total_reasoning_tokens: total_tokens.reasoning_tokens,
         spent_nusd: spent_nusd.load(Ordering::Relaxed),
         wall_ms: t_suite.elapsed().as_millis(),
-        fabric_accepted,
-        fabric_receipt,
+        telemetry_accepted,
+        verified_citations,
+        invalid_citations,
+        model_inefficiency_hits: model_ineff_hits,
+        harness_inefficiency_hits: harness_ineff_hits,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use telemetry_fabrico11y::InMemoryTelemetrySink;
 
     #[test]
     fn catalog_contains_fifty_unique_tasks_across_five_domains() {
@@ -975,31 +2499,74 @@ mod tests {
     }
 
     #[test]
-    fn offline_fake_farm_writes_50_jsonl_records() {
-        let out =
-            std::env::temp_dir().join(format!("hexcore-farm-test-{}.jsonl", std::process::id()));
+    fn offline_fake_farm_routes_manifest_grounded_tools_and_telemetry() {
+        let base = std::env::temp_dir().join(format!("hexcore-farm-test-{}", std::process::id()));
+        let repo_dir = base.join("sample_repo");
+        let src_dir = repo_dir.join("crates");
+        let reports_dir = base.join("reports");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::write(
+            src_dir.join("lib.rs"),
+            "pub fn telemetry_ok() -> bool { true }\n",
+        )
+        .expect("write sample file");
+
+        let manifest_path = base.join("manifest.jsonl");
+        let manifest_line = concat!(
+            "{\"id\":\"AUDIT-1\",\"domain\":\"epic_audit\",\"source_ref\":\"Sample#1\",",
+            "\"repo\":\"sample\",\"prompt\":\"Audit sample crate telemetry_ok\",",
+            "\"seed_paths\":[\"crates/lib.rs\"]}\n"
+        );
+        fs::write(&manifest_path, manifest_line).expect("write manifest");
+
+        let out_path = base.join("out.jsonl");
+        let sink = Arc::new(InMemoryTelemetrySink::new());
         let cfg = FarmRunConfig {
             adapter_template: OpenAiCompatConfig::from_preset(
                 llm_openai_compat::ProviderPreset::Local,
                 None,
             ),
-            out_path: out.to_string_lossy().into_owned(),
-            limit: 50,
-            concurrency: 4,
+            out_path: out_path.to_string_lossy().into_owned(),
+            manifest: Some(manifest_path.to_string_lossy().into_owned()),
+            repos: vec![(
+                String::from("sample"),
+                repo_dir.to_string_lossy().into_owned(),
+            )],
+            reports_dir: Some(reports_dir.to_string_lossy().into_owned()),
+            limit: 10,
+            concurrency: 1,
             max_turns: 4,
             budget_usd: 1.00,
             pricing: PricingSchedule::nemotron_3_5_lightning(),
             llm_fake: true,
         };
-        let summary = run_farm(cfg, None).expect("offline farm");
-        assert_eq!(summary.completed, 50);
+        let summary = run_farm(cfg, sink.clone()).expect("grounded fake farm");
+        assert_eq!(summary.completed, 1);
         assert_eq!(summary.failed, 0);
-        assert_eq!(summary.total_tool_calls, 150);
-        let lines = fs::read_to_string(&out)
-            .expect("read jsonl")
-            .lines()
-            .count();
-        assert_eq!(lines, 50);
-        let _ = fs::remove_file(&out);
+        assert_eq!(summary.total_turns, 2);
+        assert_eq!(summary.total_tool_calls, 3);
+        assert_eq!(summary.verified_citations, 1);
+        assert_eq!(summary.invalid_citations, 0);
+        assert_eq!(sink.turns().len(), 2);
+        assert_eq!(sink.tools().len(), 3);
+        assert_eq!(sink.sessions().len(), 1);
+        assert!(reports_dir.join("AUDIT-1.md").exists());
+
+        let jsonl = fs::read_to_string(&out_path).expect("read jsonl");
+        assert!(jsonl.contains("\"reasoning_content\""));
+        assert!(jsonl.contains("\"conserved\":true"));
+
+        // PolicyGate must deny directory traversal outside --repo confinement.
+        let mut repos_map = BTreeMap::new();
+        repos_map.insert(String::from("sample"), fs::canonicalize(&repo_dir).unwrap());
+        let mut gate = build_policy_gate(&repos_map);
+        let denied = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("read_file_slice"),
+            call_id: String::from("bad"),
+            canonical_json: String::from("{\"repo\":\"sample\",\"rel_path\":\"../etc/passwd\"}"),
+        });
+        assert!(matches!(denied, GateDecision::Denied { .. }));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -4,7 +4,6 @@ mod bootstrap;
 mod cli;
 mod config;
 mod credentials;
-mod fabric;
 mod farm;
 
 use std::env;
@@ -15,6 +14,7 @@ use std::sync::Arc;
 
 use hexcore_ports::containment::SandboxBootstrapPort;
 use hexcore_ports::model::{ModelStreamDelta, ModelStreamError, ModelStreamPort, StratifiedPrompt};
+use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
 use hexcore_runtime::RuntimeConfig;
 use hexcore_runtime::experiment::{
     ExperimentBudget, PricingSchedule, run_state_machine_experiment,
@@ -24,6 +24,7 @@ use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
     SpotFallback, suggest_models,
 };
+use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 
 use crate::bootstrap::CliSandboxBootstrap;
 use crate::cli::{
@@ -97,7 +98,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Farm(opts)) => match dispatch_farm(opts) {
+        CliAction::Execute(CliMode::Farm(opts)) => match dispatch_farm(*opts) {
             Ok(ok) => {
                 if ok {
                     ExitCode::SUCCESS
@@ -381,27 +382,27 @@ fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
         .and_then(|p| config::load_config(&p))
         .unwrap_or_default();
 
-    let fabric_sink = if opts.no_fabric {
-        None
-    } else if let Some(sock) = fabric::resolve_spindle_socket(opts.fabric_socket.as_deref()) {
-        match fabric::FabricSink::connect(&sock, "hexcore-farm") {
-            Ok(sink) => {
+    let (telemetry, fabric_active): (Arc<dyn TelemetryPort>, bool) = if opts.no_fabric {
+        (Arc::new(NoopTelemetryPort), false)
+    } else if let Some(sock) = resolve_spindle_socket(opts.fabric_socket.as_deref()) {
+        match FabricSpindlePipeline::connect(&sock, "hexcore-farm") {
+            Ok(pipeline) => {
                 eprintln!(
                     "FabricO11y telemetry active: hexcore-farm -> {}",
-                    sink.socket().display()
+                    pipeline.socket().display()
                 );
-                Some(Arc::new(sink))
+                (Arc::new(pipeline), true)
             }
             Err(err) => {
                 if opts.fabric_socket.is_some() {
                     return Err(err);
                 }
                 eprintln!("FabricO11y unavailable (continuing without telemetry): {err}");
-                None
+                (Arc::new(NoopTelemetryPort), false)
             }
         }
     } else {
-        None
+        (Arc::new(NoopTelemetryPort), false)
     };
 
     let preset = opts
@@ -439,6 +440,9 @@ fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
         farm::FarmRunConfig {
             adapter_template: adapter_cfg,
             out_path: opts.out_path,
+            manifest: opts.manifest,
+            repos: opts.repos,
+            reports_dir: opts.reports_dir,
             limit: opts.limit,
             concurrency: opts.concurrency,
             max_turns: opts.max_turns,
@@ -446,7 +450,7 @@ fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
             pricing: PricingSchedule::nemotron_3_5_lightning(),
             llm_fake: opts.llm_fake,
         },
-        fabric_sink,
+        telemetry,
     )?;
 
     let cache_pct = if summary.total_input_tokens == 0 {
@@ -460,15 +464,18 @@ fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
     } else {
         summary.total_output_tokens as f64 / (summary.wall_ms as f64 / 1_000.0)
     };
-    println!("=== HexCore 50-Task Knowledge-Work Farm Receipt ===");
+    println!("=== HexCore Knowledge-Work Farm Receipt ===");
     println!("  dataset_jsonl  = {out_display}");
     println!(
         "  tasks          = completed={} failed={} skipped_budget={}",
         summary.completed, summary.failed, summary.skipped_budget
     );
     println!(
-        "  trajectory     = turns={} tool_calls={}",
-        summary.total_turns, summary.total_tool_calls
+        "  trajectory     = turns={} tool_calls={} citations={}/{}",
+        summary.total_turns,
+        summary.total_tool_calls,
+        summary.verified_citations,
+        summary.invalid_citations
     );
     println!(
         "  tokens         = input={} cached={} ({cache_pct:.1}%) output={} reasoning={}",
@@ -478,15 +485,16 @@ fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
         summary.total_reasoning_tokens
     );
     println!(
+        "  inefficiencies = model={} harness={}",
+        summary.model_inefficiency_hits, summary.harness_inefficiency_hits
+    );
+    println!(
         "  performance    = wall={:.2}s agg_throughput={tok_s:.1} out_tok/s",
         summary.wall_ms as f64 / 1_000.0
     );
     println!("  spend          = ${spent_usd:.6} / limit=${budget_limit:.6}");
-    if let Some(receipt) = summary.fabric_receipt {
-        println!(
-            "  fabric_o11y    = accepted={} custody={receipt}",
-            summary.fabric_accepted
-        );
+    if fabric_active {
+        println!("  fabric_o11y    = accepted={}", summary.telemetry_accepted);
     } else {
         println!("  fabric_o11y    = disabled");
     }
