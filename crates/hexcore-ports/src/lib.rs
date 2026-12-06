@@ -5,6 +5,10 @@
 //! `hexcore-ports` enforces `#![forbid(unsafe_code)]` and depends solely on
 //! `hexcore-kernel`.
 
+pub mod intervention;
+pub mod model;
+pub mod seam;
+
 use hexcore_kernel::KernelBoundary;
 
 /// Marker type binding the ports ring to the pure `hexcore-kernel` boundary.
