@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod context;
 pub mod lease;
 pub mod ledger;
 pub mod step;
