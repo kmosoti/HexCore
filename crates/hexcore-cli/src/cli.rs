@@ -3,7 +3,7 @@
 use llm_openai_compat::{ProviderPreset, ServiceTier, SpotFallback};
 
 /// Parsed CLI command action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliAction {
     Help,
     Version,
@@ -61,11 +61,26 @@ pub struct RunOptions {
     pub show_reasoning: Option<bool>,
 }
 
-/// Driving surface, auth/config/models command, or internal sandbox re-exec mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Options for `hexcore experiment` (state-machine harness & benchmark).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExperimentOptions {
+    pub llm_fake: bool,
+    pub provider: Option<ProviderPreset>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub service_tier: Option<ServiceTier>,
+    pub spot_fallback: Option<SpotFallback>,
+    pub max_retries: Option<u32>,
+    pub budget_usd: f64,
+    pub bench_iters: u32,
+}
+
+/// Driving surface, auth/config/models/experiment command, or internal sandbox re-exec mode.
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
     Tui,
     Run(RunOptions),
+    Experiment(ExperimentOptions),
     Ci { work_item: String, llm_fake: bool },
     Auth(AuthCommand),
     Config(ConfigCommand),
@@ -115,6 +130,7 @@ where
         "auth" => parse_auth(iter),
         "config" => parse_config(iter),
         "models" => parse_models(iter),
+        "experiment" => parse_experiment(iter),
         "run" => parse_run(iter, None),
         "ci" => parse_ci(iter),
         "--internal-sandbox-reexec" => parse_reexec(iter),
@@ -338,6 +354,96 @@ where
     })))
 }
 
+fn parse_experiment<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut llm_fake = false;
+    let mut provider = None;
+    let mut base_url = None;
+    let mut model = None;
+    let mut service_tier = None;
+    let mut spot_fallback = None;
+    let mut max_retries = None;
+    let mut budget_usd = 1.00_f64;
+    let mut bench_iters = 1_u32;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--llm-fake" => llm_fake = true,
+            "--provider" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--provider requires `fireworks` or `local`")?;
+                provider = Some(ProviderPreset::parse(&raw)?);
+            }
+            "--base-url" => {
+                let raw = iter.next().ok_or("--base-url requires a URL")?;
+                base_url = Some(raw);
+            }
+            "--model" => {
+                let raw = iter.next().ok_or("--model requires a model identifier")?;
+                model = Some(raw);
+            }
+            "--service-tier" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--service-tier requires `standard`, `spot`, or `priority`")?;
+                service_tier = Some(ServiceTier::parse(&raw)?);
+            }
+            "--spot-fallback" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--spot-fallback requires `none` or `standard`")?;
+                spot_fallback = Some(SpotFallback::parse(&raw)?);
+            }
+            "--max-retries" => {
+                let raw = iter.next().ok_or("--max-retries requires an integer")?;
+                max_retries = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --max-retries `{raw}`"))?,
+                );
+            }
+            "--budget-usd" => {
+                let raw = iter.next().ok_or("--budget-usd requires a dollar amount")?;
+                let parsed = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --budget-usd `{raw}`"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(String::from(
+                        "--budget-usd must be a positive finite number",
+                    ));
+                }
+                budget_usd = parsed;
+            }
+            "--bench-iters" => {
+                let raw = iter
+                    .next()
+                    .ok_or("--bench-iters requires a positive integer")?;
+                bench_iters = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --bench-iters `{raw}`"))?;
+                if bench_iters == 0 {
+                    return Err(String::from("--bench-iters must be >= 1"));
+                }
+            }
+            other => return Err(format!("unknown argument for `experiment`: `{other}`")),
+        }
+    }
+
+    Ok(CliAction::Execute(CliMode::Experiment(ExperimentOptions {
+        llm_fake,
+        provider,
+        base_url,
+        model,
+        service_tier,
+        spot_fallback,
+        max_retries,
+        budget_usd,
+        bench_iters,
+    })))
+}
+
 fn parse_run<I>(mut iter: I, initial_prompt: Option<String>) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
@@ -539,6 +645,9 @@ pub const fn usage_text() -> &'static str {
         "  hexcore \"<prompt>\"                                  # shorthand using saved defaults\n",
         "  hexcore auth <set [fireworks|local] | status | clear [fireworks|local]>\n",
         "  hexcore models [--provider fireworks|local] [--base-url <url>] [--filter <substr>]\n",
+        "  hexcore experiment [--llm-fake] [--provider fireworks|local] [--model <id>]\n",
+        "                     [--service-tier standard|spot|priority] [--budget-usd <usd>]\n",
+        "                     [--bench-iters <n>]\n",
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
         "  hexcore run [--llm-fake] [--provider fireworks|local] [--base-url <url>]\n",
         "              [--model <id>] [--service-tier standard|spot|priority]\n",

@@ -13,6 +13,9 @@ use std::process::ExitCode;
 use hexcore_ports::containment::SandboxBootstrapPort;
 use hexcore_ports::model::{ModelStreamDelta, ModelStreamError, ModelStreamPort, StratifiedPrompt};
 use hexcore_runtime::RuntimeConfig;
+use hexcore_runtime::experiment::{
+    ExperimentBudget, PricingSchedule, run_state_machine_experiment,
+};
 use llm_fake::{FakeLlmAdapter, FakeTurnScript};
 use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
@@ -20,7 +23,9 @@ use llm_openai_compat::{
 };
 
 use crate::bootstrap::CliSandboxBootstrap;
-use crate::cli::{AuthCommand, CliAction, CliMode, ConfigCommand, ModelsOptions, RunOptions};
+use crate::cli::{
+    AuthCommand, CliAction, CliMode, ConfigCommand, ExperimentOptions, ModelsOptions, RunOptions,
+};
 
 const DEFAULT_SYSTEM_PROMPT: &str =
     "You are HexCore, a concise, accurate Sans-I/O engineering assistant.";
@@ -72,6 +77,19 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore models error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Execute(CliMode::Experiment(opts)) => match dispatch_experiment(opts) {
+            Ok(all_passed) => {
+                if all_passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("hexcore experiment error: {err}");
                 ExitCode::FAILURE
             }
         },
@@ -250,6 +268,88 @@ fn dispatch_models(opts: ModelsOptions) -> Result<(), String> {
         preset.as_str()
     );
     Ok(())
+}
+
+fn dispatch_experiment(opts: ExperimentOptions) -> Result<bool, String> {
+    let saved = config::default_config_path()
+        .and_then(|p| config::load_config(&p))
+        .unwrap_or_default();
+
+    if opts.llm_fake {
+        let mut total_us = 0u128;
+        let mut last_report = None;
+        for _ in 0..opts.bench_iters {
+            let mut fake = FakeLlmAdapter::new(16);
+            fake.push_script(FakeTurnScript::text("READY"));
+            fake.push_script(FakeTurnScript::text("CONFIRMED"));
+            fake.push_script(FakeTurnScript {
+                reasoning: Some(String::from("17 * 20 = 340; 17 * 3 = 51; 340 + 51 = 391")),
+                visible: Some(String::from("17 * 23 = 391.")),
+                tool_calls: Vec::new(),
+                pressure_tokens_override: None,
+                stop_reason: hexcore_ports::model::StopReason::EndTurn,
+                fault: None,
+            });
+            let budget = ExperimentBudget::with_usd_limit(
+                opts.budget_usd,
+                PricingSchedule::nemotron_3_5_lightning(),
+            );
+            let report = run_state_machine_experiment(&mut fake, budget);
+            total_us = total_us.saturating_add(report.total_elapsed_us);
+            if !report.all_passed() {
+                print!("{}", report.render_text());
+                return Ok(false);
+            }
+            last_report = Some(report);
+        }
+        if let Some(report) = last_report {
+            print!("{}", report.render_text());
+            if opts.bench_iters > 1 {
+                let avg_us = total_us as f64 / f64::from(opts.bench_iters);
+                let suites_per_sec = 1_000_000.0 / avg_us.max(1.0);
+                println!(
+                    "--- Offline Kernel Benchmark ({} iters, $0 spend) ---\n  avg_suite={:.2}us ({:.1} full 7-scenario suites/sec)",
+                    opts.bench_iters, avg_us, suites_per_sec
+                );
+            }
+        }
+        return Ok(true);
+    }
+
+    let preset = opts
+        .provider
+        .or(saved.provider)
+        .unwrap_or(ProviderPreset::Fireworks);
+    let api_key = credentials::resolve_api_key(preset, false, false)?;
+    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+    if let Some(url) = opts.base_url.or(saved.base_url) {
+        cfg.base_url = url;
+    }
+    if let Some(model) = opts.model.or(saved.model) {
+        cfg.model = model;
+    }
+    cfg.service_tier = opts
+        .service_tier
+        .or(saved.service_tier)
+        .unwrap_or(ServiceTier::Standard);
+    cfg.retry_policy = RetryPolicy {
+        max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
+        spot_fallback: opts
+            .spot_fallback
+            .or(saved.spot_fallback)
+            .unwrap_or(SpotFallback::None),
+        ..RetryPolicy::default()
+    };
+
+    let mut adapter =
+        OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
+    let budget = ExperimentBudget::with_usd_limit(
+        opts.budget_usd,
+        PricingSchedule::nemotron_3_5_lightning(),
+    );
+    let report = run_state_machine_experiment(&mut adapter, budget);
+    print!("{}", report.render_text());
+    Ok(report.all_passed())
 }
 
 fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result<(), String> {
