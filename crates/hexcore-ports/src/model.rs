@@ -1,10 +1,62 @@
 #![forbid(unsafe_code)]
 
 //! Driven model streaming port (`ModelStreamPort`) and Three-Zone stratified
-//! prompt contract (`#29`).
+//! prompt contract (`#29`, `#62`).
 //!
 //! Zero HTTP client, TLS, async executor, or provider wire structs cross this
 //! module boundary.
+
+pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect, ReasoningWireMode};
+
+/// Function-tool declaration passed in the deterministic Zone 1 tool prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// Raw JSON Schema object string for `function.parameters`.
+    pub parameters_json: String,
+}
+
+/// Completed assistant tool call attached to a projected assistant message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallRecord {
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+/// Tool invocation enforcement mode for a single inference request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolChoiceMode {
+    #[default]
+    Auto,
+    None,
+}
+
+/// Structured conversation turn projected from `SessionLedger` (`Single-Brain`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectedMessage {
+    System(String),
+    User(String),
+    Assistant {
+        content: String,
+        reasoning_content: Option<String>,
+        tool_calls: Vec<ToolCallRecord>,
+    },
+    Tool {
+        tool_call_id: String,
+        name: String,
+        content: String,
+    },
+}
+
+/// Complete structured chat-completions view projected from Zones 1–3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredPromptView {
+    pub tools: Vec<ToolSpec>,
+    pub tool_choice: ToolChoiceMode,
+    pub messages: Vec<ProjectedMessage>,
+}
 
 /// Stateless Three-Zone stratified inference request projected from the
 /// `SessionEvent` ledger.
@@ -25,9 +77,38 @@ pub struct StratifiedPrompt {
     pub max_output_tokens: u32,
     /// Monotonic attempt sequence identifier for audit correlation.
     pub attempt_id: u64,
+    /// Resolved model-family behavioral dialect governing reasoning & convergence.
+    pub dialect: ModelDialect,
+    /// Sticky provider cache affinity routing key (e.g., session `run_id`).
+    pub session_affinity_key: Option<String>,
+    /// Structured tool-calling conversation view when operating in multi-turn tool mode.
+    pub structured: Option<StructuredPromptView>,
 }
 
 impl StratifiedPrompt {
+    /// Constructs a flat-text [`StratifiedPrompt`] with default dialect and no structured tools (`O(1)`).
+    #[must_use]
+    pub fn flat(
+        zone1_immutable_prefix: Vec<u8>,
+        zone2_event_surface: Vec<u8>,
+        cache_breakpoint_id: u64,
+        zone3_volatile_tail: Vec<u8>,
+        max_output_tokens: u32,
+        attempt_id: u64,
+    ) -> Self {
+        Self {
+            zone1_immutable_prefix,
+            zone2_event_surface,
+            cache_breakpoint_id,
+            zone3_volatile_tail,
+            max_output_tokens,
+            attempt_id,
+            dialect: ModelDialect::generic_openai(),
+            session_affinity_key: None,
+            structured: None,
+        }
+    }
+
     /// Total serialized byte length across all three zones.
     #[must_use]
     pub fn total_bytes(&self) -> usize {
@@ -68,6 +149,13 @@ pub enum ModelStreamDelta {
         output_tokens: u64,
         reasoning_tokens: u64,
         pressure_tokens: u64,
+    },
+    /// Transport dispatch-anchored timing and framing telemetry emitted right before `Terminal`.
+    StreamTiming {
+        ttft_ns: u64,
+        stream_ns: u64,
+        sse_frames: u32,
+        capacity_retries: u32,
     },
     /// Terminal event closing the attempt stream.
     Terminal(StopReason),
@@ -110,14 +198,14 @@ mod tests {
 
     #[test]
     fn stratified_prompt_sums_all_three_zones() {
-        let prompt = StratifiedPrompt {
-            zone1_immutable_prefix: b"sys".to_vec(),
-            zone2_event_surface: b"turns".to_vec(),
-            cache_breakpoint_id: 1,
-            zone3_volatile_tail: b"tail".to_vec(),
-            max_output_tokens: 1024,
-            attempt_id: 1,
-        };
+        let prompt = StratifiedPrompt::flat(
+            b"sys".to_vec(),
+            b"turns".to_vec(),
+            1,
+            b"tail".to_vec(),
+            1024,
+            1,
+        );
         assert_eq!(prompt.total_bytes(), 12);
     }
 }

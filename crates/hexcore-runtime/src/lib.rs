@@ -1,6 +1,7 @@
 //! Composition-root library wiring adapters, ports, and the `hexcore-kernel`.
 
 pub mod experiment;
+pub mod farm;
 
 use hexcore_kernel::KernelBoundary;
 use hexcore_ports::PortsBoundary;

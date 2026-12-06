@@ -404,6 +404,12 @@ fn build_chunked_deltas(
         reasoning_tokens,
         pressure_tokens,
     });
+    out.push(ModelStreamDelta::StreamTiming {
+        ttft_ns: 1_000,
+        stream_ns: 2_000,
+        sse_frames: out.len() as u32,
+        capacity_retries: 0,
+    });
     out.push(ModelStreamDelta::Terminal(script.stop_reason.clone()));
     out
 }
@@ -468,14 +474,7 @@ mod tests {
     use std::time::Instant;
 
     fn prompt(z1: &[u8], z2: &[u8], z3: &[u8], attempt_id: u64) -> StratifiedPrompt {
-        StratifiedPrompt {
-            zone1_immutable_prefix: z1.to_vec(),
-            zone2_event_surface: z2.to_vec(),
-            cache_breakpoint_id: 42,
-            zone3_volatile_tail: z3.to_vec(),
-            max_output_tokens: 1024,
-            attempt_id,
-        }
+        StratifiedPrompt::flat(z1.to_vec(), z2.to_vec(), 42, z3.to_vec(), 1024, attempt_id)
     }
 
     #[test]

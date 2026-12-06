@@ -89,6 +89,7 @@ pub struct FarmOptions {
     pub manifest: Option<String>,
     pub repos: Vec<(String, String)>,
     pub reports_dir: Option<String>,
+    pub convergence_policy: Option<String>,
     pub limit: usize,
     pub concurrency: usize,
     pub max_turns: usize,
@@ -483,6 +484,7 @@ where
     let mut manifest = None;
     let mut repos: Vec<(String, String)> = Vec::new();
     let mut reports_dir = None;
+    let mut convergence_policy = None;
     let mut limit = 50usize;
     let mut concurrency = 4usize;
     let mut max_turns = 6usize;
@@ -549,6 +551,19 @@ where
                         .ok_or("--reports-dir requires a directory path")?,
                 );
             }
+            "--convergence-policy" => {
+                let raw = iter.next().ok_or(
+                    "--convergence-policy requires `auto`, `tool-result-notice`, `tool-choice-none`, or `prose-user-notice`",
+                )?;
+                let trimmed = raw.trim();
+                if trimmed == "auto" {
+                    convergence_policy = None;
+                } else {
+                    hexcore_ports::model::ConvergencePolicy::parse(trimmed)
+                        .map_err(|e| format!("invalid --convergence-policy `{raw}`: {e}"))?;
+                    convergence_policy = Some(trimmed.to_owned());
+                }
+            }
             "--limit" => {
                 let raw = iter.next().ok_or("--limit requires a positive integer")?;
                 limit = raw
@@ -614,6 +629,7 @@ where
         manifest,
         repos,
         reports_dir,
+        convergence_policy,
         limit,
         concurrency,
         max_turns,
@@ -828,6 +844,7 @@ pub const fn usage_text() -> &'static str {
         "                     [--service-tier standard|spot|priority] [--budget-usd <usd>]\n",
         "                     [--bench-iters <n>]\n",
         "  hexcore farm [--manifest <jsonl>] [--repo <alias>=<dir>]... [--reports-dir <dir>]\n",
+        "               [--convergence-policy <auto|tool-result-notice|tool-choice-none|prose-user-notice>]\n",
         "               [--out <jsonl>] [--limit <n>] [--concurrency <n>] [--max-turns <n>]\n",
         "               [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric] [--llm-fake]\n",
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
@@ -1004,6 +1021,8 @@ mod tests {
                 "hexcore=repo_b",
                 "--reports-dir",
                 "reports",
+                "--convergence-policy",
+                "tool-result-notice",
                 "--limit",
                 "60",
                 "--max-turns",
@@ -1023,6 +1042,10 @@ mod tests {
                     ]
                 );
                 assert_eq!(opts.reports_dir.as_deref(), Some("reports"));
+                assert_eq!(
+                    opts.convergence_policy.as_deref(),
+                    Some("tool-result-notice")
+                );
                 assert_eq!(opts.limit, 60);
                 assert_eq!(opts.max_turns, 10);
             }
@@ -1031,6 +1054,14 @@ mod tests {
         assert!(
             parse_args(
                 ["farm", "--repo", "missing_equals"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                ["farm", "--convergence-policy", "invalid"]
                     .into_iter()
                     .map(str::to_owned)
             )

@@ -315,14 +315,14 @@ where
     step(state, CoreInput::PreModelCleared)
         .map_err(|e| format!("Phase 4 PreModelCleared failed: {e:?}"))?;
 
-    let prompt = StratifiedPrompt {
-        zone1_immutable_prefix: zone1.to_vec(),
-        zone2_event_surface: zone2.to_vec(),
-        cache_breakpoint_id: turn_id,
-        zone3_volatile_tail: zone3.to_vec(),
+    let prompt = StratifiedPrompt::flat(
+        zone1.to_vec(),
+        zone2.to_vec(),
+        turn_id,
+        zone3.to_vec(),
         max_output_tokens,
-        attempt_id: u64::from(attempt_id),
-    };
+        u64::from(attempt_id),
+    );
 
     let t0 = Instant::now();
     let stream = port
@@ -379,7 +379,7 @@ where
             ModelStreamDelta::Terminal(reason) => {
                 stop_reason = reason;
             }
-            ModelStreamDelta::ToolCallFragment { .. } => {}
+            ModelStreamDelta::ToolCallFragment { .. } | ModelStreamDelta::StreamTiming { .. } => {}
         }
     }
     let model_us = t0.elapsed().as_micros();

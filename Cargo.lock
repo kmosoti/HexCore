@@ -83,7 +83,6 @@ dependencies = [
 name = "hexcore-cli"
 version = "0.1.0"
 dependencies = [
- "hexcore-kernel",
  "hexcore-ports",
  "hexcore-runtime",
  "libc",

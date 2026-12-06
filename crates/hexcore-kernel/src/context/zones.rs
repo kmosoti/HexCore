@@ -208,6 +208,14 @@ pub enum ToolOutputView {
     },
 }
 
+/// Structured tool invocation metadata projected from `SessionEvent::ToolCallProposed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedToolCall {
+    pub id: ToolCallId,
+    pub name: String,
+    pub arguments_json: String,
+}
+
 /// Append-only derived Zone 2 entry projected from the `SessionEvent` tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DerivedTurnEntry {
@@ -227,10 +235,12 @@ pub enum DerivedTurnEntry {
         reasoning: ProjectedReasoning,
         visible_text: String,
         tool_call_ids: Vec<ToolCallId>,
+        tool_calls: Vec<ProjectedToolCall>,
     },
     ToolResult {
         turn_id: TurnId,
         call_id: ToolCallId,
+        tool_name: String,
         view: ToolOutputView,
     },
 }
@@ -448,6 +458,7 @@ pub fn encode_zone2_entry_into(buf: &mut Vec<u8>, entry: &DerivedTurnEntry) {
             reasoning,
             visible_text,
             tool_call_ids,
+            tool_calls,
         } => {
             buf.push(0x03);
             push_u64(buf, turn_id.0);
@@ -477,15 +488,23 @@ pub fn encode_zone2_entry_into(buf: &mut Vec<u8>, entry: &DerivedTurnEntry) {
             for call_id in tool_call_ids {
                 push_u64(buf, call_id.0);
             }
+            push_u64(buf, tool_calls.len() as u64);
+            for tc in tool_calls {
+                push_u64(buf, tc.id.0);
+                push_len_str(buf, &tc.name);
+                push_len_str(buf, &tc.arguments_json);
+            }
         }
         DerivedTurnEntry::ToolResult {
             turn_id,
             call_id,
+            tool_name,
             view,
         } => {
             buf.push(0x04);
             push_u64(buf, turn_id.0);
             push_u64(buf, call_id.0);
+            push_len_str(buf, tool_name);
             match view {
                 ToolOutputView::Inline { utf8 } => {
                     buf.push(0x20);

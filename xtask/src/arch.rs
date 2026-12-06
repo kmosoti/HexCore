@@ -65,9 +65,10 @@ impl Drop for TempDirGuard {
 pub fn run_arch(root: &Path) -> Result<String, String> {
     let members_count = verify_workspace_edges(root)?;
     verify_crate_invariants(root)?;
+    verify_single_brain_invariants(root)?;
     verify_negative_ambient_fixture(root)?;
     Ok(format!(
-        "5/5 edge rules verified across {members_count} workspace crates; negative ambient-effect fixture rejected"
+        "5/5 edge rules verified across {members_count} workspace crates; single-brain boundaries and negative ambient-effect fixture verified"
     ))
 }
 
@@ -310,13 +311,14 @@ fn validate_edge_rules(graph: &BTreeMap<String, MemberNode>) -> Result<(), Strin
                 }
             }
             Ring::Cli => {
-                // Rule 4: hexcore-cli may depend inward on runtime, adapters, ports, kernel.
+                // Rule 4: hexcore-cli orchestrates through hexcore-runtime, ports, and adapters,
+                // never depending directly on hexcore-kernel (prevents split-brain step/projection loops).
                 for dep in &node.workspace_deps {
                     if let Some(target) = graph.get(dep)
-                        && matches!(target.ring, Ring::Cli | Ring::Xtask)
+                        && matches!(target.ring, Ring::Kernel | Ring::Cli | Ring::Xtask)
                     {
                         return Err(format!(
-                            "rule 4 violation: hexcore-cli has forbidden edge to '{}'",
+                            "rule 4 violation: hexcore-cli has forbidden edge to '{}' (must orchestrate via hexcore-runtime)",
                             dep
                         ));
                     }
@@ -373,6 +375,47 @@ fn verify_crate_invariants(root: &Path) -> Result<(), String> {
             "crates/hexcore-kernel/clippy.toml must configure disallowed-types and disallowed-methods"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+fn verify_single_brain_invariants(root: &Path) -> Result<(), String> {
+    let cli_src = root.join("crates/hexcore-cli/src");
+    let rd =
+        fs::read_dir(&cli_src).map_err(|e| format!("failed to read {}: {e}", cli_src.display()))?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let body = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        for forbidden in ["hexcore_kernel::step", "stream_conversation"] {
+            if body.contains(forbidden) {
+                return Err(format!(
+                    "single-brain violation: {} references `{forbidden}` outside hexcore-runtime",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    let openai_src = root.join("adapters/llm-openai-compat/src");
+    let rd_openai = fs::read_dir(&openai_src)
+        .map_err(|e| format!("failed to read {}: {e}", openai_src.display()))?;
+    for entry in rd_openai.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let body = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if body.contains("fn stream_conversation") {
+            return Err(format!(
+                "single-brain violation: {} defines side-door `stream_conversation` bypassing ModelStreamPort::stream",
+                path.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -518,6 +561,16 @@ mod tests {
             .unwrap()
             .workspace_deps
             .insert("hexcore-cli".into());
+        assert!(validate_edge_rules(&g).unwrap_err().contains("rule 4"));
+    }
+
+    #[test]
+    fn rejects_cli_depending_directly_on_kernel() {
+        let mut g = valid_graph();
+        g.get_mut("hexcore-cli")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-kernel".into());
         assert!(validate_edge_rules(&g).unwrap_err().contains("rule 4"));
     }
 

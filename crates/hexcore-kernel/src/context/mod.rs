@@ -3,18 +3,20 @@
 //! Pure `#![no_std]` + `alloc` projection and metering over `SessionLedger` slices
 //! (`#11`, `#12`, `#13`) with `#![forbid(unsafe_code)]`.
 
+pub mod dialect;
 pub mod meter;
 pub mod reasoning;
 pub mod zones;
 
 use alloc::alloc::Global;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use crate::ledger::{SessionEvent, SessionLedger, StepId, TurnId, TurnStatus};
+use crate::ledger::{SessionEvent, SessionLedger, StepId, ToolCallId, TurnId, TurnStatus};
 
+pub use dialect::{ConvergencePolicy, ModelDialect, ReasoningWireMode, ToolCallPrior};
 pub use meter::{
     AtomicTokenMeter, CompactionNode, HardClampOutcome, RolloverSeed, TokenBudgetConfig,
     TokenMeterState, WatermarkDecision, commit_compaction, evaluate_watermark, resolve_hard_clamp,
@@ -26,9 +28,10 @@ pub use reasoning::{
 pub use zones::{
     CacheBreakpoint, ContextError, CoreToolDescriptor, DEFAULT_INLINE_TOOL_TOKEN_CAP,
     DerivedTurnEntry, MAX_MCP_SUMMARY_BYTES, MAX_RULE_BYTES, McpNamespaceDigest,
-    PrefixStabilityTracker, RULE_TRUNCATION_MARKER, RuleOverflowPolicy, SessionPrefix,
-    StratifiedContext, StratifiedWireParts, ToolOutputView, VolatileTail, clamp_cascaded_rules,
-    encode_zone1_bytes, encode_zone2_bytes, encode_zone3_bytes, fnv1a_64, verify_zone1_immutable,
+    PrefixStabilityTracker, ProjectedToolCall, RULE_TRUNCATION_MARKER, RuleOverflowPolicy,
+    SessionPrefix, StratifiedContext, StratifiedWireParts, ToolOutputView, VolatileTail,
+    clamp_cascaded_rules, encode_zone1_bytes, encode_zone2_bytes, encode_zone3_bytes, fnv1a_64,
+    verify_zone1_immutable,
 };
 
 /// Projection parameters controlling Dual-Horizon Reasoning Hygiene and inline tool caps.
@@ -94,6 +97,7 @@ pub fn project_context_in<A: Allocator>(
 
     let mut zone2_entries = Vec::new_in(alloc);
     let mut anchored_event_seq: u64 = 0;
+    let mut proposed_names: BTreeMap<ToolCallId, String> = BTreeMap::new();
 
     let min_surface_seq = if let Some((comp_idx, covered_seq)) = last_compaction {
         let comp_rec = branch[comp_idx];
@@ -169,13 +173,27 @@ pub fn project_context_in<A: Allocator>(
                     reasoning,
                     visible_text: visible_text.clone(),
                     tool_call_ids: Vec::new(),
+                    tool_calls: Vec::new(),
                 });
             }
-            SessionEvent::ToolCallProposed { tool_call_id, .. } => {
-                if let Some(DerivedTurnEntry::AssistantStep { tool_call_ids, .. }) =
-                    zone2_entries.last_mut()
+            SessionEvent::ToolCallProposed {
+                tool_call_id,
+                tool_name,
+                concrete_args_json,
+            } => {
+                proposed_names.insert(*tool_call_id, tool_name.clone());
+                if let Some(DerivedTurnEntry::AssistantStep {
+                    tool_call_ids,
+                    tool_calls,
+                    ..
+                }) = zone2_entries.last_mut()
                 {
                     tool_call_ids.push(*tool_call_id);
+                    tool_calls.push(ProjectedToolCall {
+                        id: *tool_call_id,
+                        name: tool_name.clone(),
+                        arguments_json: concrete_args_json.clone(),
+                    });
                 }
             }
             SessionEvent::ToolCallSettled {
@@ -231,6 +249,10 @@ pub fn project_context_in<A: Allocator>(
                 zone2_entries.push(DerivedTurnEntry::ToolResult {
                     turn_id: rec_turn_id,
                     call_id: *tool_call_id,
+                    tool_name: proposed_names
+                        .get(tool_call_id)
+                        .cloned()
+                        .unwrap_or_default(),
                     view,
                 });
             }
