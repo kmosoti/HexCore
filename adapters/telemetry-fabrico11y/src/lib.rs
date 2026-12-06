@@ -217,7 +217,6 @@ impl Drop for FabricAdapterTransport {
 
 enum PipelineMsg {
     Record {
-        run_id: String,
         timestamp_ns: u128,
         data_json: String,
     },
@@ -282,7 +281,7 @@ impl FabricSpindlePipeline {
         self.dropped_backpressure.load(Ordering::Relaxed)
     }
 
-    fn enqueue_data(&self, run_id: &str, data_json: String) -> CustodyReceipt {
+    fn enqueue_data(&self, data_json: String) -> CustodyReceipt {
         let seq = self.queued_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let t0 = Instant::now();
         let Some(tx) = &self.tx else {
@@ -296,7 +295,6 @@ impl FabricSpindlePipeline {
         };
         let timestamp_ns = now_ns();
         let res = tx.try_send(PipelineMsg::Record {
-            run_id: run_id.to_owned(),
             timestamp_ns,
             data_json,
         });
@@ -333,7 +331,7 @@ impl FabricSpindlePipeline {
 impl TelemetryPort for FabricSpindlePipeline {
     fn record_turn(&self, obs: &TurnObservation) -> CustodyReceipt {
         let receipt = match encode_turn_log_json(obs) {
-            Ok(log_json) => self.enqueue_data(&obs.run_id, log_json),
+            Ok(log_json) => self.enqueue_data(log_json),
             Err(e) => CustodyReceipt {
                 accepted: false,
                 error: Some(e),
@@ -341,7 +339,7 @@ impl TelemetryPort for FabricSpindlePipeline {
             },
         };
         for metric_json in encode_turn_metrics_json(obs) {
-            let _ = self.enqueue_data(&obs.run_id, metric_json);
+            let _ = self.enqueue_data(metric_json);
         }
         receipt
     }
@@ -363,9 +361,9 @@ impl TelemetryPort for FabricSpindlePipeline {
         push_json_escaped(&mut trace_json, status);
         trace_json.push('}');
 
-        let receipt = self.enqueue_data(&obs.run_id, trace_json);
+        let receipt = self.enqueue_data(trace_json);
         if let Ok(log_json) = encode_tool_log_json(obs) {
-            let _ = self.enqueue_data(&obs.run_id, log_json);
+            let _ = self.enqueue_data(log_json);
         }
         receipt
     }
@@ -381,9 +379,9 @@ impl TelemetryPort for FabricSpindlePipeline {
         push_json_escaped(&mut trace_json, status);
         trace_json.push('}');
 
-        let receipt = self.enqueue_data(&obs.run_id, trace_json);
+        let receipt = self.enqueue_data(trace_json);
         if let Ok(log_json) = encode_session_log_json(obs) {
-            let _ = self.enqueue_data(&obs.run_id, log_json);
+            let _ = self.enqueue_data(log_json);
         }
         if let Ok(cost_metric) = encode_metric_json(
             "hexcore.session.cost_micro_usd",
@@ -391,7 +389,7 @@ impl TelemetryPort for FabricSpindlePipeline {
             obs.cost_micro_usd as f64,
             "counter",
         ) {
-            let _ = self.enqueue_data(&obs.run_id, cost_metric);
+            let _ = self.enqueue_data(cost_metric);
         }
         receipt
     }
@@ -429,16 +427,12 @@ fn run_writer_loop(
     while let Ok(msg) = rx.recv() {
         match msg {
             PipelineMsg::Record {
-                run_id,
                 timestamp_ns,
                 data_json,
             } => {
-                let mut cmd = String::with_capacity(data_json.len() + 128);
-                cmd.push_str("{\"command\":\"record\",\"context\":{\"run_id\":");
-                push_json_escaped(&mut cmd, &run_id);
-                cmd.push_str(&format!(
-                    "}},\"timestamp_ns\":{timestamp_ns},\"data\":{data_json}}}"
-                ));
+                let cmd = format!(
+                    "{{\"command\":\"record\",\"timestamp_ns\":{timestamp_ns},\"data\":{data_json}}}"
+                );
                 match record_with_retry(&mut *transport, &cmd) {
                     Ok(()) => accepted_count += 1,
                     Err(e) => {
@@ -451,7 +445,15 @@ fn run_writer_loop(
             PipelineMsg::Flush(ack) => {
                 let res = transport
                     .send_cmd("{\"command\":\"flush\",\"timeout_ms\":5000}")
-                    .map(|_| accepted_count);
+                    .and_then(|_| {
+                        if accepted_count == 0
+                            && let Ok(g) = last_error.lock()
+                            && let Some(err) = g.as_ref()
+                        {
+                            return Err(err.clone());
+                        }
+                        Ok(accepted_count)
+                    });
                 let _ = ack.send(res);
             }
             PipelineMsg::Shutdown => {
@@ -874,6 +876,51 @@ mod tests {
         );
         assert!(captured.iter().any(|l| l.contains("\"kind\":\"json_log\"")));
         assert!(captured.iter().any(|l| l.contains("\"kind\":\"metric\"")));
+        assert!(
+            captured
+                .iter()
+                .filter(|l| l.contains("\"command\":\"record\""))
+                .all(|l| !l.contains("\"context\"")),
+            "Spindle record envelopes must never include unsupported `context`"
+        );
+    }
+
+    struct RejectingTransport;
+    impl LineTransport for RejectingTransport {
+        fn send_cmd(&mut self, json_line: &str) -> Result<String, String> {
+            if json_line.contains("\"flush\"") {
+                Ok(String::from("{\"receipt\":null}"))
+            } else {
+                Err(String::from(
+                    "fabric-adapter error: {\"error\":\"unknown field\"}",
+                ))
+            }
+        }
+    }
+
+    #[test]
+    fn flush_surfaces_custody_error_when_zero_records_accepted() {
+        let pipeline = FabricSpindlePipeline::with_transport(
+            Box::new(RejectingTransport),
+            PathBuf::from("mock"),
+            16,
+        );
+        let _ = pipeline.record_tool(&ToolObservation {
+            correlation_id: String::from("c"),
+            run_id: String::from("r"),
+            work_item_id: String::from("w"),
+            turn_index: 0,
+            call_index: 0,
+            tool_name: String::from("read_file_slice"),
+            arguments_json: String::from("{}"),
+            ok: true,
+            policy_denied: false,
+            duration_ns: 10,
+            result_bytes: 5,
+            error_code: None,
+        });
+        let err = pipeline.flush().unwrap_err();
+        assert!(err.contains("unknown field"));
     }
 
     #[test]
