@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/hexcore-kernel",
     "crates/hexcore-ports",
+    "adapters/verification",
     "crates/hexcore-runtime",
     "crates/hexcore-cli",
     "adapters/llm-fake",

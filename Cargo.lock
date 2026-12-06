@@ -29,6 +29,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexcore-verification"
+version = "0.1.0"
+dependencies = [
+ "hexcore-ports",
+]
+
+[[package]]
 name = "llm-fake"
 version = "0.1.0"
 dependencies = [
