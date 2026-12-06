@@ -161,6 +161,7 @@ pub enum HarnessInefficiencyClass {
     SchemaValidationFailure,
     PolicyGateDenial,
     SandboxTimeout,
+    VendorToolChoiceIgnored,
 }
 
 impl HarnessInefficiencyClass {
@@ -175,6 +176,7 @@ impl HarnessInefficiencyClass {
             Self::SchemaValidationFailure => "schema_validation_failure",
             Self::PolicyGateDenial => "policy_gate_denial",
             Self::SandboxTimeout => "sandbox_timeout",
+            Self::VendorToolChoiceIgnored => "vendor_tool_choice_ignored",
         }
     }
 }
@@ -199,6 +201,7 @@ pub struct TurnClassificationInput {
     pub schema_validation_failed: bool,
     pub policy_denied_count: u32,
     pub timed_out: bool,
+    pub tool_choice_none_requested: bool,
     pub long_reasoning_threshold: u64,
     pub backpressure_threshold_ns: u64,
 }
@@ -222,6 +225,7 @@ impl Default for TurnClassificationInput {
             schema_validation_failed: false,
             policy_denied_count: 0,
             timed_out: false,
+            tool_choice_none_requested: false,
             long_reasoning_threshold: DEFAULT_LONG_REASONING_THRESHOLD,
             backpressure_threshold_ns: DEFAULT_CHANNEL_BACKPRESSURE_NS,
         }
@@ -280,6 +284,9 @@ pub fn classify_turn_inefficiencies(
     }
     if input.timed_out {
         harness.push(HarnessInefficiencyClass::SandboxTimeout);
+    }
+    if input.tool_choice_none_requested && input.tool_calls_emitted > 0 {
+        harness.push(HarnessInefficiencyClass::VendorToolChoiceIgnored);
     }
 
     (model, harness)
@@ -350,6 +357,7 @@ mod tests {
             schema_validation_failed: true,
             policy_denied_count: 1,
             timed_out: true,
+            tool_choice_none_requested: true,
             ..TurnClassificationInput::default()
         };
         let (model, harness) = classify_turn_inefficiencies(&input);
@@ -374,6 +382,19 @@ mod tests {
                 HarnessInefficiencyClass::PolicyGateDenial,
                 HarnessInefficiencyClass::SandboxTimeout,
             ]
+        );
+
+        let vendor_drift = classify_turn_inefficiencies(&TurnClassificationInput {
+            turn_index: 9,
+            tool_calls_emitted: 1,
+            tool_choice_none_requested: true,
+            visible_output_chars: 10,
+            ..TurnClassificationInput::default()
+        });
+        assert!(
+            vendor_drift
+                .1
+                .contains(&HarnessInefficiencyClass::VendorToolChoiceIgnored)
         );
     }
 }

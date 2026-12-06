@@ -16,7 +16,9 @@ use core::alloc::Allocator;
 
 use crate::ledger::{SessionEvent, SessionLedger, StepId, ToolCallId, TurnId, TurnStatus};
 
-pub use dialect::{ConvergencePolicy, ModelDialect, ReasoningWireMode, ToolCallPrior};
+pub use dialect::{
+    ConvergencePolicy, ModelDialect, ReasoningWireMode, ToolCallPrior, VendorTuningClass,
+};
 pub use meter::{
     AtomicTokenMeter, CompactionNode, HardClampOutcome, RolloverSeed, TokenBudgetConfig,
     TokenMeterState, WatermarkDecision, commit_compaction, evaluate_watermark, resolve_hard_clamp,
