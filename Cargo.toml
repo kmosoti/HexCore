@@ -9,6 +9,8 @@ members = [
     "adapters/llm-fake",
     "adapters/llm-openai-compat",
     "adapters/telemetry-fabrico11y",
+    "adapters/arena",
+    "adapters/sandbox",
     "xtask",
 ]
 
@@ -28,6 +30,8 @@ hexcore-runtime = { path = "crates/hexcore-runtime" }
 llm-fake = { path = "adapters/llm-fake" }
 llm-openai-compat = { path = "adapters/llm-openai-compat" }
 telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
+hexcore-arena = { path = "adapters/arena" }
+hexcore-sandbox = { path = "adapters/sandbox" }
 
 [profile.release]
 lto = "fat"
