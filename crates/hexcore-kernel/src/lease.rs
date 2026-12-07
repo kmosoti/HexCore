@@ -16,10 +16,26 @@ use crate::step::StepPhase;
 
 /// Unconstructible outside `hexcore-kernel::lease`.
 ///
-/// Zero-sized compile-time witness certifying single-writer lease ownership.
+/// Epoch- and work-item-bound compile-time witness certifying single-writer lease ownership.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ActiveLeaseProof {
+    work_item_id: WorkItemId,
+    epoch: u64,
     _private: (),
+}
+
+impl ActiveLeaseProof {
+    /// Returns the `WorkItemId` bound to this lease proof (`O(1)`).
+    #[must_use]
+    pub const fn work_item_id(&self) -> WorkItemId {
+        self.work_item_id
+    }
+
+    /// Returns the monotonic lease epoch bound to this proof (`O(1)`).
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
 }
 
 /// Lifecycle state of a `WorkItem`'s single-writer lease.
@@ -132,7 +148,11 @@ impl LeaseState {
             work_item_id: self.work_item_id,
             holder,
             epoch: next_epoch,
-            proof: ActiveLeaseProof { _private: () },
+            proof: ActiveLeaseProof {
+                work_item_id: self.work_item_id,
+                epoch: next_epoch,
+                _private: (),
+            },
         };
         Ok(LeaseGuard {
             inner: DropGuard::new(claim, on_rollback),
@@ -147,7 +167,11 @@ impl LeaseState {
                 ..
             } => {
                 if epoch == active_epoch {
-                    Ok(ActiveLeaseProof { _private: () })
+                    Ok(ActiveLeaseProof {
+                        work_item_id: self.work_item_id,
+                        epoch: active_epoch,
+                        _private: (),
+                    })
                 } else {
                     Err(LeaseError::StaleFenceEpoch {
                         expected: active_epoch,
@@ -351,8 +375,12 @@ mod tests {
     use crate::ledger::RequestId;
 
     #[test]
-    fn active_lease_proof_is_zero_sized() {
-        assert_eq!(core::mem::size_of::<ActiveLeaseProof>(), 0);
+    fn active_lease_proof_binds_work_item_and_epoch() {
+        let mut lease = LeaseState::new(WorkItemId(7));
+        let g = lease.claim_lease(WorkerId(1), 0).unwrap();
+        assert_eq!(g.proof().work_item_id(), WorkItemId(7));
+        assert_eq!(g.proof().epoch(), 1);
+        g.commit(&mut lease).unwrap();
     }
 
     #[test]

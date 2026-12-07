@@ -1023,7 +1023,7 @@ pub fn run_suite_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
             });
             let budget = ExperimentBudget::with_usd_limit(
                 budget_usd,
-                PricingSchedule::nemotron_3_5_lightning(),
+                hexcore_runtime::catalog::default_pricing_for_model("nemotron-lightning-3p5"),
             );
             let report = run_state_machine_experiment(&mut fake, budget);
             total_us = total_us.saturating_add(report.total_elapsed_us);
@@ -1073,8 +1073,10 @@ pub fn run_suite_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
 
     let mut adapter =
         OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-    let budget =
-        ExperimentBudget::with_usd_limit(budget_usd, PricingSchedule::nemotron_3_5_lightning());
+    let budget = ExperimentBudget::with_usd_limit(
+        budget_usd,
+        hexcore_runtime::catalog::default_pricing_for_model("nemotron-lightning-3p5"),
+    );
     let report = run_state_machine_experiment(&mut adapter, budget);
     print!("{}", report.render_text());
     if report.all_passed() {
@@ -1198,8 +1200,10 @@ mod tests {
                 }),
             ],
         ]);
-        let budget =
-            ExperimentBudget::with_usd_limit(1.00, PricingSchedule::nemotron_3_5_lightning());
+        let budget = ExperimentBudget::with_usd_limit(
+            1.00,
+            hexcore_runtime::catalog::default_pricing_for_model("nemotron-lightning-3p5"),
+        );
         let report = run_state_machine_experiment(&mut port, budget);
         assert!(
             report.all_passed(),

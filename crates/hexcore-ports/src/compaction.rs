@@ -66,20 +66,6 @@ where
     }
 }
 
-/// Legacy driven port implemented by cache-preserving or auxiliary-model compaction adapters.
-pub trait CompactionPort {
-    type Err;
-
-    /// Summarizes `events_to_fold` (optionally extending `prior_summary` in place)
-    /// into a lease-locked [`CompactionNode`] bounded by `target_max_tokens`.
-    fn summarize_span(
-        &mut self,
-        prior_summary: Option<&str>,
-        events_to_fold: &[DerivedTurnEntry],
-        target_max_tokens: u64,
-    ) -> Result<CompactionNode, Self::Err>;
-}
-
 /// Converts a kernel [`StratifiedContext`] into a [`StratifiedPrompt`] ready for
 /// [`crate::model::ModelStreamPort`].
 #[must_use]
@@ -288,23 +274,38 @@ mod tests {
         TurnStatus, WorkItemId, WorkerId,
     };
 
-    struct StubCompactor;
-    impl CompactionPort for StubCompactor {
+    struct StubCompactor {
+        desc: hexcore_kernel::context::ModelDescriptor,
+    }
+    impl StochasticModelPort for StubCompactor {
+        fn descriptor(&self) -> &hexcore_kernel::context::ModelDescriptor {
+            &self.desc
+        }
+
+        fn model_fingerprint(&self) -> &str {
+            "stub-compactor"
+        }
+    }
+    impl SpanCompressionPort for StubCompactor {
         type Err = core::convert::Infallible;
 
-        fn summarize_span(
+        fn compress_span(
             &mut self,
-            prior_summary: Option<&str>,
-            events_to_fold: &[DerivedTurnEntry],
-            _target_max_tokens: u64,
-        ) -> Result<CompactionNode, Self::Err> {
-            let prefix = prior_summary.unwrap_or("seed");
-            Ok(CompactionNode {
-                epoch: 0,
-                covered_through_event: EventId(1),
-                covered_through_seq: events_to_fold.len() as u64,
-                summary_utf8: format!("{prefix}:folded({})", events_to_fold.len()),
-                summary_tokens_estimate: 120,
+            req: CompactionRequest<'_>,
+        ) -> Result<StochasticReceipt<CompactionNode>, Self::Err> {
+            let prefix = req.prior_summary.unwrap_or("seed");
+            Ok(StochasticReceipt {
+                output: CompactionNode {
+                    epoch: req.epoch,
+                    covered_through_event: req.covered_through_event,
+                    covered_through_seq: req.covered_through_seq,
+                    summary_utf8: format!("{prefix}:folded({})", req.events_to_fold.len()),
+                    summary_tokens_estimate: 120,
+                },
+                usage: hexcore_kernel::telemetry::TokenBreakdown::default(),
+                timing: crate::model::DispatchTiming::default(),
+                cache_hit_bytes: 0,
+                model_fingerprint: String::from("stub-compactor").into(),
             })
         }
     }
@@ -406,11 +407,21 @@ mod tests {
             }
         ));
 
-        let mut compactor = StubCompactor;
-        let node = compactor
-            .summarize_span(Some("prev"), &ctx.zone2_entries, 200)
+        let mut compactor = StubCompactor {
+            desc: hexcore_kernel::context::ModelDescriptor::default(),
+        };
+        let receipt = compactor
+            .compress_span(CompactionRequest {
+                epoch: 0,
+                covered_through_event: EventId(1),
+                covered_through_seq: ctx.zone2_entries.len() as u64,
+                prior_summary: Some("prev"),
+                events_to_fold: &ctx.zone2_entries,
+                target_max_tokens: 200,
+                sampling: SamplingPolicy::default(),
+            })
             .expect("infallible");
-        assert_eq!(node.summary_utf8, "prev:folded(1)");
+        assert_eq!(receipt.output.summary_utf8, "prev:folded(1)");
 
         guard.commit(&mut lease).expect("commit lease");
     }
@@ -511,8 +522,9 @@ mod tests {
         )
         .expect("project");
 
-        // Folding dialect (Nemotron) must attach steering to the Tool result rather than emitting User.
-        let nemotron = ModelDialect::resolve_for_model("nemotron-lightning-3p5");
+        // Folding dialect must attach steering to the Tool result rather than emitting User.
+        let mut folding = ModelDialect::generic();
+        folding.user_msg_folds_prior_reasoning = true;
         let wire_nem = to_structured_wire_prompt(
             &ctx,
             vec![
@@ -528,7 +540,7 @@ mod tests {
                 },
             ],
             ToolChoiceMode::Auto,
-            nemotron,
+            folding,
             Some("run-1".into()),
             0,
             1,
@@ -553,10 +565,11 @@ mod tests {
             } if tool_call_id == "call_7" && name == "list_directory" && content.contains("[Final turn: synthesize report]")
         ));
 
-        // Non-folding dialect (Claude) emits steering as trailing User role cleanly.
-        let claude = ModelDialect::resolve_for_model("claude-sonnet-4-6");
+        // Non-folding dialect emits steering as trailing User role cleanly.
+        let mut non_folding = ModelDialect::generic();
+        non_folding.user_msg_folds_prior_reasoning = false;
         let wire_claude =
-            to_structured_wire_prompt(&ctx, vec![], ToolChoiceMode::None, claude, None, 0, 1);
+            to_structured_wire_prompt(&ctx, vec![], ToolChoiceMode::None, non_folding, None, 0, 1);
         let view_claude = wire_claude.structured.as_ref().expect("structured");
         assert_eq!(view_claude.messages.len(), 5);
         assert!(matches!(
@@ -582,8 +595,15 @@ mod tests {
             &ProjectionConfig::default(),
         )
         .expect("project full tail");
-        let full_wire =
-            to_structured_wire_prompt(&full_ctx, vec![], ToolChoiceMode::None, claude, None, 0, 1);
+        let full_wire = to_structured_wire_prompt(
+            &full_ctx,
+            vec![],
+            ToolChoiceMode::None,
+            non_folding,
+            None,
+            0,
+            1,
+        );
         let tail_msg = full_wire
             .structured
             .as_ref()

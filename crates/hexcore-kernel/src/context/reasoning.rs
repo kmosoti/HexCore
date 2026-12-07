@@ -16,8 +16,8 @@ use crate::ledger::{StepId, TurnId};
 pub enum SignatureDomain {
     #[default]
     None,
-    AnthropicSigned,
-    GeminiThought,
+    /// Opaque signed reasoning domain keyed by adapter-assigned domain identifier.
+    OpaqueDomain(u8),
 }
 
 /// Normalized intra-turn reasoning block projected from ledger records.
@@ -134,8 +134,8 @@ mod kani_proofs {
     fn any_domain() -> SignatureDomain {
         match kani::any::<u8>() % 3 {
             0 => SignatureDomain::None,
-            1 => SignatureDomain::AnthropicSigned,
-            _ => SignatureDomain::GeminiThought,
+            1 => SignatureDomain::OpaqueDomain(1),
+            _ => SignatureDomain::OpaqueDomain(2),
         }
     }
 

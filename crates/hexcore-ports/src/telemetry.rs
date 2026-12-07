@@ -3,7 +3,30 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use hexcore_kernel::telemetry::{HarnessInefficiencyClass, ModelInefficiencyClass, TokenBreakdown};
+
+/// Closed transport-neutral error category returned by [`TelemetryPort::flush`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryErrorCode {
+    Backpressure,
+    Disconnected,
+    Serialization,
+    Timeout,
+}
+
+/// Typed error returned by [`TelemetryPort::flush`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetrySinkError {
+    pub code: TelemetryErrorCode,
+    pub detail: String,
+}
+
+impl fmt::Display for TelemetrySinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.code, self.detail)
+    }
+}
 
 /// Non-blocking custody and backpressure receipt returned by a telemetry sink.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -13,6 +36,20 @@ pub struct CustodyReceipt {
     pub queue_wait_ns: u64,
     pub dropped_backpressure: bool,
     pub error: Option<String>,
+}
+
+impl CustodyReceipt {
+    /// Merges a secondary sub-record receipt so metric/log drops are never discarded silently (`O(1)`).
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            accepted: self.accepted && other.accepted,
+            sequence_id: self.sequence_id.max(other.sequence_id),
+            queue_wait_ns: self.queue_wait_ns.saturating_add(other.queue_wait_ns),
+            dropped_backpressure: self.dropped_backpressure || other.dropped_backpressure,
+            error: self.error.or(other.error),
+        }
+    }
 }
 
 /// Complete telemetry observation for a single grounded tool invocation.
@@ -88,7 +125,7 @@ pub trait TelemetryPort: Send + Sync {
     fn record_turn(&self, obs: &TurnObservation) -> CustodyReceipt;
     fn record_tool(&self, obs: &ToolObservation) -> CustodyReceipt;
     fn record_session(&self, obs: &SessionObservation) -> CustodyReceipt;
-    fn flush(&self) -> Result<u64, String>;
+    fn flush(&self) -> Result<u64, TelemetrySinkError>;
 }
 
 /// Deterministic no-op telemetry sink used when observability export is disabled.
@@ -117,7 +154,7 @@ impl TelemetryPort for NoopTelemetryPort {
         }
     }
 
-    fn flush(&self) -> Result<u64, String> {
+    fn flush(&self) -> Result<u64, TelemetrySinkError> {
         Ok(0)
     }
 }

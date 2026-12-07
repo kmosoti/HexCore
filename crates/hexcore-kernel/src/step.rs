@@ -199,6 +199,10 @@ pub enum StepError {
         expected: u64,
         actual: u64,
     },
+    PrefixRegression {
+        expected_min_seq: u64,
+        actual_seq: u64,
+    },
     PreModelHookDenied {
         hook_name: String,
     },
@@ -288,6 +292,7 @@ pub struct CoreState {
     pub lease: LeaseState,
     pub parked_checkpoint: Option<ParkedTurnCheckpoint>,
     pub zone1_prefix_hash: Option<u64>,
+    pub last_zone2_tail_seq: Option<u64>,
     lease_guard: Option<LeaseGuard<fn(LeaseClaim)>>,
     pending_submission: Option<PendingSubmission>,
     hard_clamp_pending: bool,
@@ -320,6 +325,7 @@ impl CoreState {
             lease: LeaseState::new(work_item_id),
             parked_checkpoint: None,
             zone1_prefix_hash: None,
+            last_zone2_tail_seq: None,
             lease_guard: None,
             pending_submission: None,
             hard_clamp_pending: false,
@@ -478,9 +484,9 @@ pub fn step(state: &mut CoreState, input: CoreInput) -> Result<StepOutcome, Step
             StepPhase::Phase3DeriveStratifiedContext,
             CoreInput::ContextProjected {
                 zone1_prefix_hash,
-                zone2_tail_seq: _,
+                zone2_tail_seq,
             },
-        ) => handle_phase3_context_projected(state, zone1_prefix_hash),
+        ) => handle_phase3_context_projected(state, zone1_prefix_hash, zone2_tail_seq),
         (StepPhase::Phase4ForwardPreModelHooks, CoreInput::PreModelCleared) => {
             handle_phase4_cleared(state)
         }
@@ -859,6 +865,7 @@ fn handle_phase3_compaction_settled(
         return Err(StepError::BudgetHardClampExceeded);
     }
     state.hard_clamp_pending = false;
+    state.last_zone2_tail_seq = None;
     Ok(StepOutcome {
         next_phase: StepPhase::Phase3DeriveStratifiedContext,
         status: StepStatus::AwaitingEffect,
@@ -870,6 +877,7 @@ fn handle_phase3_compaction_settled(
 fn handle_phase3_context_projected(
     state: &mut CoreState,
     zone1_prefix_hash: u64,
+    zone2_tail_seq: u64,
 ) -> Result<StepOutcome, StepError> {
     if state.hard_clamp_pending {
         return Err(StepError::BudgetHardClampExceeded);
@@ -884,6 +892,15 @@ fn handle_phase3_context_projected(
     } else {
         state.zone1_prefix_hash = Some(zone1_prefix_hash);
     }
+    if let Some(expected_min_seq) = state.last_zone2_tail_seq
+        && zone2_tail_seq < expected_min_seq
+    {
+        return Err(StepError::PrefixRegression {
+            expected_min_seq,
+            actual_seq: zone2_tail_seq,
+        });
+    }
+    state.last_zone2_tail_seq = Some(zone2_tail_seq);
 
     state.phase = StepPhase::Phase4ForwardPreModelHooks;
     Ok(StepOutcome {
