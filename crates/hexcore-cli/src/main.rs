@@ -25,7 +25,9 @@ use hexcore_runtime::{
     SurfaceChannel, canonicalize_repos, scaffold_context_dir,
 };
 use hexcore_surface_tui::{TuiConfig, run_tui};
-use hexcore_surface_web::{WebSurfaceConfig, generate_session_token, run_web_surface};
+use hexcore_surface_web::{
+    WebSurfaceConfig, generate_pairing_pin, generate_session_token, run_web_surface,
+};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
@@ -848,6 +850,9 @@ fn dispatch_serve(serve_opts: ServeOptions) -> Result<(), String> {
         .map_err(|e| format!("invalid --bind address `{}`: {e}", serve_opts.bind))?;
     let session_token =
         generate_session_token().map_err(|e| format!("failed to generate CSPRNG token: {e}"))?;
+    let pairing_pin =
+        generate_pairing_pin().map_err(|e| format!("failed to generate pairing PIN: {e}"))?;
+    let tailscale_user = serve_opts.tailscale_user;
     let opts = serve_opts.session;
     let saved = config::default_config_path()
         .and_then(|p| config::load_config(&p))
@@ -932,6 +937,8 @@ fn dispatch_serve(serve_opts: ServeOptions) -> Result<(), String> {
             posture_label,
             show_reasoning,
             session_token,
+            pairing_pin: Some(pairing_pin),
+            tailscale_user,
         };
         let res = run_web_with_worker(
             &channel,
@@ -1004,6 +1011,8 @@ fn dispatch_serve(serve_opts: ServeOptions) -> Result<(), String> {
         posture_label,
         show_reasoning,
         session_token,
+        pairing_pin: Some(pairing_pin),
+        tailscale_user,
     };
     let res = run_web_with_worker(
         &channel,
@@ -1028,7 +1037,8 @@ fn run_web_with_worker<M>(
 where
     M: hexcore_ports::model::DynDeliberativePort + Send,
 {
-    let token_display = web_cfg.session_token.clone();
+    let pin_display = web_cfg.pairing_pin.clone();
+    let ts_user_display = web_cfg.tailscale_user.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut ui_result = Ok(());
     thread::scope(|scope| {
@@ -1054,9 +1064,16 @@ where
             Arc::clone(&shutdown),
             move |addr| {
                 println!("HexCore mobile web UI listening on http://{addr}");
-                println!("Session unlock token: {token_display}");
+                if let Some(ref ts_user) = ts_user_display {
+                    println!(
+                        "Tailscale SSO enabled for: {ts_user} (zero-click unlock via tailscale serve)"
+                    );
+                }
+                if let Some(ref pin) = pin_display {
+                    println!("6-digit pairing PIN (5 attempts max): {pin}");
+                }
                 println!(
-                    "Secure mobile access (zero open ports): tailscale serve --https=443 http://{addr}"
+                    "Secure mobile access (zero open ports): sudo tailscale serve --bg --https=8443 http://{addr}"
                 );
                 println!("Press Ctrl+C to stop.");
             },
