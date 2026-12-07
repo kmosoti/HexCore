@@ -263,6 +263,10 @@ impl OpenAiCompatConfig {
 pub struct OpenAiCompatAdapter {
     config: OpenAiCompatConfig,
     agent: ureq::Agent,
+    committed_session: Option<String>,
+    committed_epoch: u64,
+    committed_turn_id: Option<u64>,
+    committed_sealed_len: usize,
     committed_zone1: Option<Vec<u8>>,
     committed_zone2: Vec<u8>,
 }
@@ -288,6 +292,10 @@ impl OpenAiCompatAdapter {
         Ok(Self {
             config,
             agent: ureq::Agent::new_with_config(agent_cfg),
+            committed_session: None,
+            committed_epoch: 0,
+            committed_turn_id: None,
+            committed_sealed_len: 0,
             committed_zone1: None,
             committed_zone2: Vec::new(),
         })
@@ -297,6 +305,15 @@ impl OpenAiCompatAdapter {
         &mut self,
         prompt: &StratifiedPrompt,
     ) -> Result<(), ModelStreamError> {
+        // Multi-task adapter reuse: reset prefix baselines when session affinity switches.
+        if self.committed_zone1.is_some() && prompt.session_affinity_key != self.committed_session {
+            self.committed_zone1 = None;
+            self.committed_zone2.clear();
+            self.committed_epoch = prompt.cache_breakpoint_id;
+            self.committed_turn_id = prompt.active_turn_id;
+            self.committed_sealed_len = prompt.sealed_zone2_bytes_len;
+        }
+
         if let Some(prev_z1) = &self.committed_zone1 {
             if prompt.zone1_immutable_prefix != *prev_z1 {
                 let mismatch = first_mismatch(prev_z1, &prompt.zone1_immutable_prefix);
@@ -307,20 +324,49 @@ impl OpenAiCompatAdapter {
                 });
             }
         } else {
+            self.committed_session = prompt.session_affinity_key.clone();
+            self.committed_epoch = prompt.cache_breakpoint_id;
+            self.committed_turn_id = prompt.active_turn_id;
+            self.committed_sealed_len = prompt.sealed_zone2_bytes_len;
             self.committed_zone1 = Some(prompt.zone1_immutable_prefix.clone());
         }
 
-        if !prompt
-            .zone2_event_surface
-            .starts_with(&self.committed_zone2)
-        {
-            let mismatch = first_mismatch(&self.committed_zone2, &prompt.zone2_event_surface);
+        // Compaction rollover: strictly reject backward epoch jumps; reset Zone 2 baseline on forward compaction.
+        if prompt.cache_breakpoint_id < self.committed_epoch {
             return Err(ModelStreamError::PrefixCacheMutationViolation {
                 zone: "zone2",
                 expected_len: self.committed_zone2.len(),
+                mismatch_offset: 0,
+            });
+        }
+        if prompt.cache_breakpoint_id > self.committed_epoch {
+            self.committed_epoch = prompt.cache_breakpoint_id;
+            self.committed_turn_id = prompt.active_turn_id;
+            self.committed_sealed_len = prompt.sealed_zone2_bytes_len;
+            self.committed_zone2.clear();
+            self.committed_zone2
+                .extend_from_slice(&prompt.zone2_event_surface);
+            return Ok(());
+        }
+
+        let same_turn = prompt.active_turn_id == self.committed_turn_id;
+        let baseline_len = if same_turn || !prompt.dialect.user_msg_folds_prior_reasoning {
+            self.committed_zone2.len()
+        } else {
+            self.committed_sealed_len.min(self.committed_zone2.len())
+        };
+        let baseline = &self.committed_zone2[..baseline_len];
+        if !prompt.zone2_event_surface.starts_with(baseline) {
+            let mismatch = first_mismatch(baseline, &prompt.zone2_event_surface);
+            return Err(ModelStreamError::PrefixCacheMutationViolation {
+                zone: "zone2",
+                expected_len: baseline.len(),
                 mismatch_offset: mismatch,
             });
         }
+
+        self.committed_turn_id = prompt.active_turn_id;
+        self.committed_sealed_len = prompt.sealed_zone2_bytes_len;
         self.committed_zone2.clear();
         self.committed_zone2
             .extend_from_slice(&prompt.zone2_event_surface);
@@ -1520,5 +1566,57 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("x-session-affinity: sess-affinity-42")
         );
+    }
+
+    #[test]
+    fn prefix_check_allows_turn_seals_compaction_rollover_and_session_switches_while_blocking_intra_turn_mutations()
+     {
+        let mut adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: String::from("http://127.0.0.1:8000/v1"),
+            model: String::from("nemotron-lightning-3p5"),
+            api_key: None,
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
+            timeout_secs: 5,
+        })
+        .expect("adapter");
+
+        let nem = ModelDialect::resolve("fireworks", "nemotron-lightning-3p5");
+        let make_p =
+            |sess: &str, epoch: u64, turn: Option<u64>, sealed_len: usize, z1: &[u8], z2: &[u8]| {
+                let mut p = StratifiedPrompt::flat(z1.to_vec(), z2.to_vec(), epoch, vec![], 128, 1);
+                p.dialect = nem;
+                p.session_affinity_key = Some(sess.to_owned());
+                p.active_turn_id = turn;
+                p.sealed_zone2_bytes_len = sealed_len;
+                p
+            };
+
+        // Turn 1 open step 1: baseline U1 + A1(V)
+        adapter
+            .enforce_prefix_immutability(&make_p("s1", 0, Some(1), 2, b"z1", b"U1A1V"))
+            .expect("t1 s1");
+        // Same open turn with mutated A1V fails closed.
+        assert!(matches!(
+            adapter.enforce_prefix_immutability(&make_p("s1", 0, Some(1), 2, b"z1", b"U1A1X")),
+            Err(ModelStreamError::PrefixCacheMutationViolation { zone: "zone2", .. })
+        ));
+        // Turn 1 seals -> Turn 2 begins on folding dialect: A1(V) folds to A1(F), U1 preserved.
+        adapter
+            .enforce_prefix_immutability(&make_p("s1", 0, Some(2), 8, b"z1", b"U1A1FU2"))
+            .expect("t2 after turn seal");
+        // Compaction epoch advances 0 -> 1 cleanly.
+        adapter
+            .enforce_prefix_immutability(&make_p("s1", 1, Some(3), 5, b"z1", b"C1U3"))
+            .expect("compaction rollover");
+        // Backward compaction epoch fails closed.
+        assert!(matches!(
+            adapter.enforce_prefix_immutability(&make_p("s1", 0, Some(3), 5, b"z1", b"C1U3")),
+            Err(ModelStreamError::PrefixCacheMutationViolation { zone: "zone2", .. })
+        ));
+        // Switching to a new session resets baselines cleanly even with a different Zone 1.
+        adapter
+            .enforce_prefix_immutability(&make_p("s2", 0, Some(1), 2, b"z1-task2", b"U1"))
+            .expect("multi-session switch");
     }
 }

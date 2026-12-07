@@ -40,14 +40,17 @@ pub fn to_wire_prompt<A: Allocator>(
     attempt_id: u64,
 ) -> StratifiedPrompt {
     let parts = ctx.encode_wire_parts(max_output_tokens, attempt_id);
-    StratifiedPrompt::flat(
+    let mut prompt = StratifiedPrompt::flat(
         parts.zone1_immutable_prefix,
         parts.zone2_event_surface,
         parts.cache_breakpoint_id,
         parts.zone3_volatile_tail,
         parts.max_output_tokens,
         parts.attempt_id,
-    )
+    );
+    prompt.active_turn_id = parts.active_turn_id;
+    prompt.sealed_zone2_bytes_len = parts.sealed_zone2_bytes_len;
+    prompt
 }
 
 /// Projects a kernel [`StratifiedContext`] into a full multi-turn structured
@@ -148,8 +151,40 @@ pub fn to_structured_wire_prompt<A: Allocator>(
         }
     }
 
+    let mut zone3_segments = Vec::new();
+    if !ctx.zone3.graph_memory_edges.is_empty() {
+        zone3_segments.push(format!(
+            "[Graph Memory]\n{}",
+            ctx.zone3.graph_memory_edges.join("\n")
+        ));
+    }
+    if let Some(cwd) = &ctx.zone3.cwd_delta
+        && !cwd.is_empty()
+    {
+        zone3_segments.push(format!("[CWD Delta]\n{cwd}"));
+    }
+    if let Some(perm) = &ctx.zone3.permission_delta
+        && !perm.is_empty()
+    {
+        zone3_segments.push(format!("[Permission Delta]\n{perm}"));
+    }
+    if let Some(checklist) = &ctx.zone3.active_checklist
+        && !checklist.is_empty()
+    {
+        zone3_segments.push(format!("[Checklist]\n{checklist}"));
+    }
+    if ctx.zone3.remaining_headroom_tokens > 0 {
+        zone3_segments.push(format!(
+            "[Token Headroom: {} tokens]",
+            ctx.zone3.remaining_headroom_tokens
+        ));
+    }
     if !ctx.zone3.steering_feedback.is_empty() {
-        let joined = ctx.zone3.steering_feedback.join("\n");
+        zone3_segments.push(ctx.zone3.steering_feedback.join("\n"));
+    }
+
+    if !zone3_segments.is_empty() {
+        let joined = zone3_segments.join("\n");
         if dialect.is_mid_turn_user_injection_safe() || tools.is_empty() {
             messages.push(ProjectedMessage::User(joined));
         } else if let Some(ProjectedMessage::Tool { content, .. }) = messages.last_mut() {
@@ -478,6 +513,42 @@ mod tests {
         assert!(matches!(
             &view_claude.messages[4],
             ProjectedMessage::User(_)
+        ));
+
+        // All six VolatileTail fields forward cleanly when populated.
+        let mut full_tail = VolatileTail {
+            graph_memory_edges: vec![String::from("crate:kernel -> crate:ports")],
+            cwd_delta: Some(String::from("crates/hexcore-kernel")),
+            permission_delta: Some(String::from("readonly")),
+            active_checklist: Some(String::from("- [x] verify ledger")),
+            steering_feedback: vec![String::from("[Continue safely]")],
+            remaining_headroom_tokens: 12_345,
+        };
+        let full_ctx = project_context(
+            &ledger,
+            &zone1,
+            Some(TurnId(1)),
+            TurnStatus::Active,
+            core::mem::take(&mut full_tail),
+            &ProjectionConfig::default(),
+        )
+        .expect("project full tail");
+        let full_wire =
+            to_structured_wire_prompt(&full_ctx, vec![], ToolChoiceMode::None, claude, None, 0, 1);
+        let tail_msg = full_wire
+            .structured
+            .as_ref()
+            .and_then(|v| v.messages.last())
+            .expect("tail msg");
+        assert!(matches!(
+            tail_msg,
+            ProjectedMessage::User(text)
+                if text.contains("crate:kernel -> crate:ports")
+                    && text.contains("crates/hexcore-kernel")
+                    && text.contains("readonly")
+                    && text.contains("- [x] verify ledger")
+                    && text.contains("12345")
+                    && text.contains("[Continue safely]")
         ));
 
         guard.commit(&mut lease).expect("commit lease");

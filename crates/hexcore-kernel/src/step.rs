@@ -683,12 +683,14 @@ fn handle_phase2_lease_and_budget(
             state.active_turn = Some(cp.turn_id);
             state.active_step = Some(cp.step_id);
             state.current_step_seq = cp.step_seq;
-            for sibling in cp.queued_sibling_tools {
-                state.queued_tools.push_back(QueuedToolCall {
-                    tool_call_id: sibling.tool_call_id,
-                    tool_name: sibling.tool_name,
-                    args_json: sibling.args_json,
-                });
+            for sibling in &cp.queued_sibling_tools {
+                if approved {
+                    state.queued_tools.push_back(QueuedToolCall {
+                        tool_call_id: sibling.tool_call_id,
+                        tool_name: sibling.tool_name.clone(),
+                        args_json: sibling.args_json.clone(),
+                    });
+                }
             }
             if let Some(pending) = cp.pending_tool {
                 if approved {
@@ -745,6 +747,22 @@ fn handle_phase2_lease_and_budget(
                         verdict_code: 0,
                     },
                 )?;
+                append_synthetic_tool_settled(
+                    state,
+                    Some(turn_id),
+                    Some(cp.step_id),
+                    pending.tool_call_id,
+                    String::from("{\"ok\":false,\"error\":\"human_confirm_denied\"}"),
+                )?;
+                for sibling in &cp.queued_sibling_tools {
+                    append_synthetic_tool_settled(
+                        state,
+                        Some(turn_id),
+                        Some(cp.step_id),
+                        sibling.tool_call_id,
+                        String::from("{\"ok\":false,\"error\":\"cancelled_after_confirm_denied\"}"),
+                    )?;
+                }
                 if let Some(note_text) = note {
                     state.append_event(
                         Some(turn_id),
@@ -754,6 +772,16 @@ fn handle_phase2_lease_and_budget(
                             request_id: RequestId(u128::from(turn_id.0)),
                             content: note_text,
                         },
+                    )?;
+                }
+            } else if !approved {
+                for sibling in &cp.queued_sibling_tools {
+                    append_synthetic_tool_settled(
+                        state,
+                        Some(turn_id),
+                        Some(cp.step_id),
+                        sibling.tool_call_id,
+                        String::from("{\"ok\":false,\"error\":\"cancelled_after_confirm_denied\"}"),
                     )?;
                 }
             }
@@ -1087,7 +1115,14 @@ fn handle_phase6_intervention(
             })
         }
         InterventionVerdict::Guide { feedback } => {
+            let active_turn = state.active_turn;
+            let active_step = state.active_step;
+            let preview = format!(
+                "{{\"ok\":false,\"error\":\"intervention_guided\",\"feedback\":{}}}",
+                json_quote(&feedback)
+            );
             state.guide_feedback.push(feedback);
+            append_synthetic_tool_settled(state, active_turn, active_step, tool_call_id, preview)?;
             advance_after_tool_or_queue(state)
         }
         InterventionVerdict::Deny { reason } => {
@@ -1103,6 +1138,11 @@ fn handle_phase6_intervention(
                     verdict_code: 0,
                 },
             )?;
+            let preview = format!(
+                "{{\"ok\":false,\"error\":\"policy_denied\",\"reason\":{}}}",
+                json_quote(&reason)
+            );
+            append_synthetic_tool_settled(state, active_turn, active_step, tool_call_id, preview)?;
             advance_after_tool_or_queue(state)
         }
     }
@@ -1282,6 +1322,13 @@ fn handle_phase9_inbox_checked(
                     tool_call_id: sibling_id,
                     steer_request_id: steer_req_id,
                 },
+            )?;
+            append_synthetic_tool_settled(
+                state,
+                active_turn,
+                Some(active_step),
+                sibling_id,
+                String::from("{\"ok\":false,\"error\":\"cancelled_by_steer\"}"),
             )?;
         }
         state.append_event(
@@ -1521,6 +1568,48 @@ const fn input_variant_name(input: &CoreInput) -> &'static str {
         CoreInput::AfterHooksSettled => "AfterHooksSettled",
         CoreInput::InboxChecked { .. } => "InboxChecked",
     }
+}
+
+fn append_synthetic_tool_settled(
+    state: &mut CoreState,
+    turn_id: Option<TurnId>,
+    step_id: Option<StepId>,
+    tool_call_id: ToolCallId,
+    inline_preview: String,
+) -> Result<(), StepError> {
+    state.append_event(
+        turn_id,
+        step_id,
+        None,
+        SessionEvent::ToolCallSettled {
+            tool_call_id,
+            inline_preview,
+            handle_ref: None,
+            is_error: true,
+        },
+    )?;
+    Ok(())
+}
+
+fn json_quote(raw: &str) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -2002,5 +2091,196 @@ mod tests {
                 actual: 0x2222,
             })
         );
+    }
+
+    #[test]
+    fn non_executing_tool_paths_emit_synthetic_settled_results_with_zero_orphans() {
+        use crate::context::{
+            DerivedTurnEntry, ProjectionConfig, RuleOverflowPolicy, SessionPrefix, VolatileTail,
+            project_context,
+        };
+
+        let z1 = SessionPrefix::new(
+            String::from("sys"),
+            String::from("readonly"),
+            &[],
+            RuleOverflowPolicy::Reject,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("zone1");
+        let cfg = ProjectionConfig {
+            require_intra_turn_reasoning: false,
+            ..ProjectionConfig::default()
+        };
+
+        let assert_zero_orphans = |state: &CoreState, expected_settled: &[ToolCallId]| {
+            let ctx = project_context(
+                &state.ledger,
+                &z1,
+                state.active_turn,
+                state.turn_status,
+                VolatileTail::default(),
+                &cfg,
+            )
+            .expect("project");
+            let mut proposed_ids = BTreeSet::new();
+            let mut settled_ids = BTreeSet::new();
+            for entry in &ctx.zone2_entries {
+                match entry {
+                    DerivedTurnEntry::AssistantStep { tool_call_ids, .. } => {
+                        proposed_ids.extend(tool_call_ids.iter().copied());
+                    }
+                    DerivedTurnEntry::ToolResult { call_id, .. } => {
+                        settled_ids.insert(*call_id);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(proposed_ids, settled_ids);
+            for id in expected_settled {
+                assert!(settled_ids.contains(id), "missing settled tool {id:?}");
+            }
+        };
+
+        // 1. Deny on tool 1 + Guide on tool 2
+        let mut s_dg = CoreState::new(WorkItemId(601), 8);
+        for inp in [
+            CoreInput::Submit {
+                request_id: RequestId(1),
+                turn_id: TurnId(1),
+                text: String::from("batch"),
+            },
+            CoreInput::LeaseReady {
+                epoch: 0,
+                budget: ok_budget(),
+            },
+            CoreInput::ContextProjected {
+                zone1_prefix_hash: 1,
+                zone2_tail_seq: 1,
+            },
+            CoreInput::PreModelCleared,
+            CoreInput::ModelStreamFinished {
+                attempt_id: AttemptId(1),
+                proposed_tools: vec![
+                    (ToolCallId(1), String::from("read"), String::from("{}")),
+                    (ToolCallId(2), String::from("write"), String::from("{}")),
+                ],
+            },
+            CoreInput::InterventionResolved {
+                tool_call_id: ToolCallId(1),
+                verdict: InterventionVerdict::Deny {
+                    reason: String::from("path \"/etc/shadow\" forbidden"),
+                },
+            },
+            CoreInput::InterventionResolved {
+                tool_call_id: ToolCallId(2),
+                verdict: InterventionVerdict::Guide {
+                    feedback: String::from("use read_only tool"),
+                },
+            },
+            CoreInput::InboxChecked {
+                steer: None,
+                completion_verified: false,
+            },
+        ] {
+            step(&mut s_dg, inp).unwrap();
+        }
+        assert_zero_orphans(&s_dg, &[ToolCallId(1), ToolCallId(2)]);
+
+        // 2. Steer cancelling sibling tool 11 settles tool 11 cleanly
+        let mut s_steer = CoreState::new(WorkItemId(602), 8);
+        for inp in [
+            CoreInput::Submit {
+                request_id: RequestId(1),
+                turn_id: TurnId(1),
+                text: String::from("steer"),
+            },
+            CoreInput::LeaseReady {
+                epoch: 0,
+                budget: ok_budget(),
+            },
+            CoreInput::ContextProjected {
+                zone1_prefix_hash: 1,
+                zone2_tail_seq: 1,
+            },
+            CoreInput::PreModelCleared,
+            CoreInput::ModelStreamFinished {
+                attempt_id: AttemptId(1),
+                proposed_tools: vec![
+                    (ToolCallId(10), String::from("t1"), String::from("{}")),
+                    (ToolCallId(11), String::from("t2"), String::from("{}")),
+                ],
+            },
+            CoreInput::InterventionResolved {
+                tool_call_id: ToolCallId(10),
+                verdict: InterventionVerdict::Proceed,
+            },
+            CoreInput::PreExecClaimPersisted {
+                tool_call_id: ToolCallId(10),
+            },
+            CoreInput::ToolResult {
+                tool_call_id: ToolCallId(10),
+                inline_preview: String::from("ok"),
+                handle_ref: None,
+                requires_offload: false,
+                is_error: false,
+            },
+            CoreInput::InboxChecked {
+                steer: Some((RequestId(2), String::from("stop now"))),
+                completion_verified: false,
+            },
+        ] {
+            step(&mut s_steer, inp).unwrap();
+        }
+        assert_zero_orphans(&s_steer, &[ToolCallId(10), ToolCallId(11)]);
+
+        // 3. ResumeParked with approved: false settles both pending tool 1 and sibling tool 2
+        let mut s_park = CoreState::new(WorkItemId(603), 8);
+        for inp in [
+            CoreInput::Submit {
+                request_id: RequestId(1),
+                turn_id: TurnId(1),
+                text: String::from("confirm reject"),
+            },
+            CoreInput::LeaseReady {
+                epoch: 0,
+                budget: ok_budget(),
+            },
+            CoreInput::ContextProjected {
+                zone1_prefix_hash: 1,
+                zone2_tail_seq: 1,
+            },
+            CoreInput::PreModelCleared,
+            CoreInput::ModelStreamFinished {
+                attempt_id: AttemptId(1),
+                proposed_tools: vec![
+                    (ToolCallId(1), String::from("rm"), String::from("{}")),
+                    (ToolCallId(2), String::from("ls"), String::from("{}")),
+                ],
+            },
+            CoreInput::InterventionResolved {
+                tool_call_id: ToolCallId(1),
+                verdict: InterventionVerdict::Confirm {
+                    prompt_digest: [3u8; 32],
+                },
+            },
+            CoreInput::PreExecClaimPersisted {
+                tool_call_id: ToolCallId(1),
+            },
+            CoreInput::ResumeParked {
+                turn_id: TurnId(1),
+                approved: false,
+                note: None,
+                epoch: 1,
+            },
+            CoreInput::LeaseReady {
+                epoch: 1,
+                budget: ok_budget(),
+            },
+        ] {
+            step(&mut s_park, inp).unwrap();
+        }
+        assert_zero_orphans(&s_park, &[ToolCallId(1), ToolCallId(2)]);
     }
 }

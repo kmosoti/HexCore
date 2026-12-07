@@ -83,6 +83,10 @@ pub struct StratifiedPrompt {
     pub dialect: ModelDialect,
     /// Sticky provider cache affinity routing key (e.g., session `run_id`).
     pub session_affinity_key: Option<String>,
+    /// Active open turn identifier (`None` when sealed/idle) used by adapter prefix checks.
+    pub active_turn_id: Option<u64>,
+    /// Byte offset inside `zone2_event_surface` that stays immutable across turn seals.
+    pub sealed_zone2_bytes_len: usize,
     /// Structured tool-calling conversation view when operating in multi-turn tool mode.
     pub structured: Option<StructuredPromptView>,
 }
@@ -107,6 +111,8 @@ impl StratifiedPrompt {
             attempt_id,
             dialect: ModelDialect::generic_openai(),
             session_affinity_key: None,
+            active_turn_id: None,
+            sealed_zone2_bytes_len: 0,
             structured: None,
         }
     }

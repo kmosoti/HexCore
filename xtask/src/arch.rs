@@ -379,15 +379,25 @@ fn verify_crate_invariants(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files_recursive(&path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn verify_single_brain_invariants(root: &Path) -> Result<(), String> {
     let cli_src = root.join("crates/hexcore-cli/src");
-    let rd =
-        fs::read_dir(&cli_src).map_err(|e| format!("failed to read {}: {e}", cli_src.display()))?;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
+    let mut cli_files = Vec::new();
+    collect_rs_files_recursive(&cli_src, &mut cli_files)?;
+    for path in cli_files {
         let body = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         for forbidden in ["hexcore_kernel::step", "stream_conversation"] {
@@ -401,13 +411,9 @@ fn verify_single_brain_invariants(root: &Path) -> Result<(), String> {
     }
 
     let openai_src = root.join("adapters/llm-openai-compat/src");
-    let rd_openai = fs::read_dir(&openai_src)
-        .map_err(|e| format!("failed to read {}: {e}", openai_src.display()))?;
-    for entry in rd_openai.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            continue;
-        }
+    let mut openai_files = Vec::new();
+    collect_rs_files_recursive(&openai_src, &mut openai_files)?;
+    for path in openai_files {
         let body = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         if body.contains("fn stream_conversation") {
@@ -582,5 +588,22 @@ mod tests {
             .workspace_deps
             .insert("xtask".into());
         assert!(validate_edge_rules(&g).unwrap_err().contains("rule 5"));
+    }
+
+    #[test]
+    fn single_brain_scan_catches_nested_submodules() {
+        let guard = TempDirGuard::create("hexcore-nested-scan").unwrap();
+        let nested_cli = guard.path.join("crates/hexcore-cli/src/cmd");
+        let nested_adp = guard.path.join("adapters/llm-openai-compat/src/wire");
+        fs::create_dir_all(&nested_cli).unwrap();
+        fs::create_dir_all(&nested_adp).unwrap();
+        fs::write(
+            nested_cli.join("mod.rs"),
+            "pub fn bad() { let _ = \"hexcore_kernel::step\"; }\n",
+        )
+        .unwrap();
+        fs::write(nested_adp.join("mod.rs"), "pub fn ok() {}\n").unwrap();
+        let err = verify_single_brain_invariants(&guard.path).unwrap_err();
+        assert!(err.contains("single-brain violation"));
     }
 }
