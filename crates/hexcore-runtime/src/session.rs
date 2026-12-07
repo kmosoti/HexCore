@@ -29,7 +29,7 @@ use hexcore_kernel::telemetry::{
     classify_turn_inefficiencies,
 };
 use hexcore_ports::compaction::{CompactionRequest, to_structured_wire_prompt};
-use hexcore_ports::containment::{GateDecision, OsSandboxPort, ResolvedArgs};
+use hexcore_ports::containment::{GateDecision, OsSandboxPort, PolicyGate, ResolvedArgs};
 use hexcore_ports::model::{
     DynCompressionPort, DynDecisionPort, DynDeliberativePort, DynEmbeddingPort, ModelStreamDelta,
     ProjectedMessage, SamplingPolicy, StopReason, ToolCallRecord, ToolChoiceMode, ToolGrammarMode,
@@ -299,18 +299,84 @@ impl SessionDriver {
         )
     }
 
-    /// Drives a session with an explicit [`OsSandboxPort`] backend (used by offline unit tests
-    /// and custom OS sandboxes).
+    /// Drives a one-shot session with an explicit [`OsSandboxPort`] backend (used by offline unit
+    /// tests and custom OS sandboxes).
     pub fn run_with_sandbox<S: OsSandboxPort>(
         router: &mut ModelRouter<'_>,
         cfg: &SessionConfig,
         spent_nusd: &AtomicU64,
         telemetry: &dyn TelemetryPort,
-        mut extra_tools: Option<&mut dyn ExtraToolHandler>,
-        mut on_delta: Option<DeltaCallback<'_>>,
+        extra_tools: Option<&mut dyn ExtraToolHandler>,
+        on_delta: Option<DeltaCallback<'_>>,
         sandbox: &mut S,
     ) -> SessionOutcome {
         let t_start = Instant::now();
+        let extra_ref: Option<&dyn ExtraToolHandler> =
+            extra_tools.as_deref().map(|h| h as &dyn ExtraToolHandler);
+        let mut session = match PersistentSession::open(cfg.clone(), router, extra_ref) {
+            Ok(s) => s,
+            Err(err) => {
+                let conv = cfg
+                    .convergence_override
+                    .unwrap_or(cfg.dialect.convergence_policy);
+                return failed_outcome(
+                    cfg.dialect.custody.as_str(),
+                    cfg.dialect.fidelity.as_str(),
+                    conv.as_str(),
+                    err,
+                    t_start.elapsed().as_millis(),
+                );
+            }
+        };
+        session.run_user_turn(
+            &cfg.user_prompt,
+            router,
+            spent_nusd,
+            telemetry,
+            extra_tools,
+            on_delta,
+            sandbox,
+        )
+    }
+}
+
+/// Persistent single-brain session holding one append-only [`CoreState`] /
+/// `SessionLedger`, immutable [`SessionPrefix`] (Zone 1), [`StepArena`],
+/// [`SessionSpillStore`], and [`PolicyGate`] across multiple interactive human turns.
+///
+/// Guarantees byte-identical Zone 1 + strictly append-only Zone 2 KV-cache
+/// monotonicity across multi-turn human interactions (`hexcore tui`) as well as
+/// one-shot runs (`hexcore run`).
+pub struct PersistentSession {
+    cfg: SessionConfig,
+    dialect: ModelDialect,
+    convergence: ConvergencePolicy,
+    hierarchy: Option<ContextHierarchy>,
+    tools: Vec<ToolSpec>,
+    z1_prefix: SessionPrefix,
+    proj_cfg: ProjectionConfig,
+    state: CoreState,
+    gate: PolicyGate,
+    step_arena: StepArena,
+    spill_store: SessionSpillStore,
+    active_epoch: u64,
+    human_turn_count: u64,
+    next_request_id: u128,
+    next_tool_num: u64,
+    last_pressure: u64,
+    prior_cached_read: u64,
+    prior_reasoning_present: bool,
+    verified_read_paths: BTreeSet<String>,
+}
+
+impl PersistentSession {
+    /// Opens a persistent session, locking immutable Zone 1 [`SessionPrefix`],
+    /// [`CoreState`], [`PolicyGate`], [`StepArena`], and [`SessionSpillStore`] (`O(1)`).
+    pub fn open(
+        cfg: SessionConfig,
+        router: &ModelRouter<'_>,
+        extra_tools: Option<&dyn ExtraToolHandler>,
+    ) -> Result<Self, String> {
         let mut dialect = cfg.dialect;
         let adapter_desc = *router.deliberative.descriptor();
         if matches!(
@@ -325,11 +391,8 @@ impl SessionDriver {
         let convergence = cfg
             .convergence_override
             .unwrap_or(dialect.convergence_policy);
-        let custody_str = dialect.custody.as_str();
-        let fidelity_str = dialect.fidelity.as_str();
-        let conv_str = convergence.as_str();
 
-        let mut hierarchy = cfg.hierarchy.clone();
+        let hierarchy = cfg.hierarchy.clone();
         let mut tools = if cfg.repos.is_empty() {
             Vec::new()
         } else {
@@ -341,7 +404,7 @@ impl SessionDriver {
         {
             tools.push(verify_milestone_tool_spec());
         }
-        if let Some(ref extra) = extra_tools {
+        if let Some(extra) = extra_tools {
             tools.extend(extra.tool_specs());
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -382,46 +445,107 @@ impl SessionDriver {
                 .collect(),
             None => Vec::new(),
         };
-        let z1_prefix = match SessionPrefix::new(
+        let z1_prefix = SessionPrefix::new(
             sys_prompt,
             cfg.posture_label.clone(),
             &rule_layers,
             RuleOverflowPolicy::ClampUtf8Boundary,
             core_tools,
             Vec::new(),
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                return failed_outcome(
-                    custody_str,
-                    fidelity_str,
-                    conv_str,
-                    format!("session prefix build failed: {e:?}"),
-                    t_start.elapsed().as_millis(),
-                );
+        )
+        .map_err(|e| format!("session prefix build failed: {e:?}"))?;
+
+        let proj_cfg = ProjectionConfig {
+            target_domain: dialect.signature_domain,
+            origin_domain: dialect.signature_domain,
+            require_intra_turn_reasoning: false,
+            fold_sealed_reasoning: dialect.user_msg_folds_prior_reasoning,
+            inline_tool_token_cap: 16_384,
+            shadow_bytes_per_token: 3,
+        };
+
+        let gate = build_workspace_policy_gate_with_hierarchy(
+            &cfg.repos,
+            cfg.allow_write,
+            hierarchy.as_ref(),
+        );
+        let step_arena = StepArena::new(cfg.step_arena_bytes.max(64 * 1024), true)
+            .map_err(|e| format!("step arena init failed: {e}"))?;
+        let spill_store = SessionSpillStore::new(cfg.spill_quota_bytes.max(64 * 1024))
+            .map_err(|e| format!("spill store init failed: {e}"))?;
+        let state = CoreState::new(WorkItemId(cfg.work_item_id), 8);
+
+        Ok(Self {
+            cfg,
+            dialect,
+            convergence,
+            hierarchy,
+            tools,
+            z1_prefix,
+            proj_cfg,
+            state,
+            gate,
+            step_arena,
+            spill_store,
+            active_epoch: 0,
+            human_turn_count: 0,
+            next_request_id: 0,
+            next_tool_num: 1,
+            last_pressure: 0,
+            prior_cached_read: 0,
+            prior_reasoning_present: false,
+            verified_read_paths: BTreeSet::new(),
+        })
+    }
+
+    /// Executes one human turn (up to `cfg.max_turns` inner tool steps) against the
+    /// persistent append-only [`CoreState`] and `SessionLedger`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_user_turn<S: OsSandboxPort>(
+        &mut self,
+        user_text: &str,
+        router: &mut ModelRouter<'_>,
+        spent_nusd: &AtomicU64,
+        telemetry: &dyn TelemetryPort,
+        mut extra_tools: Option<&mut dyn ExtraToolHandler>,
+        mut on_delta: Option<DeltaCallback<'_>>,
+        sandbox: &mut S,
+    ) -> SessionOutcome {
+        let t_start = Instant::now();
+        let cfg = &self.cfg;
+        let dialect = self.dialect;
+        let convergence = self.convergence;
+        let custody_str = dialect.custody.as_str();
+        let fidelity_str = dialect.fidelity.as_str();
+        let conv_str = convergence.as_str();
+
+        if self.state.phase != StepPhase::Phase1DeduplicateFence {
+            let _ = kernel_step(&mut self.state, CoreInput::UserAbort);
+        }
+
+        self.human_turn_count = self.human_turn_count.saturating_add(1);
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let initial_user_text = if self.human_turn_count == 1 {
+            match self
+                .hierarchy
+                .as_ref()
+                .and_then(|h| h.handoff_markdown.as_deref())
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(handoff) => {
+                    format!("[Prior Session Handoff]\n{}\n\n{user_text}", handoff.trim())
+                }
+                None => user_text.to_owned(),
             }
+        } else {
+            user_text.to_owned()
         };
 
-        let initial_user_text = match hierarchy
-            .as_ref()
-            .and_then(|h| h.handoff_markdown.as_deref())
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(handoff) => format!(
-                "[Prior Session Handoff]\n{}\n\n{}",
-                handoff.trim(),
-                cfg.user_prompt
-            ),
-            None => cfg.user_prompt.clone(),
-        };
-
-        let mut state = CoreState::new(WorkItemId(cfg.work_item_id), 8);
-        let mut active_epoch = 0u64;
         if let Err(err) = kernel_step(
-            &mut state,
+            &mut self.state,
             CoreInput::Submit {
-                request_id: RequestId(1),
-                turn_id: TurnId(1),
+                request_id: RequestId(self.next_request_id),
+                turn_id: TurnId(self.human_turn_count),
                 text: initial_user_text,
             },
         ) {
@@ -434,44 +558,20 @@ impl SessionDriver {
             );
         }
 
-        let proj_cfg = ProjectionConfig {
-            target_domain: dialect.signature_domain,
-            origin_domain: dialect.signature_domain,
-            require_intra_turn_reasoning: false,
-            fold_sealed_reasoning: dialect.user_msg_folds_prior_reasoning,
-            inline_tool_token_cap: 16_384,
-            shadow_bytes_per_token: 3,
-        };
-
-        let mut gate = build_workspace_policy_gate_with_hierarchy(
-            &cfg.repos,
-            cfg.allow_write,
-            hierarchy.as_ref(),
-        );
-        let mut step_arena = match StepArena::new(cfg.step_arena_bytes.max(64 * 1024), true) {
-            Ok(a) => a,
-            Err(e) => {
-                return failed_outcome(
-                    custody_str,
-                    fidelity_str,
-                    conv_str,
-                    format!("step arena init failed: {e}"),
-                    t_start.elapsed().as_millis(),
-                );
-            }
-        };
-        let mut spill_store = match SessionSpillStore::new(cfg.spill_quota_bytes.max(64 * 1024)) {
-            Ok(s) => s,
-            Err(e) => {
-                return failed_outcome(
-                    custody_str,
-                    fidelity_str,
-                    conv_str,
-                    format!("spill store init failed: {e}"),
-                    t_start.elapsed().as_millis(),
-                );
-            }
-        };
+        let hierarchy = &mut self.hierarchy;
+        let tools = &self.tools;
+        let z1_prefix = &self.z1_prefix;
+        let proj_cfg = &self.proj_cfg;
+        let state = &mut self.state;
+        let gate = &mut self.gate;
+        let step_arena = &mut self.step_arena;
+        let spill_store = &mut self.spill_store;
+        let active_epoch = &mut self.active_epoch;
+        let last_pressure = &mut self.last_pressure;
+        let prior_cached_read = &mut self.prior_cached_read;
+        let prior_reasoning_present = &mut self.prior_reasoning_present;
+        let verified_read_paths = &mut self.verified_read_paths;
+        let next_tool_num = &mut self.next_tool_num;
 
         let mut turns = 0u64;
         let mut total_tool_calls = 0u64;
@@ -479,19 +579,14 @@ impl SessionDriver {
         let mut task_cost = 0u64;
         let mut final_visible = String::new();
         let mut last_err: Option<String> = None;
-        let mut last_pressure = 0u64;
-        let mut prior_cached_read = 0u64;
-        let mut prior_reasoning_present = false;
         let mut seen_tool_sigs: BTreeSet<(String, String)> = BTreeSet::new();
         let mut seen_reads: BTreeSet<String> = BTreeSet::new();
-        let mut verified_read_paths: BTreeSet<String> = BTreeSet::new();
         let mut trajectory = Vec::new();
         let mut sess_model_ineff = Vec::new();
         let mut sess_harness_ineff = Vec::new();
         let mut verified_citations = 0u32;
         let mut ungrounded_citations = 0u32;
         let mut invalid_citations = 0u32;
-        let mut next_tool_num = 1u64;
 
         let desired_turn_reserve = cfg.pricing.cost_nusd(32_768, 0, 4_096).max(1);
         let min_turn_reserve = cfg.pricing.cost_nusd(4_096, 0, 512).max(1);
@@ -509,18 +604,18 @@ impl SessionDriver {
             };
             turns += 1;
             let was_active = state.has_active_lease();
-            let epoch = active_epoch;
+            let epoch = *active_epoch;
             if let Err(err) = drive_pre_inference_phases(
-                &mut state,
+                state,
                 router,
-                &mut step_arena,
-                &proj_cfg,
-                &z1_prefix,
+                step_arena,
+                proj_cfg,
+                z1_prefix,
                 epoch,
                 cfg.usable_input_tokens,
-                &mut last_pressure,
+                last_pressure,
                 (turn_idx + 1) as u64,
-                &verified_read_paths,
+                verified_read_paths,
                 cfg,
                 &mut session_tokens,
                 &mut task_cost,
@@ -531,7 +626,7 @@ impl SessionDriver {
                 break;
             }
             if !was_active && state.has_active_lease() {
-                active_epoch += 1;
+                *active_epoch += 1;
             }
 
             let mut tail = VolatileTail {
@@ -559,7 +654,7 @@ impl SessionDriver {
                 && (convergence == ConvergencePolicy::ProseUserNotice
                     || (convergence == ConvergencePolicy::TwoStageEscalation
                         && !use_vendor_tool_choice_none));
-            let notice_text = build_final_turn_notice(&verified_read_paths);
+            let notice_text = build_final_turn_notice(verified_read_paths);
             if escalate_terminal_user {
                 tail.steering_feedback
                     .push(format!("[System Notice: {notice_text}]"));
@@ -584,12 +679,12 @@ impl SessionDriver {
             let prompt = {
                 let ctx = match project_context_in(
                     &state.ledger,
-                    &z1_prefix,
+                    z1_prefix,
                     state.active_turn,
                     state.turn_status,
                     tail,
-                    &proj_cfg,
-                    &step_arena,
+                    proj_cfg,
+                    &*step_arena,
                 ) {
                     Ok(c) => c,
                     Err(e) => {
@@ -615,7 +710,7 @@ impl SessionDriver {
                 break;
             }
 
-            let reasoning_preserved = !prior_reasoning_present
+            let reasoning_preserved = !*prior_reasoning_present
                 || prompt.structured.as_ref().is_some_and(|v| {
                     v.messages.iter().any(|m| {
                         matches!(
@@ -694,7 +789,7 @@ impl SessionDriver {
                                     *output_tokens,
                                     *reasoning_tokens,
                                 );
-                                last_pressure = *pressure_tokens;
+                                *last_pressure = *pressure_tokens;
                             }
                             ModelStreamDelta::StreamTiming {
                                 ttft_ns: t,
@@ -717,7 +812,7 @@ impl SessionDriver {
                                 model_fingerprint = receipt.model_fingerprint.to_string();
                                 stop_reason_str = format_stop_reason(&receipt.output);
                                 if !saw_usage_telemetry {
-                                    last_pressure = receipt
+                                    *last_pressure = receipt
                                         .usage
                                         .billed_input
                                         .saturating_add(receipt.usage.billed_output);
@@ -776,7 +871,7 @@ impl SessionDriver {
             let attempt_id = AttemptId((turn_idx + 1) as u32);
             if (!visible.is_empty() || !reasoning.is_empty())
                 && let Err(err) = kernel_step(
-                    &mut state,
+                    state,
                     CoreInput::ModelDelta {
                         attempt_id,
                         reasoning_delta: (!reasoning.is_empty()).then_some(reasoning.clone()),
@@ -791,13 +886,13 @@ impl SessionDriver {
             let proposed: Vec<(ToolCallId, String, String)> = calls
                 .iter()
                 .map(|c| {
-                    let id = ToolCallId(next_tool_num);
-                    next_tool_num += 1;
+                    let id = ToolCallId(*next_tool_num);
+                    *next_tool_num += 1;
                     (id, c.name.clone(), c.arguments_json.clone())
                 })
                 .collect();
             if let Err(err) = kernel_step(
-                &mut state,
+                state,
                 CoreInput::ModelStreamFinished {
                     attempt_id,
                     proposed_tools: proposed.clone(),
@@ -809,13 +904,13 @@ impl SessionDriver {
 
             if calls.is_empty() {
                 let (vc, uc, ic) =
-                    verify_grounded_citations(&visible, &cfg.repos, &verified_read_paths);
+                    verify_grounded_citations(&visible, &cfg.repos, verified_read_paths);
                 verified_citations = vc;
                 ungrounded_citations = uc;
                 invalid_citations = ic;
                 final_visible = visible.clone();
                 if let Err(err) = kernel_step(
-                    &mut state,
+                    state,
                     CoreInput::InboxChecked {
                         steer: None,
                         completion_verified: true,
@@ -829,14 +924,14 @@ impl SessionDriver {
                     classify_turn_inefficiencies(&TurnClassificationInput {
                         turn_index: turn_idx as u32,
                         tokens: turn_tokens,
-                        prior_cached_read,
+                        prior_cached_read: *prior_cached_read,
                         visible_output_chars: visible.len(),
                         tool_calls_emitted: u32::from(spurious_detached_tool_call),
                         repeated_tool_signature_count: 0,
                         redundant_read_count: 0,
                         citation_failure: ic > 0,
                         prefix_digest_changed: false,
-                        prior_reasoning_present,
+                        prior_reasoning_present: *prior_reasoning_present,
                         reasoning_preserved_in_payload: reasoning_preserved,
                         tool_choice_none_requested: tool_choice == ToolChoiceMode::None
                             || spurious_detached_tool_call,
@@ -926,7 +1021,7 @@ impl SessionDriver {
                         policy_denied_count += 1;
                         let combined_reason = format!("{rule_id}: {reason}");
                         match kernel_step(
-                            &mut state,
+                            state,
                             CoreInput::InterventionResolved {
                                 tool_call_id: *tc_id,
                                 verdict: KernelVerdict::Deny {
@@ -936,7 +1031,7 @@ impl SessionDriver {
                         ) {
                             Ok(out) if out.next_phase == StepPhase::Phase9VerifySealReclaim => {
                                 if let Err(err) = kernel_step(
-                                    &mut state,
+                                    state,
                                     CoreInput::InboxChecked {
                                         steer: None,
                                         completion_verified: false,
@@ -966,7 +1061,7 @@ impl SessionDriver {
                             .collect::<Vec<_>>()
                             .join("; ");
                         match kernel_step(
-                            &mut state,
+                            state,
                             CoreInput::InterventionResolved {
                                 tool_call_id: *tc_id,
                                 verdict: KernelVerdict::Guide {
@@ -976,7 +1071,7 @@ impl SessionDriver {
                         ) {
                             Ok(out) if out.next_phase == StepPhase::Phase9VerifySealReclaim => {
                                 if let Err(err) = kernel_step(
-                                    &mut state,
+                                    state,
                                     CoreInput::InboxChecked {
                                         steer: None,
                                         completion_verified: false,
@@ -1011,7 +1106,7 @@ impl SessionDriver {
                     } => {
                         policy_denied_count += 1;
                         if let Err(err) = kernel_step(
-                            &mut state,
+                            state,
                             CoreInput::InterventionResolved {
                                 tool_call_id: *tc_id,
                                 verdict: KernelVerdict::Confirm {
@@ -1023,7 +1118,7 @@ impl SessionDriver {
                             break;
                         }
                         if let Err(err) = kernel_step(
-                            &mut state,
+                            state,
                             CoreInput::PreExecClaimPersisted {
                                 tool_call_id: *tc_id,
                             },
@@ -1041,7 +1136,7 @@ impl SessionDriver {
                     }
                     GateDecision::Cleared { args, proof } => {
                         if let Err(err) = kernel_step(
-                            &mut state,
+                            state,
                             CoreInput::InterventionResolved {
                                 tool_call_id: *tc_id,
                                 verdict: KernelVerdict::Proceed,
@@ -1051,7 +1146,7 @@ impl SessionDriver {
                             break;
                         }
                         let claim_out = match kernel_step(
-                            &mut state,
+                            state,
                             CoreInput::PreExecClaimPersisted {
                                 tool_call_id: *tc_id,
                             },
@@ -1079,7 +1174,7 @@ impl SessionDriver {
                         };
 
                         let (mut res, ok, schema_err) = if call.name == "verify_milestone"
-                            && let Some(ref mut h) = hierarchy
+                            && let Some(h) = hierarchy
                         {
                             match LinuxConfinedFs::new(&h.context_root) {
                                 Ok(mut h_fs) => {
@@ -1126,8 +1221,8 @@ impl SessionDriver {
                                 &cfg.repos,
                                 default_roots,
                                 hierarchy.as_ref(),
-                                &step_arena,
-                                &mut spill_store,
+                                step_arena,
+                                spill_store,
                                 sandbox,
                                 &lease_proof,
                                 proof,
@@ -1144,7 +1239,7 @@ impl SessionDriver {
                                         )),
                                     }
                                 },
-                                &mut verified_read_paths,
+                                verified_read_paths,
                             )
                         };
                         if let Err(err) = step_arena.reset() {
@@ -1161,7 +1256,7 @@ impl SessionDriver {
                             append_turn_budget_telemetry(&mut res, turn_idx + 1, max_turns);
                         }
                         if let Err(err) = kernel_step(
-                            &mut state,
+                            state,
                             CoreInput::ToolResult {
                                 tool_call_id: *tc_id,
                                 inline_preview: res.clone(),
@@ -1173,12 +1268,12 @@ impl SessionDriver {
                             last_err = Some(err);
                             break;
                         }
-                        if let Err(err) = kernel_step(&mut state, CoreInput::AfterHooksSettled) {
+                        if let Err(err) = kernel_step(state, CoreInput::AfterHooksSettled) {
                             last_err = Some(err);
                             break;
                         }
                         if let Err(err) = kernel_step(
-                            &mut state,
+                            state,
                             CoreInput::InboxChecked {
                                 steer: None,
                                 completion_verified: false,
@@ -1229,14 +1324,14 @@ impl SessionDriver {
                 classify_turn_inefficiencies(&TurnClassificationInput {
                     turn_index: turn_idx as u32,
                     tokens: turn_tokens,
-                    prior_cached_read,
+                    prior_cached_read: *prior_cached_read,
                     visible_output_chars: visible.len(),
                     tool_calls_emitted: calls.len() as u32,
                     repeated_tool_signature_count: repeated_sigs,
                     redundant_read_count: redundant_reads,
                     citation_failure: false,
                     prefix_digest_changed: false,
-                    prior_reasoning_present,
+                    prior_reasoning_present: *prior_reasoning_present,
                     reasoning_preserved_in_payload: reasoning_preserved,
                     policy_denied_count,
                     schema_validation_failed: schema_failed,
@@ -1293,8 +1388,8 @@ impl SessionDriver {
             if last_err.is_some() {
                 break;
             }
-            prior_cached_read = turn_tokens.cached_read;
-            prior_reasoning_present = this_turn_had_reasoning;
+            *prior_cached_read = turn_tokens.cached_read;
+            *prior_reasoning_present = this_turn_had_reasoning;
         }
 
         let elapsed = t_start.elapsed();
@@ -1350,28 +1445,24 @@ impl SessionDriver {
             cost_nusd: task_cost,
             wall_ms: elapsed.as_millis(),
             final_visible,
-            verified_read_paths,
+            verified_read_paths: verified_read_paths.clone(),
             error: last_err,
         };
 
-        if let Some(ref h) = hierarchy {
+        if let Some(h) = hierarchy.as_ref() {
             let comp_summary = compress_handoff_summary(
                 router,
-                &state,
-                &mut step_arena,
-                &proj_cfg,
-                &z1_prefix,
+                state,
+                step_arena,
+                proj_cfg,
+                z1_prefix,
                 cfg,
                 &mut outcome.tokens,
                 &mut outcome.cost_nusd,
                 spent_nusd,
             );
-            let handoff_md = build_deterministic_handoff(
-                Some(h),
-                &cfg.user_prompt,
-                &outcome,
-                comp_summary.as_deref(),
-            );
+            let handoff_md =
+                build_deterministic_handoff(Some(h), user_text, &outcome, comp_summary.as_deref());
             if let Err(err) =
                 write_handoff_atomic(&h.context_root, &h.handoff_rel_path, &handoff_md)
             {
