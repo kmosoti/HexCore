@@ -136,6 +136,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexcore-workspace"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

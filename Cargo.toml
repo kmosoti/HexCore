@@ -11,6 +11,7 @@ members = [
     "adapters/telemetry-fabrico11y",
     "adapters/arena",
     "adapters/sandbox",
+    "adapters/workspace",
     "xtask",
 ]
 
@@ -32,6 +33,7 @@ llm-openai-compat = { path = "adapters/llm-openai-compat" }
 telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
 hexcore-arena = { path = "adapters/arena" }
 hexcore-sandbox = { path = "adapters/sandbox" }
+hexcore-workspace = { path = "adapters/workspace" }
 
 [profile.release]
 lto = "fat"
