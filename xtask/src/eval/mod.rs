@@ -1,0 +1,33 @@
+//! Offline and live evaluation harness (`cargo xtask eval ...`).
+//!
+//! Subcommands:
+//! - `cargo xtask eval suite [--llm-fake] [--bench-iters <n>]`: 7-scenario state-machine suite.
+//! - `cargo xtask eval soak [...]`: 50-task `FARM_TASKS` + JSONL manifest A/B soak runner
+//!   backed by `hexcore_runtime::SessionDriver`.
+//! - `cargo xtask eval verify-cohort`: offline `hexcore-verification` (`floor(log2(b))`) sweep.
+
+pub mod catalog;
+pub mod soak;
+pub mod suite;
+pub mod verify_cohort;
+
+use std::path::Path;
+
+/// Dispatches `cargo xtask eval <subcommand> [args...]`.
+pub fn run_eval_cmd(root: &Path, args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    match args.next().as_deref() {
+        Some("suite") => suite::run_suite_cmd(args),
+        Some("soak") => soak::run_soak_cmd(args),
+        Some("verify-cohort") => {
+            if let Some(extra) = args.next() {
+                return Err(format!(
+                    "unexpected argument for `eval verify-cohort`: `{extra}`"
+                ));
+            }
+            verify_cohort::run_verify_cohort(root)
+        }
+        other => Err(format!(
+            "unknown eval subcommand {other:?}; expected `suite`, `soak`, or `verify-cohort`"
+        )),
+    }
+}

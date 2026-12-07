@@ -692,6 +692,14 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "hexcore-kernel",
+ "hexcore-ports",
+ "hexcore-runtime",
+ "hexcore-sandbox",
+ "hexcore-verification",
+ "hexcore-workspace",
+ "llm-fake",
+ "llm-openai-compat",
+ "telemetry-fabrico11y",
 ]
 
 [[package]]
