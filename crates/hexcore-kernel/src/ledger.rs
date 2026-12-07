@@ -240,6 +240,10 @@ pub enum LedgerError {
         expected: EventVisibility,
         actual: EventVisibility,
     },
+    StaleLeaseEpoch {
+        expected_min: u64,
+        actual: u64,
+    },
 }
 
 /// Append-only tree ledger indexed for `O(log N)` lookup and `O(D)` branch walks.
@@ -252,6 +256,7 @@ pub struct SessionLedger {
     index_by_id: BTreeMap<EventId, usize>,
     inherited_seed_ids: BTreeSet<EventId>,
     max_event_id: u64,
+    last_lease_epoch: u64,
 }
 
 impl SessionLedger {
@@ -266,6 +271,7 @@ impl SessionLedger {
             index_by_id: BTreeMap::new(),
             inherited_seed_ids: BTreeSet::new(),
             max_event_id: 0,
+            last_lease_epoch: 0,
         }
     }
 
@@ -330,12 +336,18 @@ impl SessionLedger {
         Ok(child)
     }
 
-    /// Appends a record while holding a compile-time `ActiveLeaseProof`.
+    /// Appends a record while holding a compile-time epoch-bound `ActiveLeaseProof`.
     pub fn append_with_proof(
         &mut self,
         record: SessionEventRecord,
-        _lease: &ActiveLeaseProof,
+        lease: &ActiveLeaseProof,
     ) -> Result<(), LedgerError> {
+        if lease.epoch() < self.last_lease_epoch {
+            return Err(LedgerError::StaleLeaseEpoch {
+                expected_min: self.last_lease_epoch,
+                actual: lease.epoch(),
+            });
+        }
         if let Some(boundary_id) = self.end_seed_event_id
             && let Some(parent_id) = record.parent_id
             && self.inherited_seed_ids.contains(&parent_id)
@@ -346,7 +358,9 @@ impl SessionLedger {
                 attempted: parent_id,
             });
         }
-        self.append_internal(record)
+        self.append_internal(record)?;
+        self.last_lease_epoch = lease.epoch();
+        Ok(())
     }
 
     fn append_internal(&mut self, record: SessionEventRecord) -> Result<(), LedgerError> {

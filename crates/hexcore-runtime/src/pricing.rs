@@ -14,13 +14,13 @@ pub struct PricingSchedule {
 }
 
 impl PricingSchedule {
-    /// NVIDIA Nemotron 3.5 Lightning 30B A3B (`$0.05` in / `$0.01` cached / `$0.20` out per 1M).
+    /// Zero-cost schedule used for local engines, offline fakes, or unpriced models.
     #[must_use]
-    pub const fn nemotron_3_5_lightning() -> Self {
+    pub const fn zero() -> Self {
         Self {
-            input_nusd_per_token: 50,
-            cached_input_nusd_per_token: 10,
-            output_nusd_per_token: 200,
+            input_nusd_per_token: 0,
+            cached_input_nusd_per_token: 0,
+            output_nusd_per_token: 0,
         }
     }
 

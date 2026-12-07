@@ -284,7 +284,7 @@ impl OpenAiCompatAdapter {
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, ModelStreamError> {
         let (_endpoint, is_loopback) =
             normalize_and_validate_endpoint(&config.base_url, config.api_key.is_some())?;
-        let descriptor = ModelDescriptor::resolve(&config.base_url, &config.model);
+        let descriptor = infer_openai_descriptor(&config.base_url, &config.model, is_loopback);
         let fingerprint = format!("{}@{}", config.model, config.base_url).into_boxed_str();
         let timeout = Duration::from_secs(config.timeout_secs.max(1));
         let connect_timeout = Duration::from_secs(timeout.as_secs().min(15));
@@ -878,6 +878,25 @@ pub struct OpenAiSseStream {
     cache_hit_bytes: usize,
     model_fingerprint: Box<str>,
     last_usage: TokenBreakdown,
+    last_heartbeat_ns: u64,
+}
+
+fn infer_openai_descriptor(base_url: &str, model: &str, is_loopback: bool) -> ModelDescriptor {
+    let mut desc = ModelDescriptor::default();
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("embed") || lower.contains("bge") || lower.contains("nomic-embed") {
+        desc.capabilities = hexcore_ports::model::CapabilityMask::EMBEDDING;
+    }
+    if is_loopback
+        || base_url.to_ascii_lowercase().contains("vllm")
+        || base_url.to_ascii_lowercase().contains("ollama")
+    {
+        desc.custody = hexcore_ports::model::ServingCustody::PinnedEngine {
+            non_folding_template: false,
+        };
+        desc.dialect.custody = desc.custody;
+    }
+    desc
 }
 
 impl OpenAiSseStream {
@@ -904,6 +923,7 @@ impl OpenAiSseStream {
             cache_hit_bytes,
             model_fingerprint,
             last_usage: TokenBreakdown::default(),
+            last_heartbeat_ns: 0,
         }
     }
 
@@ -965,6 +985,16 @@ impl OpenAiSseStream {
             self.ttft_ns = Some(self.elapsed_ns());
         }
         self.sse_frames = self.sse_frames.saturating_add(1);
+        let now_ns = self.elapsed_ns();
+        if now_ns.saturating_sub(self.last_heartbeat_ns) >= 10_000_000_000 {
+            self.last_heartbeat_ns = now_ns;
+            self.pending.push_back(ModelStreamDelta::StreamTiming {
+                ttft_ns: self.ttft_ns.unwrap_or(now_ns),
+                stream_ns: now_ns,
+                sse_frames: self.sse_frames,
+                capacity_retries: self.capacity_retries,
+            });
+        }
 
         let root = Json::parse(trimmed)
             .map_err(|err| ModelStreamError::MalformedProtocolFrame(format!("{err}: {trimmed}")))?;
@@ -2047,10 +2077,14 @@ mod tests {
             tool_choice: ToolChoiceMode::None,
             messages: msgs,
         };
+        let mut folding_dialect = ModelDialect::generic();
+        folding_dialect.reasoning_wire_mode =
+            hexcore_ports::model::ReasoningWireMode::SeparateField("reasoning_content");
+        folding_dialect.user_msg_folds_prior_reasoning = true;
         let payload = build_structured_payload(
             "gpt-5-codex",
             &view,
-            &ModelDialect::resolve_for_model("nemotron-lightning"),
+            &folding_dialect,
             512,
             ServiceTier::Standard,
         );
@@ -2100,7 +2134,7 @@ mod tests {
         })
         .expect("adapter");
         let mut prompt = sample_prompt(b"sys", b"z2", b"");
-        prompt.dialect = ModelDialect::resolve_for_model("nemotron-lightning");
+        prompt.dialect = folding_dialect;
         prompt.session_affinity_key = Some(String::from("sess-affinity-42"));
         prompt.structured = Some(view);
 
@@ -2148,7 +2182,10 @@ mod tests {
         })
         .expect("adapter");
 
-        let nem = ModelDialect::resolve("fireworks", "nemotron-lightning-3p5");
+        let mut nem = ModelDialect::generic();
+        nem.user_msg_folds_prior_reasoning = true;
+        nem.reasoning_wire_mode =
+            hexcore_ports::model::ReasoningWireMode::SeparateField("reasoning_content");
         let make_p =
             |sess: &str, epoch: u64, turn: Option<u64>, sealed_len: usize, z1: &[u8], z2: &[u8]| {
                 let mut p = StratifiedPrompt::flat(z1.to_vec(), z2.to_vec(), epoch, vec![], 128, 1);
@@ -2316,10 +2353,14 @@ mod tests {
 
         // When supports_logit_tool_subset is true, Zone 1 `tools` stays intact AND allowed_tools is emitted.
         let view = prompt.structured.as_ref().expect("view");
+        let mut thinking_dialect = ModelDialect::generic();
+        thinking_dialect.omit_temperature_when_thinking = true;
+        thinking_dialect.reasoning_wire_mode =
+            hexcore_ports::model::ReasoningWireMode::SeparateField("reasoning_content");
         let subset_payload = build_structured_payload_with_options(
             "local-model",
             view,
-            &ModelDialect::resolve("vllm", "deepseek-r1"),
+            &thinking_dialect,
             256,
             ServiceTier::Standard,
             ToolGrammarMode::AllowedSubset(&["read_slice"]),

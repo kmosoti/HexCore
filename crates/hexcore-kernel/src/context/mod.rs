@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn dual_horizon_reasoning_and_cross_domain_switching() {
         let thinking = PortableThinking {
-            origin_domain: SignatureDomain::AnthropicSigned,
+            origin_domain: SignatureDomain::OpaqueDomain(1),
             text: "step-by-step check".into(),
             opaque_signature: Some("sig_abc123".into()),
             redacted: false,
@@ -697,7 +697,7 @@ mod tests {
             Some(&thinking),
             true,
             true,
-            SignatureDomain::AnthropicSigned,
+            SignatureDomain::OpaqueDomain(1),
             true,
             TurnId(1),
             StepId(1),
@@ -735,7 +735,7 @@ mod tests {
             Some(&thinking),
             false,
             true,
-            SignatureDomain::AnthropicSigned,
+            SignatureDomain::OpaqueDomain(1),
             true,
             TurnId(1),
             StepId(1),
@@ -753,7 +753,7 @@ mod tests {
             Some(&thinking),
             false,
             false,
-            SignatureDomain::AnthropicSigned,
+            SignatureDomain::OpaqueDomain(1),
             true,
             TurnId(1),
             StepId(1),

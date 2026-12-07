@@ -21,8 +21,8 @@ use hexcore_kernel::telemetry::TokenBreakdown;
 use hexcore_ports::model::ToolSpec;
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
 use hexcore_runtime::{
-    ExtraToolHandler, ExtraToolOutput, ModelRouter, PricingSchedule, SessionConfig, SessionDriver,
-    SessionOutcome, canonicalize_repos, config, credentials,
+    ExtraToolHandler, ExtraToolOutput, ModelRouter, SessionConfig, SessionDriver, SessionOutcome,
+    canonicalize_repos, config, credentials,
 };
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 use llm_openai_compat::{
@@ -494,10 +494,10 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
     let dialect = if cfg.llm_fake {
         ModelDialect::generic()
     } else {
-        ModelDialect::resolve(&provider_label, &model_id)
+        hexcore_runtime::catalog::resolve_model_dialect(&provider_label, &model_id)
     };
     let max_output_tokens = saved.max_tokens.unwrap_or(0);
-    let pricing = PricingSchedule::nemotron_3_5_lightning();
+    let pricing = hexcore_runtime::catalog::default_pricing_for_model(&model_id);
     let workers = cfg.concurrency.max(1).min(count.max(1));
     let results = Arc::new(Mutex::new(Vec::<SoakTaskRecord>::with_capacity(count)));
 

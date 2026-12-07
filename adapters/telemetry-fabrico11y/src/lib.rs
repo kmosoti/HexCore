@@ -19,7 +19,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hexcore_ports::telemetry::{
-    CustodyReceipt, SessionObservation, TelemetryPort, ToolObservation, TurnObservation,
+    CustodyReceipt, SessionObservation, TelemetryErrorCode, TelemetryPort, TelemetrySinkError,
+    ToolObservation, TurnObservation,
 };
 
 /// Maximum flat attribute entries allowed per FabricO11y `json_log` payload.
@@ -122,7 +123,7 @@ impl TelemetryPort for InMemoryTelemetrySink {
         self.next_receipt()
     }
 
-    fn flush(&self) -> Result<u64, String> {
+    fn flush(&self) -> Result<u64, TelemetrySinkError> {
         Ok(self.seq.load(Ordering::Relaxed))
     }
 }
@@ -312,7 +313,7 @@ impl FabricSpindlePipeline {
 
 impl TelemetryPort for FabricSpindlePipeline {
     fn record_turn(&self, obs: &TurnObservation) -> CustodyReceipt {
-        let receipt = match encode_turn_log_json(obs) {
+        let mut receipt = match encode_turn_log_json(obs) {
             Ok(log_json) => self.enqueue_data(log_json),
             Err(e) => CustodyReceipt {
                 accepted: false,
@@ -321,7 +322,7 @@ impl TelemetryPort for FabricSpindlePipeline {
             },
         };
         for metric_json in encode_turn_metrics_json(obs) {
-            let _ = self.enqueue_data(metric_json);
+            receipt = receipt.merge(self.enqueue_data(metric_json));
         }
         receipt
     }
@@ -343,9 +344,16 @@ impl TelemetryPort for FabricSpindlePipeline {
         push_json_escaped(&mut trace_json, status);
         trace_json.push('}');
 
-        let receipt = self.enqueue_data(trace_json);
-        if let Ok(log_json) = encode_tool_log_json(obs) {
-            let _ = self.enqueue_data(log_json);
+        let mut receipt = self.enqueue_data(trace_json);
+        match encode_tool_log_json(obs) {
+            Ok(log_json) => receipt = receipt.merge(self.enqueue_data(log_json)),
+            Err(e) => {
+                receipt = receipt.merge(CustodyReceipt {
+                    accepted: false,
+                    error: Some(e),
+                    ..CustodyReceipt::default()
+                });
+            }
         }
         receipt
     }
@@ -361,31 +369,58 @@ impl TelemetryPort for FabricSpindlePipeline {
         push_json_escaped(&mut trace_json, status);
         trace_json.push('}');
 
-        let receipt = self.enqueue_data(trace_json);
-        if let Ok(log_json) = encode_session_log_json(obs) {
-            let _ = self.enqueue_data(log_json);
+        let mut receipt = self.enqueue_data(trace_json);
+        match encode_session_log_json(obs) {
+            Ok(log_json) => receipt = receipt.merge(self.enqueue_data(log_json)),
+            Err(e) => {
+                receipt = receipt.merge(CustodyReceipt {
+                    accepted: false,
+                    error: Some(e),
+                    ..CustodyReceipt::default()
+                });
+            }
         }
-        if let Ok(cost_metric) = encode_metric_json(
+        match encode_metric_json(
             "hexcore.session.cost_micro_usd",
             "micro_usd",
             obs.cost_micro_usd as f64,
             "counter",
         ) {
-            let _ = self.enqueue_data(cost_metric);
+            Ok(cost_metric) => receipt = receipt.merge(self.enqueue_data(cost_metric)),
+            Err(e) => {
+                receipt = receipt.merge(CustodyReceipt {
+                    accepted: false,
+                    error: Some(e),
+                    ..CustodyReceipt::default()
+                });
+            }
         }
         receipt
     }
 
-    fn flush(&self) -> Result<u64, String> {
+    fn flush(&self) -> Result<u64, TelemetrySinkError> {
         let Some(tx) = &self.tx else {
-            return Err(String::from("telemetry pipeline shut down"));
+            return Err(TelemetrySinkError {
+                code: TelemetryErrorCode::Disconnected,
+                detail: String::from("telemetry pipeline shut down"),
+            });
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         tx.send(PipelineMsg::Flush(ack_tx))
-            .map_err(|_| String::from("telemetry worker disconnected before flush"))?;
+            .map_err(|_| TelemetrySinkError {
+                code: TelemetryErrorCode::Disconnected,
+                detail: String::from("telemetry worker disconnected before flush"),
+            })?;
         ack_rx
             .recv_timeout(Duration::from_secs(10))
-            .map_err(|e| format!("telemetry flush wait failed: {e}"))?
+            .map_err(|e| TelemetrySinkError {
+                code: TelemetryErrorCode::Timeout,
+                detail: format!("telemetry flush wait failed: {e}"),
+            })?
+            .map_err(|detail| TelemetrySinkError {
+                code: TelemetryErrorCode::Disconnected,
+                detail,
+            })
     }
 }
 
@@ -902,7 +937,7 @@ mod tests {
             error_code: None,
         });
         let err = pipeline.flush().unwrap_err();
-        assert!(err.contains("unknown field"));
+        assert!(err.detail.contains("unknown field"));
     }
 
     #[test]

@@ -596,9 +596,20 @@ fn drive_and_render(
                         }
                     );
                 }
-                ModelStreamDelta::UsageTelemetry { .. }
-                | ModelStreamDelta::Terminal(_)
-                | ModelStreamDelta::StreamTiming { .. } => {}
+                ModelStreamDelta::StreamTiming {
+                    stream_ns,
+                    sse_frames,
+                    ..
+                } => {
+                    if !printed_visible && !show_reasoning && *stream_ns >= 10_000_000_000 {
+                        let _ = writeln!(
+                            stderr,
+                            "[heartbeat] elapsed={:.1}s frames={sse_frames}",
+                            *stream_ns as f64 / 1_000_000_000.0
+                        );
+                    }
+                }
+                ModelStreamDelta::UsageTelemetry { .. } | ModelStreamDelta::Terminal(_) => {}
             }
             Ok(())
         }),

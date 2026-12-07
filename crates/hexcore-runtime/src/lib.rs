@@ -5,6 +5,7 @@
 //! never maintain parallel conversation state or invoke model ports outside
 //! the 9-phase Sans-I/O kernel lifecycle.
 
+pub mod catalog;
 pub mod config;
 pub mod credentials;
 pub mod hierarchy;

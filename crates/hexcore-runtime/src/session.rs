@@ -169,7 +169,7 @@ impl SessionConfig {
         let dialect = if llm_fake {
             ModelDialect::generic()
         } else {
-            ModelDialect::resolve(&provider_str, &model_str)
+            crate::catalog::resolve_model_dialect(&provider_str, &model_str)
         };
         let posture_label = if repos.is_empty() {
             String::from("prompt-only")
@@ -178,7 +178,12 @@ impl SessionConfig {
         } else {
             String::from("workspace-readonly")
         };
-        let usable_input_tokens = ModelDialect::default_usable_input_tokens(&model_str);
+        let usable_input_tokens = crate::catalog::default_usable_input_tokens(&model_str);
+        let pricing = if llm_fake {
+            PricingSchedule::zero()
+        } else {
+            crate::catalog::default_pricing_for_model(&model_str)
+        };
         let label = work_item_label.into();
         Self {
             work_item_id: 1,
@@ -199,7 +204,7 @@ impl SessionConfig {
             max_output_tokens,
             usable_input_tokens,
             integrity_mode: hexcore_ports::topology::IntegrityMode::Development,
-            pricing: PricingSchedule::nemotron_3_5_lightning(),
+            pricing,
             limit_nusd: 0,
             repos,
             allow_write,
@@ -306,7 +311,17 @@ impl SessionDriver {
         sandbox: &mut S,
     ) -> SessionOutcome {
         let t_start = Instant::now();
-        let dialect = cfg.dialect;
+        let mut dialect = cfg.dialect;
+        let adapter_desc = *router.deliberative.descriptor();
+        if matches!(
+            adapter_desc.custody,
+            hexcore_kernel::context::ServingCustody::PinnedEngine {
+                non_folding_template: true
+            }
+        ) {
+            dialect.custody = adapter_desc.custody;
+            dialect.fidelity = adapter_desc.fidelity;
+        }
         let convergence = cfg
             .convergence_override
             .unwrap_or(dialect.convergence_policy);
@@ -1178,7 +1193,7 @@ impl SessionDriver {
 
                 let tool_ns = tool_t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
                 total_tool_calls += 1;
-                let _ = telemetry.record_tool(&ToolObservation {
+                let tool_receipt = telemetry.record_tool(&ToolObservation {
                     correlation_id: cfg.correlation_id.clone(),
                     run_id: cfg.run_id.clone(),
                     work_item_id: cfg.work_item_label.clone(),
@@ -1192,6 +1207,11 @@ impl SessionDriver {
                     result_bytes: result_json.len(),
                     error_code: err_code,
                 });
+                if tool_receipt.dropped_backpressure {
+                    sess_harness_ineff.push(HarnessInefficiencyClass::ChannelBackpressure);
+                } else if !tool_receipt.accepted {
+                    sess_harness_ineff.push(HarnessInefficiencyClass::SpindleCustodyError);
+                }
                 turn_execs.push(ToolExecTrace {
                     tool_name: call.name.clone(),
                     arguments_json: call.arguments_json.clone(),
@@ -1287,7 +1307,7 @@ impl SessionDriver {
         };
         let duration_ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
         let cost_micro_usd = task_cost / 1_000;
-        let _ = telemetry.record_session(&SessionObservation {
+        let session_receipt = telemetry.record_session(&SessionObservation {
             correlation_id: cfg.correlation_id.clone(),
             run_id: cfg.run_id.clone(),
             work_item_id: cfg.work_item_label.clone(),
@@ -1307,6 +1327,11 @@ impl SessionDriver {
             harness_inefficiencies: sess_harness_ineff.clone(),
             error: last_err.clone(),
         });
+        if session_receipt.dropped_backpressure {
+            sess_harness_ineff.push(HarnessInefficiencyClass::ChannelBackpressure);
+        } else if !session_receipt.accepted {
+            sess_harness_ineff.push(HarnessInefficiencyClass::SpindleCustodyError);
+        }
 
         let mut outcome = SessionOutcome {
             status,
@@ -1768,7 +1793,7 @@ mod tests {
             }
         }
 
-        fn flush(&self) -> Result<u64, String> {
+        fn flush(&self) -> Result<u64, hexcore_ports::telemetry::TelemetrySinkError> {
             Ok(1)
         }
     }
