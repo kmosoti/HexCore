@@ -22,10 +22,16 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
 
+use hexcore_ports::compaction::{
+    CompactionNode, CompactionRequest, DerivedTurnEntry, SpanCompressionPort,
+};
 use hexcore_ports::containment::SecretLeaseMaterial;
 use hexcore_ports::model::{
-    ModelDialect, ModelStreamDelta, ModelStreamError, ModelStreamPort, ProjectedMessage,
-    ReasoningWireMode, StopReason, StratifiedPrompt, StructuredPromptView,
+    CanonicalJsonSchema, CapabilityMask, DecisionOutcome, DeliberativeStreamPort, DispatchTiming,
+    ModelDescriptor, ModelDialect, ModelPortError, ModelStreamDelta, ModelStreamError,
+    ModelStreamPort, ProjectedMessage, ReasoningWireMode, SamplingPolicy, StochasticModelPort,
+    StochasticReceipt, StopReason, StratifiedPrompt, StructuredDecisionPort, StructuredPromptView,
+    TokenBreakdown, ToolGrammarMode,
 };
 pub use hexcore_ports::model::{ToolCallRecord, ToolChoiceMode, ToolSpec};
 
@@ -257,9 +263,12 @@ impl OpenAiCompatConfig {
     }
 }
 
-/// Driven HTTP/SSE adapter implementing [`ModelStreamPort`].
+/// Driven HTTP/SSE adapter implementing [`DeliberativeStreamPort`],
+/// [`StructuredDecisionPort`], [`SpanCompressionPort`], and [`ModelStreamPort`].
 pub struct OpenAiCompatAdapter {
     config: OpenAiCompatConfig,
+    descriptor: ModelDescriptor,
+    fingerprint: Box<str>,
     agent: ureq::Agent,
     committed_session: Option<String>,
     committed_epoch: u64,
@@ -275,6 +284,8 @@ impl OpenAiCompatAdapter {
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, ModelStreamError> {
         let (_endpoint, is_loopback) =
             normalize_and_validate_endpoint(&config.base_url, config.api_key.is_some())?;
+        let descriptor = ModelDescriptor::resolve(&config.base_url, &config.model);
+        let fingerprint = format!("{}@{}", config.model, config.base_url).into_boxed_str();
         let timeout = Duration::from_secs(config.timeout_secs.max(1));
         let tls_cfg = ureq::tls::TlsConfig::builder()
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -289,6 +300,8 @@ impl OpenAiCompatAdapter {
         let agent_cfg = builder.build();
         Ok(Self {
             config,
+            descriptor,
+            fingerprint,
             agent: ureq::Agent::new_with_config(agent_cfg),
             committed_session: None,
             committed_epoch: 0,
@@ -299,10 +312,17 @@ impl OpenAiCompatAdapter {
         })
     }
 
+    /// Overrides the [`ModelDescriptor`] advertised by this adapter.
+    #[must_use]
+    pub fn with_descriptor(mut self, descriptor: ModelDescriptor) -> Self {
+        self.descriptor = descriptor;
+        self
+    }
+
     fn enforce_prefix_immutability(
         &mut self,
         prompt: &StratifiedPrompt,
-    ) -> Result<(), ModelStreamError> {
+    ) -> Result<usize, ModelStreamError> {
         // Multi-task adapter reuse: reset prefix baselines when session affinity switches.
         if self.committed_zone1.is_some() && prompt.session_affinity_key != self.committed_session {
             self.committed_zone1 = None;
@@ -312,6 +332,7 @@ impl OpenAiCompatAdapter {
             self.committed_sealed_len = prompt.sealed_zone2_bytes_len;
         }
 
+        let cold_start = self.committed_zone1.is_none();
         if let Some(prev_z1) = &self.committed_zone1 {
             if prompt.zone1_immutable_prefix != *prev_z1 {
                 let mismatch = first_mismatch(prev_z1, &prompt.zone1_immutable_prefix);
@@ -344,7 +365,7 @@ impl OpenAiCompatAdapter {
             self.committed_zone2.clear();
             self.committed_zone2
                 .extend_from_slice(&prompt.zone2_event_surface);
-            return Ok(());
+            return Ok(self.committed_zone1.as_ref().map_or(0, Vec::len));
         }
 
         let same_turn = prompt.active_turn_id == self.committed_turn_id;
@@ -363,12 +384,21 @@ impl OpenAiCompatAdapter {
             });
         }
 
+        let cache_hit_bytes = if cold_start {
+            0
+        } else {
+            self.committed_zone1
+                .as_ref()
+                .map_or(0, Vec::len)
+                .saturating_add(baseline.len())
+        };
+
         self.committed_turn_id = prompt.active_turn_id;
         self.committed_sealed_len = prompt.sealed_zone2_bytes_len;
         self.committed_zone2.clear();
         self.committed_zone2
             .extend_from_slice(&prompt.zone2_event_surface);
-        Ok(())
+        Ok(cache_hit_bytes)
     }
 
     /// Lists available models from `GET <base_url>/models`.
@@ -433,23 +463,24 @@ impl OpenAiCompatAdapter {
         Ok(models)
     }
 
-    fn send_payload_once(
+    fn send_http_once(
         &self,
         endpoint: &str,
+        accept: &str,
         payload: &str,
         session_affinity: Option<&str>,
-    ) -> Result<OpenAiSseStream, ModelStreamError> {
+    ) -> Result<(ureq::http::Response<ureq::Body>, Instant), ModelPortError> {
         let mut req = self
             .agent
             .post(endpoint)
             .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream");
+            .header("Accept", accept);
         if let Some(affinity) = session_affinity {
             req = req.header("x-session-affinity", affinity);
         }
         if let Some(secret) = &self.config.api_key {
             let header_val = std::str::from_utf8(&secret.raw_value).map_err(|_| {
-                ModelStreamError::CredentialBoundaryViolation(String::from(
+                ModelPortError::CredentialBoundaryViolation(String::from(
                     "stored credential is not valid UTF-8",
                 ))
             })?;
@@ -459,7 +490,7 @@ impl OpenAiCompatAdapter {
         let dispatch_instant = Instant::now();
         let response =
             req.send(payload.as_bytes())
-                .map_err(|err| ModelStreamError::ProviderFault {
+                .map_err(|err| ModelPortError::ProviderFault {
                     status: 0,
                     message: format!("HTTP transport error: {err}"),
                 })?;
@@ -472,7 +503,7 @@ impl OpenAiCompatAdapter {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .map_or(1_000, |secs| secs.saturating_mul(1_000));
-            return Err(ModelStreamError::RateLimited { retry_after_ms });
+            return Err(ModelPortError::RateLimited { retry_after_ms });
         }
         if !(200..300).contains(&status) {
             let body = response
@@ -480,23 +511,23 @@ impl OpenAiCompatAdapter {
                 .read_to_string()
                 .unwrap_or_else(|_| String::from("<unreadable error body>"));
             let trimmed: String = body.chars().take(512).collect();
-            return Err(ModelStreamError::ProviderFault {
+            return Err(ModelPortError::ProviderFault {
                 status,
                 message: trimmed,
             });
         }
 
-        let reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
-        Ok(OpenAiSseStream::with_dispatch(reader, dispatch_instant))
+        Ok((response, dispatch_instant))
     }
 
-    fn send_with_retry<F>(
+    fn send_http_with_retry<F>(
         &self,
         endpoint: &str,
+        accept: &str,
         attempt_seed: u64,
         session_affinity: Option<&str>,
         build_payload: F,
-    ) -> Result<OpenAiSseStream, ModelStreamError>
+    ) -> Result<(ureq::http::Response<ureq::Body>, Instant, u32), ModelPortError>
     where
         F: Fn(ServiceTier) -> String,
     {
@@ -506,12 +537,9 @@ impl OpenAiCompatAdapter {
 
         loop {
             let payload = build_payload(active_tier);
-            match self.send_payload_once(endpoint, &payload, session_affinity) {
-                Ok(mut stream) => {
-                    stream.capacity_retries = attempt;
-                    return Ok(stream);
-                }
-                Err(ModelStreamError::RateLimited { retry_after_ms }) => {
+            match self.send_http_once(endpoint, accept, &payload, session_affinity) {
+                Ok((resp, instant)) => return Ok((resp, instant, attempt)),
+                Err(ModelPortError::RateLimited { retry_after_ms }) => {
                     if attempt < policy.max_capacity_retries {
                         let seed = attempt_seed
                             .wrapping_add(u64::from(attempt))
@@ -526,16 +554,267 @@ impl OpenAiCompatAdapter {
                     {
                         active_tier = ServiceTier::Standard;
                         let fallback_payload = build_payload(active_tier);
-                        let mut stream =
-                            self.send_payload_once(endpoint, &fallback_payload, session_affinity)?;
-                        stream.capacity_retries = attempt;
-                        return Ok(stream);
+                        let (resp, instant) = self.send_http_once(
+                            endpoint,
+                            accept,
+                            &fallback_payload,
+                            session_affinity,
+                        )?;
+                        return Ok((resp, instant, attempt));
                     }
-                    return Err(ModelStreamError::RateLimited { retry_after_ms });
+                    return Err(ModelPortError::RateLimited { retry_after_ms });
                 }
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    fn send_stream_with_retry<F>(
+        &self,
+        endpoint: &str,
+        attempt_seed: u64,
+        session_affinity: Option<&str>,
+        emit_turn_sealed: bool,
+        cache_hit_bytes: usize,
+        build_payload: F,
+    ) -> Result<OpenAiSseStream, ModelPortError>
+    where
+        F: Fn(ServiceTier) -> String,
+    {
+        let (response, dispatch_instant, capacity_retries) = self.send_http_with_retry(
+            endpoint,
+            "text/event-stream",
+            attempt_seed,
+            session_affinity,
+            build_payload,
+        )?;
+        let reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
+        let mut stream = OpenAiSseStream::with_dispatch(
+            reader,
+            dispatch_instant,
+            emit_turn_sealed,
+            cache_hit_bytes,
+            self.fingerprint.clone(),
+        );
+        stream.capacity_retries = capacity_retries;
+        Ok(stream)
+    }
+
+    fn send_json_completion<F>(
+        &self,
+        endpoint: &str,
+        attempt_seed: u64,
+        session_affinity: Option<&str>,
+        build_payload: F,
+    ) -> Result<(String, TokenBreakdown, DispatchTiming), ModelPortError>
+    where
+        F: Fn(ServiceTier) -> String,
+    {
+        let (response, dispatch_instant, capacity_retries) = self.send_http_with_retry(
+            endpoint,
+            "application/json",
+            attempt_seed,
+            session_affinity,
+            build_payload,
+        )?;
+        let ttft_ns = dispatch_instant
+            .elapsed()
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        let body = response.into_body().read_to_string().map_err(|err| {
+            ModelPortError::StreamDisconnected {
+                partial_visible_bytes: err.to_string().len(),
+            }
+        })?;
+        let stream_ns = dispatch_instant
+            .elapsed()
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        let root = Json::parse(&body)
+            .map_err(|err| ModelPortError::MalformedProtocolFrame(format!("{err}: {body}")))?;
+        let content = root
+            .field("choices")
+            .and_then(Json::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.field("message"))
+            .and_then(|m| m.field("content"))
+            .and_then(Json::as_str)
+            .ok_or_else(|| {
+                ModelPortError::MalformedProtocolFrame(String::from(
+                    "completion response missing choices[0].message.content",
+                ))
+            })?
+            .to_owned();
+        let usage = root
+            .field("usage")
+            .map(|u| {
+                let (input, cached, output, reasoning, _) = parse_usage_fields(u);
+                TokenBreakdown::from_provider_usage(input, cached, output, reasoning)
+            })
+            .unwrap_or_default();
+        let timing = DispatchTiming {
+            ttft_ns,
+            stream_ns,
+            sse_frames: 1,
+            capacity_retries,
+        };
+        Ok((content, usage, timing))
+    }
+}
+
+impl StochasticModelPort for OpenAiCompatAdapter {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+
+    fn model_fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+impl DeliberativeStreamPort for OpenAiCompatAdapter {
+    type Err = ModelPortError;
+    type Stream = OpenAiSseStream;
+
+    fn stream_turn(
+        &mut self,
+        prompt: &StratifiedPrompt,
+        tool_grammar: ToolGrammarMode<'_>,
+        sampling: SamplingPolicy,
+    ) -> Result<Self::Stream, Self::Err> {
+        if !self
+            .descriptor
+            .capabilities
+            .contains(CapabilityMask::DELIBERATION)
+        {
+            return Err(ModelPortError::UnsupportedCapability("deliberation"));
+        }
+        let (endpoint, _) =
+            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
+        let cache_hit_bytes = self.enforce_prefix_immutability(prompt)?;
+        let affinity = if prompt.dialect.require_sticky_session_affinity {
+            prompt.session_affinity_key.as_deref()
+        } else {
+            None
+        };
+        let supports_logit_subset = self.descriptor.supports_logit_tool_subset;
+        self.send_stream_with_retry(
+            &endpoint,
+            prompt.attempt_id,
+            affinity,
+            true,
+            cache_hit_bytes,
+            |tier| {
+                if let Some(view) = &prompt.structured {
+                    build_structured_payload_with_options(
+                        &self.config.model,
+                        view,
+                        &prompt.dialect,
+                        prompt.max_output_tokens,
+                        tier,
+                        tool_grammar,
+                        sampling,
+                        supports_logit_subset,
+                    )
+                } else {
+                    build_chat_completions_payload_with_sampling(
+                        &self.config.model,
+                        prompt,
+                        tier,
+                        sampling,
+                    )
+                }
+            },
+        )
+    }
+}
+
+impl StructuredDecisionPort for OpenAiCompatAdapter {
+    type Err = ModelPortError;
+
+    fn decide(
+        &mut self,
+        prompt: &StratifiedPrompt,
+        schema: &CanonicalJsonSchema,
+        sampling: SamplingPolicy,
+    ) -> Result<StochasticReceipt<DecisionOutcome>, Self::Err> {
+        if !self
+            .descriptor
+            .capabilities
+            .contains(CapabilityMask::DECISION)
+        {
+            return Err(ModelPortError::UnsupportedCapability("decision"));
+        }
+        let parsed_schema =
+            Json::parse(&schema.schema_json).map_err(ModelPortError::InvalidSchema)?;
+        if parsed_schema.as_object().is_none() {
+            return Err(ModelPortError::InvalidSchema(String::from(
+                "JSON schema root must be an object",
+            )));
+        }
+        let (endpoint, _) =
+            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
+        let cache_hit_bytes = self.enforce_prefix_immutability(prompt)?;
+        let affinity = if prompt.dialect.require_sticky_session_affinity {
+            prompt.session_affinity_key.as_deref()
+        } else {
+            None
+        };
+        let (raw_json, usage, timing) =
+            self.send_json_completion(&endpoint, prompt.attempt_id, affinity, |tier| {
+                build_decision_payload(&self.config.model, prompt, schema, sampling, tier)
+            })?;
+        Json::parse(&raw_json).map_err(ModelPortError::InvalidSchema)?;
+        Ok(StochasticReceipt {
+            output: DecisionOutcome {
+                raw_json: raw_json.into_boxed_str(),
+            },
+            usage,
+            timing,
+            cache_hit_bytes,
+            model_fingerprint: self.fingerprint.clone(),
+        })
+    }
+}
+
+impl SpanCompressionPort for OpenAiCompatAdapter {
+    type Err = ModelPortError;
+
+    fn compress_span(
+        &mut self,
+        req: CompactionRequest<'_>,
+    ) -> Result<StochasticReceipt<CompactionNode>, Self::Err> {
+        if !self
+            .descriptor
+            .capabilities
+            .contains(CapabilityMask::COMPRESSION)
+        {
+            return Err(ModelPortError::UnsupportedCapability("compression"));
+        }
+        let (endpoint, _) =
+            normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
+        let (summary_utf8, usage, timing) =
+            self.send_json_completion(&endpoint, req.epoch, None, |tier| {
+                build_compression_payload(&self.config.model, &self.descriptor.dialect, req, tier)
+            })?;
+        let summary_tokens_estimate = if usage.visible_output_tokens > 0 {
+            usage.visible_output_tokens
+        } else {
+            (summary_utf8.len() as u64).div_ceil(3).max(1)
+        };
+        Ok(StochasticReceipt {
+            output: CompactionNode {
+                epoch: req.epoch,
+                covered_through_event: req.covered_through_event,
+                covered_through_seq: req.covered_through_seq,
+                summary_utf8,
+                summary_tokens_estimate,
+            },
+            usage,
+            timing,
+            cache_hit_bytes: 0,
+            model_fingerprint: self.fingerprint.clone(),
+        })
     }
 }
 
@@ -546,25 +825,32 @@ impl ModelStreamPort for OpenAiCompatAdapter {
     fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
         let (endpoint, _) =
             normalize_and_validate_endpoint(&self.config.base_url, self.config.api_key.is_some())?;
-        self.enforce_prefix_immutability(prompt)?;
+        let cache_hit_bytes = self.enforce_prefix_immutability(prompt)?;
         let affinity = if prompt.dialect.require_sticky_session_affinity {
             prompt.session_affinity_key.as_deref()
         } else {
             None
         };
-        self.send_with_retry(&endpoint, prompt.attempt_id, affinity, |tier| {
-            if let Some(view) = &prompt.structured {
-                build_structured_payload(
-                    &self.config.model,
-                    view,
-                    &prompt.dialect,
-                    prompt.max_output_tokens,
-                    tier,
-                )
-            } else {
-                build_chat_completions_payload(&self.config.model, prompt, tier)
-            }
-        })
+        self.send_stream_with_retry(
+            &endpoint,
+            prompt.attempt_id,
+            affinity,
+            false,
+            cache_hit_bytes,
+            |tier| {
+                if let Some(view) = &prompt.structured {
+                    build_structured_payload(
+                        &self.config.model,
+                        view,
+                        &prompt.dialect,
+                        prompt.max_output_tokens,
+                        tier,
+                    )
+                } else {
+                    build_chat_completions_payload(&self.config.model, prompt, tier)
+                }
+            },
+        )
     }
 }
 
@@ -582,10 +868,20 @@ pub struct OpenAiSseStream {
     stream_ns: u64,
     sse_frames: u32,
     capacity_retries: u32,
+    emit_turn_sealed: bool,
+    cache_hit_bytes: usize,
+    model_fingerprint: Box<str>,
+    last_usage: TokenBreakdown,
 }
 
 impl OpenAiSseStream {
-    fn with_dispatch(reader: Box<dyn Read + Send>, dispatch_instant: Instant) -> Self {
+    fn with_dispatch(
+        reader: Box<dyn Read + Send>,
+        dispatch_instant: Instant,
+        emit_turn_sealed: bool,
+        cache_hit_bytes: usize,
+        model_fingerprint: Box<str>,
+    ) -> Self {
         Self {
             reader: BufReader::new(reader),
             pending: VecDeque::new(),
@@ -598,6 +894,10 @@ impl OpenAiSseStream {
             stream_ns: 0,
             sse_frames: 0,
             capacity_retries: 0,
+            emit_turn_sealed,
+            cache_hit_bytes,
+            model_fingerprint,
+            last_usage: TokenBreakdown::default(),
         }
     }
 
@@ -626,14 +926,31 @@ impl OpenAiSseStream {
         }
         if trimmed == "[DONE]" {
             self.stream_ns = self.elapsed_ns();
+            let ttft_ns = self.ttft_ns.unwrap_or(self.stream_ns);
             self.pending.push_back(ModelStreamDelta::StreamTiming {
-                ttft_ns: self.ttft_ns.unwrap_or(self.stream_ns),
+                ttft_ns,
                 stream_ns: self.stream_ns,
                 sse_frames: self.sse_frames,
                 capacity_retries: self.capacity_retries,
             });
             let reason = self.pending_stop.take().unwrap_or(StopReason::EndTurn);
-            self.pending.push_back(ModelStreamDelta::Terminal(reason));
+            if self.emit_turn_sealed {
+                self.pending
+                    .push_back(ModelStreamDelta::TurnSealed(StochasticReceipt {
+                        output: reason,
+                        usage: self.last_usage,
+                        timing: DispatchTiming {
+                            ttft_ns,
+                            stream_ns: self.stream_ns,
+                            sse_frames: self.sse_frames,
+                            capacity_retries: self.capacity_retries,
+                        },
+                        cache_hit_bytes: self.cache_hit_bytes,
+                        model_fingerprint: self.model_fingerprint.clone(),
+                    }));
+            } else {
+                self.pending.push_back(ModelStreamDelta::Terminal(reason));
+            }
             self.finished = true;
             return Ok(());
         }
@@ -712,28 +1029,19 @@ impl OpenAiSseStream {
         if let Some(usage) = root.field("usage")
             && usage.field("prompt_tokens").is_some()
         {
-            let input_tokens = usage
-                .field("prompt_tokens")
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let cached_input_tokens = usage
-                .field("prompt_tokens_details")
-                .and_then(|d| d.field("cached_tokens"))
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let output_tokens = usage
-                .field("completion_tokens")
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let reasoning_tokens = usage
-                .field("completion_tokens_details")
-                .and_then(|d| d.field("reasoning_tokens"))
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let pressure_tokens = usage
-                .field("total_tokens")
-                .and_then(Json::as_u64)
-                .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+            let (
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                pressure_tokens,
+            ) = parse_usage_fields(usage);
+            self.last_usage = TokenBreakdown::from_provider_usage(
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_tokens,
+            );
             self.pending.push_back(ModelStreamDelta::UsageTelemetry {
                 input_tokens,
                 cached_input_tokens,
@@ -893,10 +1201,73 @@ pub fn suggest_models(requested: &str, available: &[ModelInfo], limit: usize) ->
         .collect()
 }
 
+fn parse_usage_fields(usage: &Json) -> (u64, u64, u64, u64, u64) {
+    let input_tokens = usage
+        .field("prompt_tokens")
+        .and_then(Json::as_u64)
+        .unwrap_or(0);
+    let cached_input_tokens = usage
+        .field("prompt_tokens_details")
+        .and_then(|d| d.field("cached_tokens"))
+        .and_then(Json::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .field("completion_tokens")
+        .and_then(Json::as_u64)
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .field("completion_tokens_details")
+        .and_then(|d| d.field("reasoning_tokens"))
+        .and_then(Json::as_u64)
+        .unwrap_or(0);
+    let pressure_tokens = usage
+        .field("total_tokens")
+        .and_then(Json::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    (
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        reasoning_tokens,
+        pressure_tokens,
+    )
+}
+
+fn push_sampling_fields(out: &mut String, sampling: SamplingPolicy, omit_temperature: bool) {
+    if let Some(temp_milli) = sampling.temperature_milli
+        && !omit_temperature
+    {
+        out.push_str(",\"temperature\":");
+        out.push_str(&format!("{}.{:03}", temp_milli / 1000, temp_milli % 1000));
+    }
+    if let Some(top_p_bps) = sampling.top_p_bps {
+        out.push_str(",\"top_p\":");
+        out.push_str(&format!("{}.{:04}", top_p_bps / 10_000, top_p_bps % 10_000));
+    }
+    if let Some(seed) = sampling.seed {
+        out.push_str(",\"seed\":");
+        out.push_str(&seed.to_string());
+    }
+}
+
 fn build_chat_completions_payload(
     model: &str,
     prompt: &StratifiedPrompt,
     service_tier: ServiceTier,
+) -> String {
+    build_chat_completions_payload_with_sampling(
+        model,
+        prompt,
+        service_tier,
+        SamplingPolicy::default(),
+    )
+}
+
+fn build_chat_completions_payload_with_sampling(
+    model: &str,
+    prompt: &StratifiedPrompt,
+    service_tier: ServiceTier,
+    sampling: SamplingPolicy,
 ) -> String {
     let z1 = String::from_utf8_lossy(&prompt.zone1_immutable_prefix);
     let z2 = String::from_utf8_lossy(&prompt.zone2_event_surface);
@@ -921,6 +1292,11 @@ fn build_chat_completions_payload(
         out.push_str(",\"max_tokens\":");
         out.push_str(&prompt.max_output_tokens.to_string());
     }
+    push_sampling_fields(
+        &mut out,
+        sampling,
+        prompt.dialect.omit_temperature_when_thinking,
+    );
     out.push_str(",\"messages\":[");
     let mut need_comma = false;
     if !z1.is_empty() {
@@ -947,6 +1323,29 @@ fn build_structured_payload(
     max_output_tokens: u32,
     service_tier: ServiceTier,
 ) -> String {
+    build_structured_payload_with_options(
+        model,
+        view,
+        dialect,
+        max_output_tokens,
+        service_tier,
+        ToolGrammarMode::from(view.tool_choice),
+        SamplingPolicy::default(),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_structured_payload_with_options(
+    model: &str,
+    view: &StructuredPromptView,
+    dialect: &ModelDialect,
+    max_output_tokens: u32,
+    service_tier: ServiceTier,
+    tool_grammar: ToolGrammarMode<'_>,
+    sampling: SamplingPolicy,
+    supports_logit_tool_subset: bool,
+) -> String {
     let mut out = String::with_capacity(1024);
     out.push_str("{\"model\":");
     push_json_str(&mut out, model);
@@ -959,7 +1358,9 @@ fn build_structured_payload(
         out.push_str(",\"max_tokens\":");
         out.push_str(&max_output_tokens.to_string());
     }
+    push_sampling_fields(&mut out, sampling, dialect.omit_temperature_when_thinking);
     if !view.tools.is_empty() {
+        // Zone 1 `tools` array is always emitted verbatim to preserve prefix KV caches.
         out.push_str(",\"tools\":[");
         for (i, tool) in view.tools.iter().enumerate() {
             if i > 0 {
@@ -973,29 +1374,58 @@ fn build_structured_payload(
             out.push_str(&tool.parameters_json);
             out.push_str("}}");
         }
-        let choice_wire = match view.tool_choice {
-            ToolChoiceMode::Auto => "auto",
-            ToolChoiceMode::None => "none",
-        };
         out.push_str("],\"tool_choice\":");
-        push_json_str(&mut out, choice_wire);
+        match tool_grammar {
+            ToolGrammarMode::Auto => push_json_str(&mut out, "auto"),
+            ToolGrammarMode::None => push_json_str(&mut out, "none"),
+            ToolGrammarMode::Required => push_json_str(&mut out, "required"),
+            ToolGrammarMode::AllowedSubset(allowed) => {
+                if allowed.is_empty() {
+                    push_json_str(&mut out, "none");
+                } else if supports_logit_tool_subset {
+                    out.push_str("{\"type\":\"allowed_tools\",\"mode\":\"auto\",\"tools\":[");
+                    for (idx, name) in allowed.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        out.push_str("{\"type\":\"function\",\"function\":{\"name\":");
+                        push_json_str(&mut out, name);
+                        out.push_str("}}");
+                    }
+                    out.push_str("]}");
+                } else {
+                    // Never mutate Zone 1 `tools` when logit subsetting is unavailable.
+                    push_json_str(&mut out, "auto");
+                }
+            }
+        }
     }
     out.push_str(",\"messages\":[");
-    for (i, msg) in view.messages.iter().enumerate() {
+    append_projected_messages(&mut out, &view.messages, dialect);
+    out.push_str("]}");
+    out
+}
+
+fn append_projected_messages(
+    out: &mut String,
+    messages: &[ProjectedMessage],
+    dialect: &ModelDialect,
+) {
+    for (i, msg) in messages.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         match msg {
             ProjectedMessage::System(s) => {
                 out.push_str("{\"role\":");
-                push_json_str(&mut out, dialect.system_role_name);
+                push_json_str(out, dialect.system_role_name);
                 out.push_str(",\"content\":");
-                push_json_str(&mut out, s);
+                push_json_str(out, s);
                 out.push('}');
             }
             ProjectedMessage::User(u) => {
                 out.push_str("{\"role\":\"user\",\"content\":");
-                push_json_str(&mut out, u);
+                push_json_str(out, u);
                 out.push('}');
             }
             ProjectedMessage::Assistant {
@@ -1007,19 +1437,19 @@ fn build_structured_payload(
                 match (dialect.reasoning_wire_mode, reasoning_content) {
                     (ReasoningWireMode::InlineThinkTags, Some(rc)) if !rc.is_empty() => {
                         let wrapped = format!("<think>\n{rc}\n</think>\n{content}");
-                        push_json_str(&mut out, &wrapped);
+                        push_json_str(out, &wrapped);
                     }
                     _ if content.is_empty() && !tool_calls.is_empty() => out.push_str("null"),
-                    _ => push_json_str(&mut out, content),
+                    _ => push_json_str(out, content),
                 }
                 if let (ReasoningWireMode::SeparateField(field), Some(rc)) =
                     (dialect.reasoning_wire_mode, reasoning_content)
                     && !rc.is_empty()
                 {
                     out.push(',');
-                    push_json_str(&mut out, field);
+                    push_json_str(out, field);
                     out.push(':');
-                    push_json_str(&mut out, rc);
+                    push_json_str(out, rc);
                 }
                 if !tool_calls.is_empty() {
                     out.push_str(",\"tool_calls\":[");
@@ -1028,11 +1458,11 @@ fn build_structured_payload(
                             out.push(',');
                         }
                         out.push_str("{\"id\":");
-                        push_json_str(&mut out, &tc.id);
+                        push_json_str(out, &tc.id);
                         out.push_str(",\"type\":\"function\",\"function\":{\"name\":");
-                        push_json_str(&mut out, &tc.name);
+                        push_json_str(out, &tc.name);
                         out.push_str(",\"arguments\":");
-                        push_json_str(&mut out, &tc.arguments_json);
+                        push_json_str(out, &tc.arguments_json);
                         out.push_str("}}");
                     }
                     out.push(']');
@@ -1045,16 +1475,152 @@ fn build_structured_payload(
                 content,
             } => {
                 out.push_str("{\"role\":\"tool\",\"tool_call_id\":");
-                push_json_str(&mut out, tool_call_id);
+                push_json_str(out, tool_call_id);
                 out.push_str(",\"name\":");
-                push_json_str(&mut out, name);
+                push_json_str(out, name);
                 out.push_str(",\"content\":");
-                push_json_str(&mut out, content);
+                push_json_str(out, content);
                 out.push('}');
             }
         }
     }
+}
+
+fn build_decision_payload(
+    model: &str,
+    prompt: &StratifiedPrompt,
+    schema: &CanonicalJsonSchema,
+    sampling: SamplingPolicy,
+    service_tier: ServiceTier,
+) -> String {
+    let mut out = String::with_capacity(512 + schema.schema_json.len());
+    out.push_str("{\"model\":");
+    push_json_str(&mut out, model);
+    if let Some(tier) = service_tier.wire_value() {
+        out.push_str(",\"service_tier\":");
+        push_json_str(&mut out, tier);
+    }
+    out.push_str(",\"stream\":false");
+    if prompt.max_output_tokens > 0 {
+        out.push_str(",\"max_tokens\":");
+        out.push_str(&prompt.max_output_tokens.to_string());
+    }
+    push_sampling_fields(
+        &mut out,
+        sampling,
+        prompt.dialect.omit_temperature_when_thinking,
+    );
+    out.push_str(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":");
+    push_json_str(&mut out, &schema.name);
+    out.push_str(",\"strict\":");
+    out.push_str(if schema.strict { "true" } else { "false" });
+    out.push_str(",\"schema\":");
+    out.push_str(&schema.schema_json);
+    out.push_str("}},\"messages\":[");
+    if let Some(view) = &prompt.structured {
+        append_projected_messages(&mut out, &view.messages, &prompt.dialect);
+    } else {
+        let z1 = String::from_utf8_lossy(&prompt.zone1_immutable_prefix);
+        let z2 = String::from_utf8_lossy(&prompt.zone2_event_surface);
+        let z3 = String::from_utf8_lossy(&prompt.zone3_volatile_tail);
+        let mut user_content = String::with_capacity(z2.len() + z3.len() + 2);
+        user_content.push_str(&z2);
+        if !z2.is_empty() && !z3.is_empty() {
+            user_content.push_str("\n\n");
+        }
+        user_content.push_str(&z3);
+        let mut need_comma = false;
+        if !z1.is_empty() {
+            out.push_str("{\"role\":");
+            push_json_str(&mut out, prompt.dialect.system_role_name);
+            out.push_str(",\"content\":");
+            push_json_str(&mut out, &z1);
+            out.push('}');
+            need_comma = true;
+        }
+        if need_comma {
+            out.push(',');
+        }
+        out.push_str("{\"role\":\"user\",\"content\":");
+        push_json_str(&mut out, &user_content);
+        out.push('}');
+    }
     out.push_str("]}");
+    out
+}
+
+fn build_compression_payload(
+    model: &str,
+    dialect: &ModelDialect,
+    req: CompactionRequest<'_>,
+    service_tier: ServiceTier,
+) -> String {
+    let mut user_text = String::with_capacity(512);
+    if let Some(prior) = req.prior_summary {
+        user_text.push_str("[Prior Summary]\n");
+        user_text.push_str(prior);
+        user_text.push_str("\n\n");
+    }
+    user_text.push_str("[Events To Fold]\n");
+    for entry in req.events_to_fold {
+        match entry {
+            DerivedTurnEntry::UserMessage { turn_id, text } => {
+                user_text.push_str(&format!("turn={}: user: {text}\n", turn_id.0));
+            }
+            DerivedTurnEntry::AssistantStep {
+                turn_id,
+                visible_text,
+                tool_calls,
+                ..
+            } => {
+                user_text.push_str(&format!(
+                    "turn={}: assistant: {visible_text} (tools={})\n",
+                    turn_id.0,
+                    tool_calls.len()
+                ));
+            }
+            DerivedTurnEntry::ToolResult {
+                turn_id, tool_name, ..
+            } => {
+                user_text.push_str(&format!("turn={}: tool_result:{tool_name}\n", turn_id.0));
+            }
+            DerivedTurnEntry::CompactionSummary {
+                epoch,
+                summary_utf8,
+                ..
+            } => {
+                user_text.push_str(&format!("compaction_epoch={epoch}: {summary_utf8}\n"));
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(384 + user_text.len());
+    out.push_str("{\"model\":");
+    push_json_str(&mut out, model);
+    if let Some(tier) = service_tier.wire_value() {
+        out.push_str(",\"service_tier\":");
+        push_json_str(&mut out, tier);
+    }
+    out.push_str(",\"stream\":false");
+    if req.target_max_tokens > 0 {
+        out.push_str(",\"max_tokens\":");
+        out.push_str(&req.target_max_tokens.to_string());
+    }
+    push_sampling_fields(
+        &mut out,
+        req.sampling,
+        dialect.omit_temperature_when_thinking,
+    );
+    out.push_str(",\"messages\":[{\"role\":");
+    push_json_str(&mut out, dialect.system_role_name);
+    out.push_str(",\"content\":");
+    push_json_str(
+        &mut out,
+        "Compress the session history into a dense, factual state summary preserving file paths, decisions, and open errors.",
+    );
+    out.push_str("},{\"role\":\"user\",\"content\":");
+    push_json_str(&mut out, &user_text);
+    out.push_str("}]}");
     out
 }
 
@@ -1613,5 +2179,150 @@ mod tests {
         adapter
             .enforce_prefix_immutability(&make_p("s2", 0, Some(1), 2, b"z1-task2", b"U1"))
             .expect("multi-session switch");
+    }
+
+    #[test]
+    fn deliberative_decision_compression_and_logit_subset_protection_work_over_loopback() {
+        use hexcore_ports::compaction::{DynCompressionPort, EventId, TurnId};
+        use hexcore_ports::model::{DynDecisionPort, DynDeliberativePort};
+
+        let sse_turn = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":30},\"completion_tokens\":10,\"completion_tokens_details\":{\"reasoning_tokens\":4},\"total_tokens\":50}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned();
+        let dec_body = r#"{"choices":[{"message":{"content":"{\"approved\":true}"}}],"usage":{"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":15},"completion_tokens":5,"total_tokens":25}}"#;
+        let dec_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            dec_body.len(),
+            dec_body
+        );
+        let comp_body = r#"{"choices":[{"message":{"content":"Turn 1 summary"}}],"usage":{"prompt_tokens":30,"completion_tokens":8,"total_tokens":38}}"#;
+        let comp_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            comp_body.len(),
+            comp_body
+        );
+
+        let (url, h) = spawn_seq_server(vec![sse_turn, dec_resp, comp_resp]);
+        let mut adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: url,
+            model: String::from("Qwen/Qwen3-32B-AWQ"),
+            api_key: None,
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
+            timeout_secs: 5,
+        })
+        .expect("adapter");
+        assert!(!adapter.descriptor().supports_logit_tool_subset);
+
+        let mut prompt = sample_prompt(b"zone1-tools", b"turn1", b"tail");
+        prompt.dialect = adapter.descriptor().dialect;
+        prompt.structured = Some(StructuredPromptView {
+            tools: vec![
+                ToolSpec {
+                    name: String::from("patch_apply"),
+                    description: String::from("patch"),
+                    parameters_json: String::from("{}"),
+                },
+                ToolSpec {
+                    name: String::from("read_slice"),
+                    description: String::from("read"),
+                    parameters_json: String::from("{}"),
+                },
+            ],
+            tool_choice: ToolChoiceMode::Auto,
+            messages: vec![ProjectedMessage::User(String::from("inspect"))],
+        });
+
+        let deltas: Vec<_> = {
+            let dyn_delib: &mut dyn DynDeliberativePort = &mut adapter;
+            dyn_delib
+                .stream_turn_dyn(
+                    &prompt,
+                    ToolGrammarMode::AllowedSubset(&["read_slice"]),
+                    SamplingPolicy::deterministic(),
+                )
+                .expect("stream_turn")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("deltas")
+        };
+        assert!(matches!(
+            deltas.last(),
+            Some(ModelStreamDelta::TurnSealed(r))
+                if r.output == StopReason::EndTurn
+                    && r.usage.billed_input == 40
+                    && r.usage.cached_read == 30
+                    && r.cache_hit_bytes == 0
+        ));
+
+        let schema = CanonicalJsonSchema::new(
+            "approval",
+            r#"{"type":"object","properties":{"approved":{"type":"boolean"}}}"#,
+            true,
+        )
+        .expect("schema");
+        let decision = {
+            let dyn_dec: &mut dyn DynDecisionPort = &mut adapter;
+            dyn_dec
+                .decide_dyn(&prompt, &schema, SamplingPolicy::deterministic())
+                .expect("decide")
+        };
+        assert_eq!(
+            decision
+                .output
+                .parse_json()
+                .expect("json")
+                .field("approved")
+                .and_then(Json::as_bool),
+            Some(true)
+        );
+        assert!(decision.cache_hit_bytes > 0);
+
+        let comp = {
+            let dyn_comp: &mut dyn DynCompressionPort = &mut adapter;
+            dyn_comp
+                .compress_span_dyn(CompactionRequest {
+                    epoch: 1,
+                    covered_through_event: EventId(3),
+                    covered_through_seq: 3,
+                    prior_summary: None,
+                    events_to_fold: &[DerivedTurnEntry::UserMessage {
+                        turn_id: TurnId(1),
+                        text: String::from("inspect"),
+                    }],
+                    target_max_tokens: 64,
+                    sampling: SamplingPolicy::deterministic(),
+                })
+                .expect("compress")
+        };
+        assert_eq!(comp.output.summary_utf8, "Turn 1 summary");
+        assert_eq!(comp.output.epoch, 1);
+
+        let reqs = h.join().expect("server");
+        // Both tools preserved in Zone 1 `tools` even under AllowedSubset when supports_logit_tool_subset is false.
+        assert!(reqs[0].contains("\"name\":\"patch_apply\""));
+        assert!(reqs[0].contains("\"name\":\"read_slice\""));
+        assert!(reqs[0].contains("\"tool_choice\":\"auto\""));
+        assert!(reqs[1].contains("\"response_format\":{\"type\":\"json_schema\""));
+        assert!(reqs[2].contains("\"stream\":false"));
+
+        // When supports_logit_tool_subset is true, Zone 1 `tools` stays intact AND allowed_tools is emitted.
+        let view = prompt.structured.as_ref().expect("view");
+        let subset_payload = build_structured_payload_with_options(
+            "local-model",
+            view,
+            &ModelDialect::resolve("vllm", "deepseek-r1"),
+            256,
+            ServiceTier::Standard,
+            ToolGrammarMode::AllowedSubset(&["read_slice"]),
+            SamplingPolicy::deterministic(),
+            true,
+        );
+        assert!(subset_payload.contains("\"name\":\"patch_apply\""));
+        assert!(subset_payload.contains("\"type\":\"allowed_tools\""));
+        // DeepSeek dialect omits temperature when thinking.
+        assert!(!subset_payload.contains("\"temperature\":"));
     }
 }

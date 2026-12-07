@@ -1,4 +1,7 @@
 //! Built-in 50-task knowledge-work dataset catalog, JSONL manifest loader, and analytical catalog tools.
+//!
+//! Time complexity: `O(M)` to parse `M` JSONL manifest lines, or `O(min(limit, 50))` for built-in tasks.
+//! Space complexity: `O(min(limit, N))` for loaded [`WorkItemSpec`] items.
 
 use std::fs;
 
@@ -353,6 +356,8 @@ pub fn load_work_items(
         .collect())
 }
 
+/// Returns analytical catalog tool declarations for non-repository soak runs.
+#[must_use]
 pub(crate) fn catalog_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
@@ -394,7 +399,8 @@ pub(crate) fn catalog_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
-pub(crate) fn execute_catalog_tool(name: &str, args_json: &str) -> (String, &'static str) {
+/// Evaluates an analytical catalog tool deterministically (`O(|args_json|)`).
+pub(crate) fn execute_catalog_tool(name: &str, args_json: &str) -> (String, bool) {
     match name {
         "lookup_invariant" => {
             let lower = args_json.to_ascii_lowercase();
@@ -440,7 +446,7 @@ pub(crate) fn execute_catalog_tool(name: &str, args_json: &str) -> (String, &'st
             let mut out = String::from("{\"ok\":true,\"invariant\":");
             push_json_escaped(&mut out, note);
             out.push('}');
-            (out, "ok")
+            (out, true)
         }
         "calc_budget_or_scale" => {
             let parsed = Json::parse(args_json).ok();
@@ -471,19 +477,19 @@ pub(crate) fn execute_catalog_tool(name: &str, args_json: &str) -> (String, &'st
                 format!(
                     "{{\"ok\":true,\"series\":{series},\"bytes_per_item\":{bpi},\"memory_mib\":{mem_mib:.2},\"littles_law_concurrency\":{concurrency:.2}}}"
                 ),
-                "ok",
+                true,
             )
         }
         "verify_policy_probe" => (
             String::from("{\"ok\":true,\"decision\":\"cleared\",\"proof\":\"RuntimeGatedProof\"}"),
-            "ok",
+            true,
         ),
-        "record_finding" => (String::from("{\"ok\":true,\"recorded\":true}"), "ok"),
+        "record_finding" => (String::from("{\"ok\":true,\"recorded\":true}"), true),
         other => {
             let mut out = String::from("{\"ok\":false,\"error\":");
             push_json_escaped(&mut out, &format!("unknown tool `{other}`"));
             out.push('}');
-            (out, "error")
+            (out, false)
         }
     }
 }

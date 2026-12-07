@@ -14,6 +14,7 @@ use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, compiler_fence};
 use std::alloc::{alloc_zeroed, dealloc};
+use std::collections::VecDeque;
 use std::fmt;
 
 /// Required base alignment (`64 B`, cache-line boundary) for the backing slab.
@@ -26,24 +27,71 @@ pub struct ArenaResetStats {
     pub peak_bytes: usize,
 }
 
-/// Errors emitted when constructing or resetting a [`StepArena`].
+/// Opaque monotonic handle referencing a spilled payload stored inside [`SessionSpillStore`].
+///
+/// Survives per-step [`StepArena::reset`] calls across turns within a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArenaHandle(pub u64);
+
+impl ArenaHandle {
+    /// Returns the canonical ledger locator string (`"handle:<id>"`) (`O(1)`).
+    #[must_use]
+    pub fn to_locator(self) -> String {
+        format!("handle:{}", self.0)
+    }
+
+    /// Parses a canonical ledger locator string (`"handle:<id>"`) (`O(L)`).
+    #[must_use]
+    pub fn from_locator(locator: &str) -> Option<Self> {
+        let raw = locator.strip_prefix("handle:")?;
+        let id = raw.parse::<u64>().ok()?;
+        (id > 0).then_some(Self(id))
+    }
+}
+
+/// Line-window slice extracted from a [`SessionSpillStore`] entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpillLineSlice {
+    pub handle: ArenaHandle,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub total_bytes: usize,
+    pub truncated: bool,
+    pub content: String,
+}
+
+/// Errors emitted when constructing, inserting into, or resetting a [`StepArena`] or [`SessionSpillStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArenaError {
     ZeroQuota,
-    BackingAllocationFailed { quota_bytes: usize },
+    BackingAllocationFailed {
+        quota_bytes: usize,
+    },
     LiveAllocationsRemaining(usize),
+    SpillEntryExceedsQuota {
+        entry_bytes: usize,
+        quota_bytes: usize,
+    },
 }
 
 impl fmt::Display for ArenaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ZeroQuota => f.write_str("step arena quota must be non-zero"),
+            Self::ZeroQuota => f.write_str("arena quota must be non-zero"),
             Self::BackingAllocationFailed { quota_bytes } => {
                 write!(f, "failed to allocate {quota_bytes}-byte step arena slab")
             }
             Self::LiveAllocationsRemaining(n) => {
                 write!(f, "cannot reset step arena with {n} live allocation(s)")
             }
+            Self::SpillEntryExceedsQuota {
+                entry_bytes,
+                quota_bytes,
+            } => write!(
+                f,
+                "spill entry size {entry_bytes} exceeds store quota {quota_bytes}"
+            ),
         }
     }
 }
@@ -351,6 +399,274 @@ unsafe impl Allocator for StepArena {
     }
 }
 
+struct SpillEntry {
+    id: u64,
+    bytes: Vec<u8>,
+    /// Byte offset of each 1-based line start (length == number of lines; empty payload has 0 entries).
+    line_starts: Vec<usize>,
+}
+
+impl SpillEntry {
+    fn index_lines(bytes: &[u8]) -> Vec<usize> {
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        let mut starts = Vec::with_capacity(1 + bytes.len() / 48);
+        starts.push(0);
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' && idx + 1 < bytes.len() {
+                starts.push(idx + 1);
+            }
+        }
+        starts
+    }
+
+    #[allow(unsafe_code)]
+    fn scrub(&mut self) {
+        if !self.bytes.is_empty() {
+            let ptr = self.bytes.as_mut_ptr();
+            for i in 0..self.bytes.len() {
+                // SAFETY: `i < self.bytes.len()` inside owned Vec allocation.
+                unsafe {
+                    ptr.add(i).write_volatile(0);
+                }
+            }
+            compiler_fence(Ordering::SeqCst);
+        }
+        self.bytes.clear();
+        self.line_starts.clear();
+    }
+}
+
+/// Quota-bounded cross-step spill store surviving [`StepArena::reset`] across turns.
+///
+/// Stores oversized command and tool outputs in a FIFO ring capped at `quota_bytes`.
+/// Oldest entries are deterministically evicted when inserting new payloads that
+/// would exceed `quota_bytes`, and monotonic [`ArenaHandle`] IDs are never reused.
+///
+/// Time complexity:
+/// - `put`: `O(B_entry)` to copy and index line offsets plus `O(K_evicted)` ring pops.
+/// - `get` / `entry_len`: `O(log N)` binary search over active ring entries.
+/// - `slice_lines` / `slice_lines_bounded`: `O(log N + B_slice)`.
+///
+/// Space complexity: `O(Q_spill)` bounded strictly by `quota_bytes` plus line-offset indices.
+pub struct SessionSpillStore {
+    quota_bytes: usize,
+    used_bytes: usize,
+    next_id: u64,
+    evicted_count: u64,
+    scrub_on_evict: bool,
+    entries: VecDeque<SpillEntry>,
+}
+
+impl SessionSpillStore {
+    /// Creates a new [`SessionSpillStore`] with the given byte quota and volatile zeroization enabled (`O(1)`).
+    pub fn new(quota_bytes: usize) -> Result<Self, ArenaError> {
+        Self::with_scrub(quota_bytes, true)
+    }
+
+    /// Creates a new [`SessionSpillStore`] with explicit `scrub_on_evict` control (`O(1)`).
+    pub fn with_scrub(quota_bytes: usize, scrub_on_evict: bool) -> Result<Self, ArenaError> {
+        if quota_bytes == 0 {
+            return Err(ArenaError::ZeroQuota);
+        }
+        Ok(Self {
+            quota_bytes,
+            used_bytes: 0,
+            next_id: 1,
+            evicted_count: 0,
+            scrub_on_evict,
+            entries: VecDeque::new(),
+        })
+    }
+
+    /// Configured resident byte cap (`O(1)`).
+    #[must_use]
+    pub const fn quota_bytes(&self) -> usize {
+        self.quota_bytes
+    }
+
+    /// Total payload bytes currently retained (`O(1)`).
+    #[must_use]
+    pub const fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    /// Number of live entries currently retained (`O(1)`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when zero entries are retained (`O(1)`).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total number of entries deterministically evicted due to quota pressure (`O(1)`).
+    #[must_use]
+    pub const fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
+    /// Byte length of the payload addressed by `handle`, or `None` if unknown/evicted (`O(log N)`).
+    #[must_use]
+    pub fn entry_len(&self, handle: ArenaHandle) -> Option<usize> {
+        self.find_entry(handle).map(|e| e.bytes.len())
+    }
+
+    /// Borrows the raw payload bytes addressed by `handle`, or `None` if unknown/evicted (`O(log N)`).
+    #[must_use]
+    pub fn get(&self, handle: ArenaHandle) -> Option<&[u8]> {
+        self.find_entry(handle).map(|e| e.bytes.as_slice())
+    }
+
+    /// Stores `bytes` in the spill ring, evicting oldest entries FIFO if required (`O(B_entry)`).
+    pub fn put(&mut self, bytes: &[u8]) -> Result<ArenaHandle, ArenaError> {
+        if bytes.len() > self.quota_bytes {
+            return Err(ArenaError::SpillEntryExceedsQuota {
+                entry_bytes: bytes.len(),
+                quota_bytes: self.quota_bytes,
+            });
+        }
+
+        while self.used_bytes.saturating_add(bytes.len()) > self.quota_bytes {
+            let Some(mut oldest) = self.entries.pop_front() else {
+                break;
+            };
+            self.used_bytes = self.used_bytes.saturating_sub(oldest.bytes.len());
+            self.evicted_count = self.evicted_count.saturating_add(1);
+            if self.scrub_on_evict {
+                oldest.scrub();
+            }
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let line_starts = SpillEntry::index_lines(bytes);
+        let stored = bytes.to_vec();
+        self.used_bytes = self.used_bytes.saturating_add(stored.len());
+        self.entries.push_back(SpillEntry {
+            id,
+            bytes: stored,
+            line_starts,
+        });
+        Ok(ArenaHandle(id))
+    }
+
+    /// Extracts 1-based inclusive line range `[start_line, end_line]` without byte cap (`O(log N + B_slice)`).
+    #[must_use]
+    pub fn slice_lines(
+        &self,
+        handle: ArenaHandle,
+        start_line: usize,
+        end_line: usize,
+    ) -> Option<SpillLineSlice> {
+        self.slice_lines_bounded(handle, start_line, end_line, usize::MAX)
+    }
+
+    /// Extracts 1-based inclusive line range `[start_line, end_line]` capped at `max_bytes` (`O(log N + B_slice)`).
+    #[must_use]
+    pub fn slice_lines_bounded(
+        &self,
+        handle: ArenaHandle,
+        start_line: usize,
+        end_line: usize,
+        max_bytes: usize,
+    ) -> Option<SpillLineSlice> {
+        let entry = self.find_entry(handle)?;
+        let total_lines = entry.line_starts.len();
+        let total_bytes = entry.bytes.len();
+        if total_lines == 0 {
+            return Some(SpillLineSlice {
+                handle,
+                start_line: 1,
+                end_line: 0,
+                total_lines: 0,
+                total_bytes,
+                truncated: false,
+                content: String::new(),
+            });
+        }
+
+        let clamped_start = start_line.max(1).min(total_lines);
+        let clamped_end = end_line.max(clamped_start).min(total_lines);
+        let mut rendered = String::new();
+        let mut truncated = end_line > total_lines;
+        let mut last_rendered = clamped_start.saturating_sub(1);
+
+        for line_no in clamped_start..=clamped_end {
+            let start_off = entry.line_starts[line_no - 1];
+            let next_off = if line_no < total_lines {
+                entry.line_starts[line_no]
+            } else {
+                total_bytes
+            };
+            let raw_line = &entry.bytes[start_off..next_off];
+            let trimmed = strip_line_ending(raw_line);
+            let line_str = String::from_utf8_lossy(trimmed);
+            let formatted = format!("{line_no}: {line_str}\n");
+            if rendered.len().saturating_add(formatted.len()) > max_bytes {
+                truncated = true;
+                break;
+            }
+            rendered.push_str(&formatted);
+            last_rendered = line_no;
+        }
+
+        Some(SpillLineSlice {
+            handle,
+            start_line: clamped_start,
+            end_line: last_rendered,
+            total_lines,
+            total_bytes,
+            truncated,
+            content: rendered,
+        })
+    }
+
+    fn find_entry(&self, handle: ArenaHandle) -> Option<&SpillEntry> {
+        let idx = self
+            .entries
+            .binary_search_by_key(&handle.0, |entry| entry.id)
+            .ok()?;
+        self.entries.get(idx)
+    }
+}
+
+impl Drop for SessionSpillStore {
+    fn drop(&mut self) {
+        if self.scrub_on_evict {
+            for entry in &mut self.entries {
+                entry.scrub();
+            }
+        }
+    }
+}
+
+impl fmt::Debug for SessionSpillStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSpillStore")
+            .field("quota_bytes", &self.quota_bytes)
+            .field("used_bytes", &self.used_bytes)
+            .field("entries", &self.entries.len())
+            .field("next_id", &self.next_id)
+            .field("evicted_count", &self.evicted_count)
+            .finish()
+    }
+}
+
+fn strip_line_ending(mut line: &[u8]) -> &[u8] {
+    if let Some(rest) = line.strip_suffix(b"\n") {
+        line = rest;
+    }
+    if let Some(rest) = line.strip_suffix(b"\r") {
+        line = rest;
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -368,7 +684,7 @@ mod tests {
         TurnStatus, WorkItemId, WorkerId,
     };
 
-    use super::{ArenaError, StepArena};
+    use super::{ArenaError, ArenaHandle, SessionSpillStore, StepArena};
 
     fn push_event(
         ledger: &mut SessionLedger,
@@ -686,5 +1002,72 @@ mod tests {
             arena.deallocate(leaked.cast(), layout);
         }
         arena.reset().unwrap();
+    }
+
+    #[test]
+    fn session_spill_store_survives_step_arena_resets_and_evicts_deterministically() {
+        assert_eq!(
+            SessionSpillStore::new(0).unwrap_err(),
+            ArenaError::ZeroQuota
+        );
+
+        let mut arena = StepArena::new(4096, true).unwrap();
+        let mut spill = SessionSpillStore::new(32).unwrap();
+        assert!(spill.is_empty());
+        assert_eq!(spill.len(), 0);
+
+        let h1 = spill.put(b"alpha\nbeta\ngamma\n").unwrap(); // 17 bytes
+        assert_eq!(h1, ArenaHandle(1));
+        assert_eq!(ArenaHandle::from_locator(&h1.to_locator()), Some(h1));
+        assert_eq!(spill.len(), 1);
+        assert_eq!(spill.used_bytes(), 17);
+        assert_eq!(spill.entry_len(h1), Some(17));
+
+        // Resetting StepArena across turns must leave SessionSpillStore intact.
+        {
+            let mut tmp: alloc::vec::Vec<u8, &StepArena> = alloc::vec::Vec::new_in(&arena);
+            tmp.extend_from_slice(b"ephemeral");
+        }
+        arena.reset().unwrap();
+        assert_eq!(spill.get(h1), Some(b"alpha\nbeta\ngamma\n".as_slice()));
+
+        let slice = spill.slice_lines(h1, 2, 3).unwrap();
+        assert_eq!(slice.total_lines, 3);
+        assert_eq!(slice.start_line, 2);
+        assert_eq!(slice.end_line, 3);
+        assert!(!slice.truncated);
+        assert_eq!(slice.content, "2: beta\n3: gamma\n");
+
+        let bounded = spill.slice_lines_bounded(h1, 1, 3, 10).unwrap();
+        assert!(bounded.truncated);
+        assert_eq!(bounded.end_line, 1);
+        assert_eq!(bounded.content, "1: alpha\n");
+
+        // Inserting 20 bytes exceeds 32-byte quota (17 + 20 = 37 > 32), so h1 evicts deterministically.
+        let h2 = spill.put(b"01234567890123456789").unwrap();
+        assert_eq!(h2, ArenaHandle(2));
+        assert_eq!(spill.len(), 1);
+        assert_eq!(spill.used_bytes(), 20);
+        assert_eq!(spill.evicted_count(), 1);
+        assert!(spill.get(h1).is_none());
+        assert_eq!(spill.slice_lines(h1, 1, 1), None);
+        assert_eq!(spill.get(h2), Some(b"01234567890123456789".as_slice()));
+
+        let too_big = [b'x'; 33];
+        assert_eq!(
+            spill.put(&too_big).unwrap_err(),
+            ArenaError::SpillEntryExceedsQuota {
+                entry_bytes: 33,
+                quota_bytes: 32,
+            }
+        );
+        // Failed put must not evict existing entries.
+        assert_eq!(spill.len(), 1);
+        assert_eq!(spill.get(h2), Some(b"01234567890123456789".as_slice()));
+
+        let empty_handle = spill.put(b"").unwrap();
+        let empty_slice = spill.slice_lines(empty_handle, 1, 10).unwrap();
+        assert_eq!(empty_slice.total_lines, 0);
+        assert_eq!(empty_slice.content, "");
     }
 }

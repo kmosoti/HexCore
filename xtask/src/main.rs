@@ -9,12 +9,14 @@
 //! - `cargo xtask preflight-tag <tag>`: Validate SemVer release tag channel (`alpha`/`beta`/`rc`/`stable`) and version parity.
 //! - `cargo xtask package <tag> [--out <dir>]`: Build stripped release binary, scan for host-path leaks, emit `SHA256SUMS` and `RELEASE-MANIFEST.json`.
 //! - `cargo xtask bench [iters]`: Run release-profile offline 7-scenario state-machine profiler & benchmark (`$0` spend).
+//! - `cargo xtask eval <suite|soak|verify-cohort>`: Run evaluation suites, 50-task A/B soak harness, and verification cohort sweeps.
 //!
 //! Time complexity: O(F + B + C_ws), where F is repository files scanned,
 //! B is bytes read across docs/SVGs/metadata, and C_ws is workspace compilation/test cost.
 //! Space complexity: O(D + V + E + B_meta), where D is directory depth and V, E are workspace crates/edges.
 
 mod arch;
+mod eval;
 mod release;
 
 use std::env;
@@ -65,6 +67,8 @@ const REQUIRED_DOCS: &[&str] = &[
     "docs/research/00-rust-native-agentic-harness-synthesis.md",
     "docs/architecture/01-sans-io-hexagonal-architecture.md",
     "docs/architecture/02-delivery-sequence.md",
+    "docs/architecture/03-model-dialect-and-single-brain-execution.md",
+    "docs/architecture/diagrams.md",
 ];
 
 fn main() -> ExitCode {
@@ -76,9 +80,10 @@ fn main() -> ExitCode {
         Some("preflight-tag") => run_preflight_tag_cmd(&mut args),
         Some("package") => run_package_cmd(&mut args),
         Some("bench") => run_bench_cmd(&mut args),
+        Some("eval") => run_eval_cmd(&mut args),
         other => {
             eprintln!(
-                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, bench, preflight-tag, package"
+                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, bench, eval, preflight-tag, package"
             );
             return ExitCode::FAILURE;
         }
@@ -135,6 +140,11 @@ fn run_package_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String
     release::package_release(&root, &tag, &out_dir)
 }
 
+fn run_eval_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let root = repo_root()?;
+    eval::run_eval_cmd(&root, args)
+}
+
 fn run_bench_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     let iters = match args.next() {
         Some(raw) => {
@@ -156,10 +166,11 @@ fn run_bench_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> 
             "run",
             "--release",
             "--locked",
-            "-p",
-            "hexcore-cli",
+            "--package",
+            "xtask",
             "--",
-            "experiment",
+            "eval",
+            "suite",
             "--llm-fake",
             "--bench-iters",
             &iters_str,
@@ -368,11 +379,15 @@ fn run_governance(root: &Path) -> Result<Vec<CheckResult>, String> {
         scope: format!("{} documents present and non-empty", REQUIRED_DOCS.len()),
     });
 
-    let svg_count = check_svgs(&root.join("assets/logo"))?;
+    let logo_count = check_svgs(&root.join("assets/logo"))?;
+    let diagram_count = check_svgs(&root.join("assets/diagrams"))?;
     results.push(CheckResult {
         name: "svg_assets",
         status: Status::Passed,
-        scope: format!("{svg_count} SVG assets verified"),
+        scope: format!(
+            "{} SVG assets verified ({logo_count} logo, {diagram_count} diagrams)",
+            logo_count + diagram_count
+        ),
     });
 
     Ok(results)

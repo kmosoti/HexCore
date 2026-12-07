@@ -8,6 +8,14 @@ publish = false
 
 [dependencies]
 hexcore-kernel.workspace = true
+hexcore-ports.workspace = true
+hexcore-runtime.workspace = true
+llm-fake.workspace = true
+llm-openai-compat.workspace = true
+telemetry-fabrico11y.workspace = true
+hexcore-verification = { path = "../adapters/verification" }
+hexcore-sandbox.workspace = true
+hexcore-workspace.workspace = true
 
 [lints]
 workspace = true

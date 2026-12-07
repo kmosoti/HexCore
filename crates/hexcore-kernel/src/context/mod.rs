@@ -17,14 +17,15 @@ use core::alloc::Allocator;
 use crate::ledger::{SessionEvent, SessionLedger, StepId, ToolCallId, TurnId, TurnStatus};
 
 pub use dialect::{
-    ConvergencePolicy, ModelDialect, ReasoningWireMode, ToolCallPrior, VendorTuningClass,
+    CapabilityMask, ConvergencePolicy, ModelDescriptor, ModelDialect, ReasoningWireMode,
+    ServingCustody, ToolCallPrior, WeightFidelity,
 };
 pub use meter::{
     AtomicTokenMeter, CompactionNode, HardClampOutcome, RolloverSeed, TokenBudgetConfig,
     TokenMeterState, WatermarkDecision, commit_compaction, evaluate_watermark, resolve_hard_clamp,
 };
 pub use reasoning::{
-    PortableThinking, ProjectedReasoning, ProviderFamily, normalize_inline_think_tags,
+    PortableThinking, ProjectedReasoning, SignatureDomain, normalize_inline_think_tags,
     project_reasoning,
 };
 pub use zones::{
@@ -39,8 +40,8 @@ pub use zones::{
 /// Projection parameters controlling Dual-Horizon Reasoning Hygiene and inline tool caps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProjectionConfig {
-    pub target_family: ProviderFamily,
-    pub origin_family: ProviderFamily,
+    pub target_domain: SignatureDomain,
+    pub origin_domain: SignatureDomain,
     pub require_intra_turn_reasoning: bool,
     pub fold_sealed_reasoning: bool,
     pub inline_tool_token_cap: u32,
@@ -50,8 +51,8 @@ pub struct ProjectionConfig {
 impl Default for ProjectionConfig {
     fn default() -> Self {
         Self {
-            target_family: ProviderFamily::OpenAiCompatible,
-            origin_family: ProviderFamily::OpenAiCompatible,
+            target_domain: SignatureDomain::None,
+            origin_domain: SignatureDomain::None,
             require_intra_turn_reasoning: true,
             fold_sealed_reasoning: true,
             inline_tool_token_cap: DEFAULT_INLINE_TOOL_TOKEN_CAP,
@@ -178,7 +179,7 @@ pub fn project_context_in<A: Allocator>(
             } => {
                 let step_id = rec.step_id.unwrap_or(StepId(0));
                 let portable = reasoning_content.as_ref().map(|raw| PortableThinking {
-                    origin_family: cfg.origin_family,
+                    origin_domain: cfg.origin_domain,
                     text: raw.clone(),
                     opaque_signature: None,
                     redacted: false,
@@ -187,7 +188,7 @@ pub fn project_context_in<A: Allocator>(
                     portable.as_ref(),
                     is_open_turn,
                     cfg.fold_sealed_reasoning,
-                    cfg.target_family,
+                    cfg.target_domain,
                     cfg.require_intra_turn_reasoning,
                     rec_turn_id,
                     step_id,
@@ -683,25 +684,25 @@ mod tests {
     }
 
     #[test]
-    fn dual_horizon_reasoning_and_cross_provider_switching() {
+    fn dual_horizon_reasoning_and_cross_domain_switching() {
         let thinking = PortableThinking {
-            origin_family: ProviderFamily::Anthropic,
+            origin_domain: SignatureDomain::AnthropicSigned,
             text: "step-by-step check".into(),
             opaque_signature: Some("sig_abc123".into()),
             redacted: false,
         };
 
-        // Same provider open turn: verbatim + signature preserved.
+        // Same signature domain open turn: verbatim + signature preserved.
         let same = project_reasoning(
             Some(&thinking),
             true,
             true,
-            ProviderFamily::Anthropic,
+            SignatureDomain::AnthropicSigned,
             true,
             TurnId(1),
             StepId(1),
         )
-        .expect("same provider");
+        .expect("same domain");
         assert_eq!(
             same,
             ProjectedReasoning::Verbatim {
@@ -710,17 +711,17 @@ mod tests {
             }
         );
 
-        // Cross-provider open turn: signature stripped, portable tags applied.
+        // Cross-domain open turn: signature stripped, portable tags applied.
         let switched = project_reasoning(
             Some(&thinking),
             true,
             true,
-            ProviderFamily::OpenAiCompatible,
+            SignatureDomain::None,
             true,
             TurnId(1),
             StepId(1),
         )
-        .expect("cross provider");
+        .expect("cross domain");
         assert_eq!(
             switched,
             ProjectedReasoning::Verbatim {
@@ -734,7 +735,7 @@ mod tests {
             Some(&thinking),
             false,
             true,
-            ProviderFamily::Anthropic,
+            SignatureDomain::AnthropicSigned,
             true,
             TurnId(1),
             StepId(1),
@@ -752,7 +753,7 @@ mod tests {
             Some(&thinking),
             false,
             false,
-            ProviderFamily::Anthropic,
+            SignatureDomain::AnthropicSigned,
             true,
             TurnId(1),
             StepId(1),
@@ -766,7 +767,7 @@ mod tests {
                 None,
                 true,
                 true,
-                ProviderFamily::OpenAiCompatible,
+                SignatureDomain::None,
                 true,
                 TurnId(1),
                 StepId(2),
@@ -780,7 +781,7 @@ mod tests {
         // Inline `<think>` normalization.
         let (parsed, visible) = normalize_inline_think_tags(
             "<think>check bounds</think>\nResult is 42.",
-            ProviderFamily::LocalGguf,
+            SignatureDomain::None,
         );
         assert_eq!(parsed.expect("thinking").text, "check bounds");
         assert_eq!(visible, "Result is 42.");

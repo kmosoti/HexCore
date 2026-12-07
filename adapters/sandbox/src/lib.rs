@@ -17,6 +17,9 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod confined_fs;
+pub use confined_fs::LinuxConfinedFs;
+
 use hexcore_kernel::lease::ActiveLeaseProof;
 use hexcore_ports::containment::{
     ConfinedCommand, ConfinedOutput, ConfinementAttestation, OsSandboxPort, RuntimeGatedProof,

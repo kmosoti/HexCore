@@ -11,6 +11,11 @@ hexcore-arena.workspace = true
 hexcore-kernel.workspace = true
 hexcore-ports.workspace = true
 hexcore-sandbox.workspace = true
+hexcore-workspace.workspace = true
+llm-openai-compat.workspace = true
+
+[dev-dependencies]
+llm-fake.workspace = true
 
 [lints]
 workspace = true

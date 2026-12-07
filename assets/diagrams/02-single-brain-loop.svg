@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 300" role="img" aria-label="HexCore Single-Brain Execution Loop">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 310" role="img" aria-label="HexCore Single-Brain Execution Loop">
   <style>
     :root {
       --bg: #ffffff;
@@ -32,51 +32,51 @@
 
   <!-- Horizontal Flow -->
   <g fill="none" stroke="var(--muted)" stroke-width="1.5" opacity="0.65" marker-end="url(#arrow)">
-    <line x1="150" y1="85" x2="178" y2="85" />
-    <line x1="310" y1="85" x2="338" y2="85" />
-    <line x1="470" y1="85" x2="498" y2="85" />
-    <line x1="630" y1="85" x2="658" y2="85" />
+    <line x1="178" y1="86" x2="196" y2="86" />
+    <line x1="352" y1="86" x2="370" y2="86" />
+    <line x1="526" y1="86" x2="544" y2="86" />
+    <line x1="700" y1="86" x2="718" y2="86" />
   </g>
 
   <!-- Return Loop -->
-  <path d="M 730 120 L 730 170 Q 730 184 716 184 L 100 184 Q 86 184 86 170 L 86 124" fill="none" stroke="var(--muted)" stroke-width="1.5" opacity="0.6" marker-end="url(#arrow)" />
-  <rect x="318" y="172" width="184" height="24" rx="12" fill="var(--bg)" />
-  <text x="410" y="188" text-anchor="middle" font-size="12" fill="var(--muted)">Append tool result &amp; next turn</text>
+  <path d="M 798 122 L 798 174 Q 798 188 784 188 L 116 188 Q 102 188 102 174 L 102 126" fill="none" stroke="var(--muted)" stroke-width="1.5" opacity="0.6" marker-end="url(#arrow)" />
+  <rect x="348" y="176" width="204" height="24" rx="12" fill="var(--bg)" />
+  <text x="450" y="192" text-anchor="middle" font-size="12" fill="var(--muted)">Seal receipt &amp; next turn</text>
 
   <!-- Telemetry Branch -->
-  <line x1="410" y1="196" x2="410" y2="224" stroke="var(--muted)" stroke-width="1.5" opacity="0.55" marker-end="url(#arrow)" />
+  <line x1="450" y1="200" x2="450" y2="228" stroke="var(--muted)" stroke-width="1.5" opacity="0.55" marker-end="url(#arrow)" />
 
   <!-- 5 Execution Stages -->
   <g>
-    <rect x="20" y="50" width="130" height="70" rx="12" fill="var(--card)" stroke="var(--ok)" stroke-width="1.8" />
-    <circle cx="38" cy="72" r="4.5" fill="var(--ok)" />
-    <text x="50" y="76" font-size="13" font-weight="600" fill="var(--fg)">Ledger</text>
-    <text x="36" y="100" font-size="12" fill="var(--muted)">Single source</text>
+    <rect x="26" y="50" width="152" height="72" rx="12" fill="var(--card)" stroke="var(--ok)" stroke-width="1.8" />
+    <circle cx="44" cy="73" r="4.5" fill="var(--ok)" />
+    <text x="56" y="77" font-size="13" font-weight="600" fill="var(--fg)">Session Driver</text>
+    <text x="42" y="102" font-size="12" fill="var(--muted)">Single ledger</text>
 
-    <rect x="180" y="50" width="130" height="70" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
-    <circle cx="198" cy="72" r="4.5" fill="var(--ok)" />
-    <text x="210" y="76" font-size="13" font-weight="600" fill="var(--fg)">Context</text>
-    <text x="196" y="100" font-size="12" fill="var(--muted)">StepArena + Zones</text>
+    <rect x="200" y="50" width="152" height="72" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="218" cy="73" r="4.5" fill="var(--ok)" />
+    <text x="230" y="77" font-size="13" font-weight="600" fill="var(--fg)">Context</text>
+    <text x="216" y="102" font-size="12" fill="var(--muted)">Arena + Spill</text>
 
-    <rect x="340" y="50" width="130" height="70" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
-    <circle cx="358" cy="72" r="4.5" fill="var(--ok)" />
-    <text x="370" y="76" font-size="13" font-weight="600" fill="var(--fg)">LLM Stream</text>
-    <text x="356" y="100" font-size="12" fill="var(--muted)">L7 TLS + SSE</text>
+    <rect x="374" y="50" width="152" height="72" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="392" cy="73" r="4.5" fill="var(--ok)" />
+    <text x="404" y="77" font-size="13" font-weight="600" fill="var(--fg)">Model Router</text>
+    <text x="390" y="102" font-size="12" fill="var(--muted)">5 model ports</text>
 
-    <rect x="500" y="50" width="130" height="70" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
-    <circle cx="518" cy="72" r="4.5" fill="var(--ok)" />
-    <text x="530" y="76" font-size="13" font-weight="600" fill="var(--fg)">Policy Gate</text>
-    <text x="516" y="100" font-size="12" fill="var(--muted)">Deny / Allow</text>
+    <rect x="548" y="50" width="152" height="72" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="566" cy="73" r="4.5" fill="var(--ok)" />
+    <text x="578" y="77" font-size="13" font-weight="600" fill="var(--fg)">Policy Gate</text>
+    <text x="564" y="102" font-size="12" fill="var(--muted)">Runtime proof</text>
 
-    <rect x="660" y="50" width="140" height="70" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
-    <circle cx="678" cy="72" r="4.5" fill="var(--ok)" />
-    <text x="690" y="76" font-size="13" font-weight="600" fill="var(--fg)">Tool Exec</text>
-    <text x="676" y="100" font-size="12" fill="var(--muted)">openat2 + bwrap</text>
+    <rect x="722" y="50" width="152" height="72" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+    <circle cx="740" cy="73" r="4.5" fill="var(--ok)" />
+    <text x="752" y="77" font-size="13" font-weight="600" fill="var(--fg)">Workspace</text>
+    <text x="738" y="102" font-size="12" fill="var(--muted)">openat2 + bwrap</text>
   </g>
 
   <!-- Telemetry Custody -->
-  <rect x="240" y="228" width="340" height="52" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
-  <circle cx="262" cy="254" r="5" fill="var(--ok)" />
-  <text x="278" y="250" font-size="14" font-weight="600" fill="var(--fg)">FabricO11y Telemetry</text>
-  <text x="278" y="268" font-size="12" fill="var(--muted)">Conserved tokens · Turn latency · Custody log</text>
+  <rect x="265" y="232" width="370" height="54" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+  <circle cx="287" cy="259" r="5" fill="var(--ok)" />
+  <text x="303" y="255" font-size="14" font-weight="600" fill="var(--fg)">FabricO11y Telemetry</text>
+  <text x="303" y="273" font-size="12" fill="var(--muted)">Stochastic receipts · Token custody</text>
 </svg>

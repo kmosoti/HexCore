@@ -1,13 +1,12 @@
-//! Exhaustive 7-scenario state-machine experimentation & profiling harness
-//! driving the real `hexcore-kernel` 9-phase [`step`] loop, [`hexcore_kernel::ledger::SessionLedger`],
-//! [`PolicyGate`], and any [`ModelStreamPort`] (offline `llm-fake` or live
-//! Fireworks/local endpoints).
+//! Relocated 7-scenario state-machine suite and release-mode kernel benchmark (`cargo xtask eval suite`).
 //!
-//! Enforces a fail-closed USD budget ceiling (`limit_nusd`) before every model
-//! dispatch so live experiments never exceed authorized spend.
+//! Drives the real `hexcore-kernel` 9-phase [`step`] loop, `SessionLedger`,
+//! [`PolicyGate`], and any [`DeliberativeStreamPort`] (offline `llm-fake` or
+//! live OpenAI-compatible endpoints) while enforcing a fail-closed USD budget
+//! ceiling before every dispatch.
 //!
-//! Time complexity: O(T * (H + B_sse)) across T experiment turns.
-//! Space complexity: O(L + B_prompt) for ledger records and prompt buffers.
+//! Time complexity: `O(T * (H + B_sse))` across `T` experiment turns.
+//! Space complexity: `O(L + B_prompt)` for ledger records and prompt buffers.
 
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -24,15 +23,26 @@ use hexcore_ports::containment::{
     EvaluatorTier, GateDecision, InterventionVerdict as PortVerdict, PolicyEvaluator, PolicyGate,
     ResolvedArgs,
 };
-use hexcore_ports::model::{ModelStreamDelta, ModelStreamPort, StopReason, StratifiedPrompt};
+use hexcore_ports::model::{
+    DeliberativeStreamPort, ModelStreamDelta, SamplingPolicy, StopReason, StratifiedPrompt,
+    ToolGrammarMode,
+};
+use hexcore_runtime::{PricingSchedule, config, credentials};
+use llm_fake::{FakeLlmAdapter, FakeTurnScript};
+use llm_openai_compat::{
+    OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier, SpotFallback,
+};
 
 /// Five-state epistemic outcome for each experiment scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScenarioStatus {
     Passed,
     Failed,
+    #[allow(dead_code)]
     NotRun,
+    #[allow(dead_code)]
     Skipped,
+    #[allow(dead_code)]
     Inconclusive,
 }
 
@@ -46,41 +56,6 @@ impl ScenarioStatus {
             Self::Skipped => "skipped",
             Self::Inconclusive => "inconclusive",
         }
-    }
-}
-
-/// Token pricing schedule in nano-USD per token (1 USD / 1M tokens = 1,000 nUSD/token).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PricingSchedule {
-    pub input_nusd_per_token: u64,
-    pub cached_input_nusd_per_token: u64,
-    pub output_nusd_per_token: u64,
-}
-
-impl PricingSchedule {
-    /// NVIDIA Nemotron 3.5 Lightning 30B A3B on Fireworks (`$0.05` in / `$0.01` cached / `$0.20` out per 1M).
-    #[must_use]
-    pub const fn nemotron_3_5_lightning() -> Self {
-        Self {
-            input_nusd_per_token: 50,
-            cached_input_nusd_per_token: 10,
-            output_nusd_per_token: 200,
-        }
-    }
-
-    /// Computes exact nano-USD cost for a token usage telemetry record.
-    #[must_use]
-    pub const fn cost_nusd(
-        self,
-        input_tokens: u64,
-        cached_input_tokens: u64,
-        output_tokens: u64,
-    ) -> u64 {
-        let uncached = input_tokens.saturating_sub(cached_input_tokens);
-        uncached
-            .saturating_mul(self.input_nusd_per_token)
-            .saturating_add(cached_input_tokens.saturating_mul(self.cached_input_nusd_per_token))
-            .saturating_add(output_tokens.saturating_mul(self.output_nusd_per_token))
     }
 }
 
@@ -208,7 +183,7 @@ impl ExperimentReport {
 
     #[must_use]
     pub fn render_text(&self) -> String {
-        let mut out = String::from("=== HexCore State-Machine Experiment & Profile Receipt ===\n");
+        let mut out = String::from("=== HexCore State-Machine Eval Suite Receipt ===\n");
         for s in &self.scenarios {
             let _ = writeln!(
                 out,
@@ -265,7 +240,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 /// Executes one full 9-phase kernel `Step` (`Phase1` -> `Phase9`) backed by `port`.
 #[allow(clippy::too_many_arguments)]
-fn execute_kernel_turn<P: ModelStreamPort>(
+fn execute_kernel_turn<P: DeliberativeStreamPort>(
     state: &mut CoreState,
     port: &mut P,
     budget: &mut ExperimentBudget,
@@ -326,7 +301,11 @@ where
 
     let t0 = Instant::now();
     let stream = port
-        .stream(&prompt)
+        .stream_turn(
+            &prompt,
+            ToolGrammarMode::Auto,
+            SamplingPolicy::deterministic(),
+        )
         .map_err(|e| format!("Phase 5 stream start failed: {e:?}"))?;
 
     let mut visible = String::new();
@@ -375,6 +354,15 @@ where
                 cached_tokens = cached;
                 output_tokens = out;
                 reasoning_tokens = reas;
+            }
+            ModelStreamDelta::TurnSealed(receipt) => {
+                stop_reason = receipt.output;
+                if receipt.usage.billed_input > 0 || receipt.usage.billed_output > 0 {
+                    input_tokens = receipt.usage.billed_input;
+                    cached_tokens = receipt.usage.cached_read;
+                    output_tokens = receipt.usage.billed_output;
+                    reasoning_tokens = receipt.usage.reasoning_tokens;
+                }
             }
             ModelStreamDelta::Terminal(reason) => {
                 stop_reason = reason;
@@ -448,7 +436,7 @@ fn timed_scenario(id: &'static str, f: impl FnOnce() -> Result<String, String>) 
 }
 
 /// Runs the exhaustive 7-scenario HexCore state-machine experiment suite.
-pub fn run_state_machine_experiment<P: ModelStreamPort>(
+pub fn run_state_machine_experiment<P: DeliberativeStreamPort>(
     port: &mut P,
     mut budget: ExperimentBudget,
 ) -> ExperimentReport
@@ -930,7 +918,6 @@ fn run_s7_hard_clamp_guard(budget: &ExperimentBudget) -> Result<String, String> 
         ));
     }
 
-    // Verify fail-closed USD budget guard rejects dispatch once ceiling is hit.
     let mut exhausted = ExperimentBudget::with_usd_limit(0.000_001, budget.pricing);
     exhausted.record_usage(50_000, 0, 10_000, 0, 100);
     if exhausted.check_can_dispatch().is_ok() {
@@ -946,13 +933,167 @@ fn run_s7_hard_clamp_guard(budget: &ExperimentBudget) -> Result<String, String> 
     ))
 }
 
+/// CLI entrypoint for `cargo xtask eval suite`.
+pub fn run_suite_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut llm_fake = false;
+    let mut provider = None;
+    let mut base_url = None;
+    let mut model = None;
+    let mut service_tier = None;
+    let mut spot_fallback = None;
+    let mut max_retries = None;
+    let mut budget_usd = 1.00_f64;
+    let mut bench_iters = 1_u32;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--llm-fake" => llm_fake = true,
+            "--provider" => {
+                let raw = args
+                    .next()
+                    .ok_or("--provider requires `fireworks` or `local`")?;
+                provider = Some(ProviderPreset::parse(&raw)?);
+            }
+            "--base-url" => {
+                base_url = Some(args.next().ok_or("--base-url requires a URL")?);
+            }
+            "--model" => {
+                model = Some(args.next().ok_or("--model requires a model identifier")?);
+            }
+            "--service-tier" => {
+                let raw = args
+                    .next()
+                    .ok_or("--service-tier requires `standard`, `spot`, or `priority`")?;
+                service_tier = Some(ServiceTier::parse(&raw)?);
+            }
+            "--spot-fallback" => {
+                let raw = args
+                    .next()
+                    .ok_or("--spot-fallback requires `none` or `standard`")?;
+                spot_fallback = Some(SpotFallback::parse(&raw)?);
+            }
+            "--max-retries" => {
+                let raw = args.next().ok_or("--max-retries requires an integer")?;
+                max_retries = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --max-retries `{raw}`"))?,
+                );
+            }
+            "--budget-usd" => {
+                let raw = args.next().ok_or("--budget-usd requires a dollar amount")?;
+                let parsed = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --budget-usd `{raw}`"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(String::from(
+                        "--budget-usd must be a positive finite number",
+                    ));
+                }
+                budget_usd = parsed;
+            }
+            "--bench-iters" => {
+                let raw = args
+                    .next()
+                    .ok_or("--bench-iters requires a positive integer")?;
+                bench_iters = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --bench-iters `{raw}`"))?;
+                if bench_iters == 0 {
+                    return Err(String::from("--bench-iters must be >= 1"));
+                }
+            }
+            other => return Err(format!("unknown argument for `eval suite`: `{other}`")),
+        }
+    }
+
+    if llm_fake {
+        let mut total_us = 0u128;
+        let mut last_report = None;
+        for _ in 0..bench_iters {
+            let mut fake = FakeLlmAdapter::new(16);
+            fake.push_script(FakeTurnScript::text("READY"));
+            fake.push_script(FakeTurnScript::text("CONFIRMED"));
+            fake.push_script(FakeTurnScript {
+                reasoning: Some(String::from("17 * 20 = 340; 17 * 3 = 51; 340 + 51 = 391")),
+                visible: Some(String::from("17 * 23 = 391.")),
+                tool_calls: Vec::new(),
+                pressure_tokens_override: None,
+                stop_reason: StopReason::EndTurn,
+                fault: None,
+            });
+            let budget = ExperimentBudget::with_usd_limit(
+                budget_usd,
+                PricingSchedule::nemotron_3_5_lightning(),
+            );
+            let report = run_state_machine_experiment(&mut fake, budget);
+            total_us = total_us.saturating_add(report.total_elapsed_us);
+            if !report.all_passed() {
+                print!("{}", report.render_text());
+                return Err(String::from("eval suite scenario failed"));
+            }
+            last_report = Some(report);
+        }
+        if let Some(report) = last_report {
+            print!("{}", report.render_text());
+            if bench_iters > 1 {
+                let avg_us = total_us as f64 / f64::from(bench_iters);
+                let suites_per_sec = 1_000_000.0 / avg_us.max(1.0);
+                println!(
+                    "--- Offline Kernel Benchmark ({bench_iters} iters, $0 spend) ---\n  avg_suite={avg_us:.2}us ({suites_per_sec:.1} full 7-scenario suites/sec)"
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let saved = config::default_config_path()
+        .and_then(|p| config::load_config(&p))
+        .unwrap_or_default();
+    let preset = provider
+        .or(saved.provider)
+        .unwrap_or(ProviderPreset::Fireworks);
+    let api_key = credentials::resolve_api_key_noninteractive(preset)?;
+    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+    if let Some(url) = base_url.or(saved.base_url) {
+        cfg.base_url = url;
+    }
+    if let Some(m) = model.or(saved.model) {
+        cfg.model = m;
+    }
+    cfg.service_tier = service_tier
+        .or(saved.service_tier)
+        .unwrap_or(ServiceTier::Standard);
+    cfg.retry_policy = RetryPolicy {
+        max_capacity_retries: max_retries.or(saved.max_retries).unwrap_or(3),
+        spot_fallback: spot_fallback
+            .or(saved.spot_fallback)
+            .unwrap_or(SpotFallback::None),
+        ..RetryPolicy::default()
+    };
+
+    let mut adapter =
+        OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
+    let budget =
+        ExperimentBudget::with_usd_limit(budget_usd, PricingSchedule::nemotron_3_5_lightning());
+    let report = run_state_machine_experiment(&mut adapter, budget);
+    print!("{}", report.render_text());
+    if report.all_passed() {
+        Ok(())
+    } else {
+        Err(String::from("eval suite scenario failed"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use hexcore_ports::model::{ModelStreamDelta, ModelStreamError, ModelStreamPort, StopReason};
-
     use super::*;
+    use hexcore_ports::model::{
+        CapabilityMask, DispatchTiming, ModelDescriptor, ModelDialect, ServingCustody,
+        StochasticModelPort, StochasticReceipt, TokenBreakdown, WeightFidelity,
+    };
 
     struct ScriptedPort {
+        descriptor: ModelDescriptor,
         responses: std::collections::VecDeque<Vec<ModelStreamDelta>>,
         committed_z1: Option<Vec<u8>>,
         committed_z2: Vec<u8>,
@@ -961,6 +1102,15 @@ mod tests {
     impl ScriptedPort {
         fn new(responses: Vec<Vec<ModelStreamDelta>>) -> Self {
             Self {
+                descriptor: ModelDescriptor {
+                    custody: ServingCustody::PinnedEngine {
+                        non_folding_template: false,
+                    },
+                    fidelity: WeightFidelity::ReferencePrecision,
+                    capabilities: CapabilityMask::ALL_LANGUAGE,
+                    supports_logit_tool_subset: false,
+                    dialect: ModelDialect::generic(),
+                },
                 responses: responses.into(),
                 committed_z1: None,
                 committed_z2: Vec::new(),
@@ -968,14 +1118,29 @@ mod tests {
         }
     }
 
-    impl ModelStreamPort for ScriptedPort {
-        type Err = ModelStreamError;
-        type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelStreamError>>;
+    impl StochasticModelPort for ScriptedPort {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.descriptor
+        }
 
-        fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
+        fn model_fingerprint(&self) -> &str {
+            "scripted-test"
+        }
+    }
+
+    impl DeliberativeStreamPort for ScriptedPort {
+        type Err = hexcore_ports::model::ModelPortError;
+        type Stream = std::vec::IntoIter<Result<ModelStreamDelta, Self::Err>>;
+
+        fn stream_turn(
+            &mut self,
+            prompt: &StratifiedPrompt,
+            _tool_grammar: ToolGrammarMode<'_>,
+            _sampling: SamplingPolicy,
+        ) -> Result<Self::Stream, Self::Err> {
             if let Some(prev) = &self.committed_z1 {
                 if *prev != prompt.zone1_immutable_prefix {
-                    return Err(ModelStreamError::PrefixCacheMutationViolation {
+                    return Err(Self::Err::PrefixCacheMutationViolation {
                         zone: "zone1",
                         expected_len: prev.len(),
                         mismatch_offset: 0,
@@ -985,7 +1150,7 @@ mod tests {
                 self.committed_z1 = Some(prompt.zone1_immutable_prefix.clone());
             }
             if !prompt.zone2_event_surface.starts_with(&self.committed_z2) {
-                return Err(ModelStreamError::PrefixCacheMutationViolation {
+                return Err(Self::Err::PrefixCacheMutationViolation {
                     zone: "zone2",
                     expected_len: self.committed_z2.len(),
                     mismatch_offset: 0,
@@ -1003,37 +1168,34 @@ mod tests {
         let mut port = ScriptedPort::new(vec![
             vec![
                 ModelStreamDelta::VisibleTextDelta(String::from("READY")),
-                ModelStreamDelta::UsageTelemetry {
-                    input_tokens: 40,
-                    cached_input_tokens: 0,
-                    output_tokens: 2,
-                    reasoning_tokens: 0,
-                    pressure_tokens: 42,
-                },
-                ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ModelStreamDelta::TurnSealed(StochasticReceipt {
+                    output: StopReason::EndTurn,
+                    usage: TokenBreakdown::from_provider_usage(40, 0, 2, 0),
+                    timing: DispatchTiming::default(),
+                    cache_hit_bytes: 0,
+                    model_fingerprint: Box::from("scripted-test"),
+                }),
             ],
             vec![
                 ModelStreamDelta::VisibleTextDelta(String::from("CONFIRMED")),
-                ModelStreamDelta::UsageTelemetry {
-                    input_tokens: 55,
-                    cached_input_tokens: 38,
-                    output_tokens: 3,
-                    reasoning_tokens: 0,
-                    pressure_tokens: 58,
-                },
-                ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ModelStreamDelta::TurnSealed(StochasticReceipt {
+                    output: StopReason::EndTurn,
+                    usage: TokenBreakdown::from_provider_usage(55, 38, 3, 0),
+                    timing: DispatchTiming::default(),
+                    cache_hit_bytes: 38,
+                    model_fingerprint: Box::from("scripted-test"),
+                }),
             ],
             vec![
                 ModelStreamDelta::ReasoningDelta(String::from("17*20=340, 17*3=51, sum=391")),
                 ModelStreamDelta::VisibleTextDelta(String::from("17 * 23 = 391.")),
-                ModelStreamDelta::UsageTelemetry {
-                    input_tokens: 70,
-                    cached_input_tokens: 50,
-                    output_tokens: 24,
-                    reasoning_tokens: 16,
-                    pressure_tokens: 94,
-                },
-                ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ModelStreamDelta::TurnSealed(StochasticReceipt {
+                    output: StopReason::EndTurn,
+                    usage: TokenBreakdown::from_provider_usage(70, 50, 24, 16),
+                    timing: DispatchTiming::default(),
+                    cache_hit_bytes: 50,
+                    model_fingerprint: Box::from("scripted-test"),
+                }),
             ],
         ]);
         let budget =

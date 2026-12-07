@@ -118,6 +118,9 @@ dependencies = [
  "hexcore-kernel",
  "hexcore-ports",
  "hexcore-sandbox",
+ "hexcore-workspace",
+ "llm-fake",
+ "llm-openai-compat",
 ]
 
 [[package]]
@@ -132,6 +135,14 @@ dependencies = [
 name = "hexcore-verification"
 version = "0.1.0"
 dependencies = [
+ "hexcore-ports",
+]
+
+[[package]]
+name = "hexcore-workspace"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
  "hexcore-ports",
 ]
 
@@ -681,6 +692,14 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "hexcore-kernel",
+ "hexcore-ports",
+ "hexcore-runtime",
+ "hexcore-sandbox",
+ "hexcore-verification",
+ "hexcore-workspace",
+ "llm-fake",
+ "llm-openai-compat",
+ "telemetry-fabrico11y",
 ]
 
 [[package]]
