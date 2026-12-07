@@ -324,10 +324,13 @@ impl PolicyEvaluator for HierarchyPolicyEvaluator {
             }
             if let Some(files) = parsed.field("hunks_by_file").and_then(Json::as_array) {
                 for item in files {
-                    if let Some(rel) = item.field("rel_path").and_then(Json::as_str)
-                        && let Some(v) = self.check_out_of_scope(rel)
-                    {
-                        return v;
+                    if let Some(rel) = item.field("rel_path").and_then(Json::as_str) {
+                        if let Some(v) = self.check_out_of_scope(rel) {
+                            return v;
+                        }
+                        if let Some(v) = self.check_write_allowed(rel) {
+                            return v;
+                        }
                     }
                 }
             }
@@ -516,8 +519,12 @@ where
         }
     }
 
+    let (audited_outputs, audit_err) = match audit_res {
+        Ok(proof) => (vec![proof], None),
+        Err(reason) => (Vec::new(), Some(reason)),
+    };
     let rejection = negative_probe_rejection.or_else(|| {
-        audit_res.err().map(|reason| GateRejection {
+        audit_err.map(|reason| GateRejection {
             stage: GateStage::AntiMockingAuditor,
             reason,
             failing_receipts: vec![receipt.clone()],
@@ -530,6 +537,7 @@ where
         required_checks_passed: spawn_out.exit_code == 0 && anti_mocking_ok && challenger_passed,
         rejection,
         receipts: vec![receipt],
+        audited_outputs,
     };
 
     let mut budget = HalvingBudget::new(1);
@@ -1473,5 +1481,30 @@ mod tests {
         assert!(written.is_file());
         assert_eq!(fs::read_to_string(&written).unwrap(), clamped);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_probe_hunks_enforce_allowed_paths_and_out_of_scope() {
+        let mut eval = HierarchyPolicyEvaluator {
+            out_of_scope_prefixes: vec![String::from("secrets/")],
+            allowed_paths: vec![String::from("src/"), String::from("include/")],
+        };
+        let allowed = eval.evaluate(&ResolvedArgs {
+            tool_name: String::from("verify_probe"),
+            call_id: String::from("vp1"),
+            canonical_json: String::from(
+                "{\"mode\":\"compile\",\"target\":\"src/wal.c\",\"hunks_by_file\":[{\"rel_path\":\"src/wal.c\",\"hunks\":[]}]}",
+            ),
+        });
+        assert!(matches!(allowed, InterventionVerdict::Proceed));
+
+        let outside_allowed = eval.evaluate(&ResolvedArgs {
+            tool_name: String::from("verify_probe"),
+            call_id: String::from("vp2"),
+            canonical_json: String::from(
+                "{\"mode\":\"test\",\"target\":\"tests/wal_test.c\",\"hunks_by_file\":[{\"rel_path\":\"tests/wal_test.c\",\"hunks\":[]}]}",
+            ),
+        });
+        assert!(matches!(outside_allowed, InterventionVerdict::Deny { .. }));
     }
 }

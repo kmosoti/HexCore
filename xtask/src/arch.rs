@@ -36,6 +36,7 @@ struct MemberNode {
     ring: Ring,
     workspace_deps: BTreeSet<String>,
     external_normal_deps: BTreeSet<String>,
+    dev_deps: BTreeSet<String>,
 }
 
 pub(crate) struct TempDirGuard {
@@ -65,10 +66,11 @@ impl Drop for TempDirGuard {
 pub fn run_arch(root: &Path) -> Result<String, String> {
     let members_count = verify_workspace_edges(root)?;
     verify_crate_invariants(root)?;
+    verify_unsafe_allowlist(root)?;
     verify_single_brain_invariants(root)?;
     verify_negative_ambient_fixture(root)?;
     Ok(format!(
-        "5/5 edge rules verified across {members_count} workspace crates; single-brain boundaries and negative ambient-effect fixture verified"
+        "5/5 edge rules verified across {members_count} workspace crates; inner dev-deps, unsafe allowlist, single-brain boundaries, and negative ambient-effect fixture verified"
     ))
 }
 
@@ -110,6 +112,7 @@ fn extract_graph(root: &Path, meta: &Json) -> Result<BTreeMap<String, MemberNode
     let mut id_to_name = BTreeMap::new();
     let mut name_to_manifest = BTreeMap::new();
     let mut non_dev_deps_by_pkg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut dev_deps_by_pkg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for pkg in packages {
         let Some(id) = pkg.field("id").and_then(Json::as_str) else {
@@ -128,17 +131,21 @@ fn extract_graph(root: &Path, meta: &Json) -> Result<BTreeMap<String, MemberNode
             name_to_manifest.insert(name.to_owned(), PathBuf::from(manifest));
 
             let mut direct_non_dev = BTreeSet::new();
+            let mut direct_dev = BTreeSet::new();
             if let Some(deps) = pkg.field("dependencies").and_then(Json::as_array) {
                 for dep in deps {
                     let kind = dep.field("kind").and_then(Json::as_str);
-                    if kind != Some("dev")
-                        && let Some(dep_name) = dep.field("name").and_then(Json::as_str)
-                    {
-                        direct_non_dev.insert(dep_name.to_owned());
+                    if let Some(dep_name) = dep.field("name").and_then(Json::as_str) {
+                        if kind == Some("dev") {
+                            direct_dev.insert(dep_name.to_owned());
+                        } else {
+                            direct_non_dev.insert(dep_name.to_owned());
+                        }
                     }
                 }
             }
             non_dev_deps_by_pkg.insert(name.to_owned(), direct_non_dev);
+            dev_deps_by_pkg.insert(name.to_owned(), direct_dev);
         }
     }
 
@@ -204,6 +211,7 @@ fn extract_graph(root: &Path, meta: &Json) -> Result<BTreeMap<String, MemberNode
             }
         }
 
+        let dev_deps = dev_deps_by_pkg.remove(&name).unwrap_or_default();
         graph.insert(
             name.clone(),
             MemberNode {
@@ -211,6 +219,7 @@ fn extract_graph(root: &Path, meta: &Json) -> Result<BTreeMap<String, MemberNode
                 ring,
                 workspace_deps,
                 external_normal_deps,
+                dev_deps,
             },
         );
     }
@@ -264,25 +273,36 @@ fn validate_edge_rules(graph: &BTreeMap<String, MemberNode>) -> Result<(), Strin
 
         match node.ring {
             Ring::Kernel => {
-                // Rule 1: hexcore-kernel declares zero workspace or external non-dev dependencies.
-                if !node.workspace_deps.is_empty() || !node.external_normal_deps.is_empty() {
+                // Rule 1: hexcore-kernel declares zero workspace, external, or dev dependencies.
+                if !node.workspace_deps.is_empty()
+                    || !node.external_normal_deps.is_empty()
+                    || !node.dev_deps.is_empty()
+                {
                     return Err(format!(
-                        "rule 1 violation: hexcore-kernel must have zero dependencies (workspace={:?}, external={:?})",
-                        node.workspace_deps, node.external_normal_deps
+                        "rule 1 violation: hexcore-kernel must have zero dependencies (workspace={:?}, external={:?}, dev={:?})",
+                        node.workspace_deps, node.external_normal_deps, node.dev_deps
                     ));
                 }
             }
             Ring::Ports => {
-                // Rule 2: hexcore-ports depends only on hexcore-kernel.
+                // Rule 2: hexcore-ports depends only on hexcore-kernel (including dev-dependencies).
                 let invalid_ws: Vec<&String> = node
                     .workspace_deps
                     .iter()
                     .filter(|d| d.as_str() != "hexcore-kernel")
                     .collect();
-                if !invalid_ws.is_empty() || !node.external_normal_deps.is_empty() {
+                let invalid_dev: Vec<&String> = node
+                    .dev_deps
+                    .iter()
+                    .filter(|d| d.as_str() != "hexcore-kernel")
+                    .collect();
+                if !invalid_ws.is_empty()
+                    || !node.external_normal_deps.is_empty()
+                    || !invalid_dev.is_empty()
+                {
                     return Err(format!(
-                        "rule 2 violation: hexcore-ports may depend only on hexcore-kernel (workspace={:?}, external={:?})",
-                        node.workspace_deps, node.external_normal_deps
+                        "rule 2 violation: hexcore-ports may depend only on hexcore-kernel (workspace={:?}, external={:?}, dev={:?})",
+                        node.workspace_deps, node.external_normal_deps, node.dev_deps
                     ));
                 }
             }
@@ -388,6 +408,40 @@ fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
             collect_rs_files_recursive(&path, out)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
             out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn verify_unsafe_allowlist(root: &Path) -> Result<(), String> {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "adapters/arena/",
+        "adapters/sandbox/",
+        "crates/hexcore-cli/",
+    ];
+    for top in ["crates", "adapters"] {
+        let dir = root.join(top);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files_recursive(&dir, &mut files)?;
+        for path in files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if ALLOWED_PREFIXES.iter().any(|p| rel.starts_with(p)) {
+                continue;
+            }
+            let body = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            if body.contains("allow(unsafe_code)") {
+                return Err(format!(
+                    "unsafe allowlist violation: `{rel}` uses `allow(unsafe_code)` outside audited crates ({ALLOWED_PREFIXES:?})"
+                ));
+            }
         }
     }
     Ok(())
@@ -503,6 +557,7 @@ mod tests {
                 ring,
                 workspace_deps: deps.iter().map(|s| (*s).to_owned()).collect(),
                 external_normal_deps: BTreeSet::new(),
+                dev_deps: BTreeSet::new(),
             },
         )
     }
@@ -610,5 +665,32 @@ mod tests {
         fs::write(nested_adp.join("mod.rs"), "pub fn ok() {}\n").unwrap();
         let err = verify_single_brain_invariants(&guard.path).unwrap_err();
         assert!(err.contains("single-brain violation"));
+    }
+
+    #[test]
+    fn rejects_inner_crate_dev_dependencies() {
+        let mut g = valid_graph();
+        g.get_mut("hexcore-kernel")
+            .unwrap()
+            .dev_deps
+            .insert("tempfile".into());
+        assert!(validate_edge_rules(&g).unwrap_err().contains("rule 1"));
+
+        let mut g2 = valid_graph();
+        g2.get_mut("hexcore-ports")
+            .unwrap()
+            .dev_deps
+            .insert("proptest".into());
+        assert!(validate_edge_rules(&g2).unwrap_err().contains("rule 2"));
+    }
+
+    #[test]
+    fn rejects_disallowed_unsafe_code_allowlist() {
+        let guard = TempDirGuard::create("hexcore-unsafe-allowlist").unwrap();
+        let rt_src = guard.path.join("crates/hexcore-runtime/src");
+        fs::create_dir_all(&rt_src).unwrap();
+        fs::write(rt_src.join("bad.rs"), "#[allow(unsafe_code)]\nfn f() {}\n").unwrap();
+        let err = verify_unsafe_allowlist(&guard.path).unwrap_err();
+        assert!(err.contains("unsafe allowlist violation"));
     }
 }

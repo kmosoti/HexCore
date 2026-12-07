@@ -6,8 +6,9 @@
 
 use hexcore_ports::topology::IntegrityMode;
 use hexcore_ports::verification::{
-    CheckStatus, GateDecision, GateRejection, GateStage, HalvingBudget, TerminalReceipt,
-    VerificationGatePort, VerificationReport, seal_verification,
+    AuditedOutputProof, CheckStatus, GateDecision, GateRejection, GateStage, HalvingBudget,
+    TerminalReceipt, VerificationGatePort, VerificationReport, audit_stream_output,
+    seal_verification,
 };
 
 /// Borrowed raw pipe output paired with a [`TerminalReceipt`] for linear-time
@@ -74,7 +75,7 @@ impl HexVerificationAdapter {
 pub fn audit_captured_output(
     mode: IntegrityMode,
     captured: CapturedOutput<'_>,
-) -> Result<(), String> {
+) -> Result<AuditedOutputProof, String> {
     let r = captured.receipt;
     if r.command.trim().is_empty() {
         return Err("empty command string in terminal receipt".into());
@@ -98,50 +99,7 @@ pub fn audit_captured_output(
         ));
     }
 
-    let stdout = String::from_utf8_lossy(captured.stdout);
-    let stderr = String::from_utf8_lossy(captured.stderr);
-    for stream in [stdout.as_ref(), stderr.as_ref()] {
-        if stream.contains("0 passed; 0 failed") {
-            return Err(format!(
-                "command '{}' ran zero tests (`0 passed; 0 failed`)",
-                r.command
-            ));
-        }
-        if stream.contains("test result: FAILED") {
-            return Err(format!(
-                "command '{}' output contains `test result: FAILED`",
-                r.command
-            ));
-        }
-        for forbidden in ["MOCK_PASS", "SKIP_ASSERTION", "stub_verdict"] {
-            if stream.contains(forbidden) {
-                return Err(format!(
-                    "command '{}' output contains forbidden SUT mock marker `{forbidden}`",
-                    r.command
-                ));
-            }
-        }
-        if mode == IntegrityMode::StrictFromScratchBenchmark && has_nonzero_ignored(stream) {
-            return Err(format!(
-                "command '{}' contains ignored tests under StrictFromScratchBenchmark",
-                r.command
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn has_nonzero_ignored(text: &str) -> bool {
-    let mut prev: Option<&str> = None;
-    for word in text.split_whitespace() {
-        let bare = word.trim_end_matches(|c: char| !c.is_alphanumeric());
-        if bare == "ignored" && prev.is_some_and(|p| p.parse::<u64>().is_ok_and(|n| n > 0)) {
-            return true;
-        }
-        prev = Some(word);
-    }
-    false
+    audit_stream_output(mode, &r.command, captured.stdout, captured.stderr)
 }
 
 impl VerificationGatePort for HexVerificationAdapter {
@@ -168,6 +126,7 @@ impl VerificationGatePort for HexVerificationAdapter {
                     failing_receipts: Vec::new(),
                 }),
                 receipts: receipts.to_vec(),
+                audited_outputs: Vec::new(),
             });
         }
 
@@ -184,14 +143,16 @@ impl VerificationGatePort for HexVerificationAdapter {
                     failing_receipts: Vec::new(),
                 }),
                 receipts: receipts.to_vec(),
+                audited_outputs: Vec::new(),
             });
         }
 
         let mut anti_mock_failures = Vec::new();
+        let mut audited_outputs = Vec::with_capacity(receipts.len());
         let mut first_reason = None;
         for r in receipts {
             let (stdout, stderr) = self.find_streams(&r.command);
-            if let Err(reason) = audit_captured_output(
+            match audit_captured_output(
                 integrity_mode,
                 CapturedOutput {
                     receipt: r,
@@ -199,10 +160,13 @@ impl VerificationGatePort for HexVerificationAdapter {
                     stderr,
                 },
             ) {
-                if first_reason.is_none() {
-                    first_reason = Some(reason);
+                Ok(proof) => audited_outputs.push(proof),
+                Err(reason) => {
+                    if first_reason.is_none() {
+                        first_reason = Some(reason);
+                    }
+                    anti_mock_failures.push(r.clone());
                 }
-                anti_mock_failures.push(r.clone());
             }
         }
 
@@ -218,6 +182,7 @@ impl VerificationGatePort for HexVerificationAdapter {
                     failing_receipts: anti_mock_failures,
                 }),
                 receipts: receipts.to_vec(),
+                audited_outputs: Vec::new(),
             });
         }
 
@@ -248,6 +213,7 @@ impl VerificationGatePort for HexVerificationAdapter {
                     failing_receipts: Vec::new(),
                 }),
                 receipts: receipts.to_vec(),
+                audited_outputs: Vec::new(),
             });
         }
 
@@ -258,6 +224,7 @@ impl VerificationGatePort for HexVerificationAdapter {
             required_checks_passed: true,
             rejection: None,
             receipts: receipts.to_vec(),
+            audited_outputs,
         })
     }
 }
