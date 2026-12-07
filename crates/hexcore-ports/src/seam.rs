@@ -6,6 +6,16 @@
 //! Rust `1.100.1`'s universal Never type (`!`), supports spatial registry lookup via
 //! supertrait upcasting, and binds dynamic registrations to `core::mem::DropGuard`
 //! handles for deterministic LIFO unwinding.
+//!
+//! # Static vs. Dynamic Dispatch Boundary
+//!
+//! `CapabilitySeam<Req, Err = !>` eliminates error branches strictly under static
+//! monomorphization (`fn call<S: CapabilitySeam<Req, Err = !>>(seam: &mut S, req: Req)`).
+//! By contrast, [`SeamDirectory`] stores heterogeneous entries as `Arc<dyn ServiceBase>`
+//! (`Send + Sync + Any`), so retrieving a typed interface at runtime requires calling
+//! [`SeamDirectory::get_by_type`] (or [`as_any`]) with knowledge of the concrete type.
+//! Do not attempt to box heterogeneous `dyn CapabilitySeam` trait objects across distinct
+//! `Ok`/`Err` associated types.
 
 use std::any::{Any, TypeId};
 use std::collections::BTreeMap;

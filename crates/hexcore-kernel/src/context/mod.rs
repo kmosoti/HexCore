@@ -42,6 +42,7 @@ pub struct ProjectionConfig {
     pub target_family: ProviderFamily,
     pub origin_family: ProviderFamily,
     pub require_intra_turn_reasoning: bool,
+    pub fold_sealed_reasoning: bool,
     pub inline_tool_token_cap: u32,
     pub shadow_bytes_per_token: u32,
 }
@@ -52,6 +53,7 @@ impl Default for ProjectionConfig {
             target_family: ProviderFamily::OpenAiCompatible,
             origin_family: ProviderFamily::OpenAiCompatible,
             require_intra_turn_reasoning: true,
+            fold_sealed_reasoning: true,
             inline_tool_token_cap: DEFAULT_INLINE_TOOL_TOKEN_CAP,
             shadow_bytes_per_token: 3,
         }
@@ -164,6 +166,7 @@ pub fn project_context_in<A: Allocator>(
                 let reasoning = project_reasoning(
                     portable.as_ref(),
                     is_open_turn,
+                    cfg.fold_sealed_reasoning,
                     cfg.target_family,
                     cfg.require_intra_turn_reasoning,
                     rec_turn_id,
@@ -269,6 +272,9 @@ pub fn project_context_in<A: Allocator>(
     combined.extend_from_slice(&z2_bytes);
     let zone12_prefix_hash = fnv1a_64(&combined);
 
+    let active_open_turn = active_turn_id
+        .filter(|_| matches!(active_turn_status, TurnStatus::Active | TurnStatus::Parked));
+
     Ok(StratifiedContext {
         zone1: zone1.clone(),
         zone2_entries,
@@ -278,6 +284,7 @@ pub fn project_context_in<A: Allocator>(
             zone12_prefix_hash,
         },
         zone3: tail,
+        active_open_turn,
     })
 }
 
@@ -662,6 +669,7 @@ mod tests {
         let same = project_reasoning(
             Some(&thinking),
             true,
+            true,
             ProviderFamily::Anthropic,
             true,
             TurnId(1),
@@ -680,6 +688,7 @@ mod tests {
         let switched = project_reasoning(
             Some(&thinking),
             true,
+            true,
             ProviderFamily::OpenAiCompatible,
             true,
             TurnId(1),
@@ -694,10 +703,11 @@ mod tests {
             }
         );
 
-        // Sealed turn: folded out of active window.
+        // Sealed turn: folded out of active window when fold_sealed_reasoning=true.
         let folded = project_reasoning(
             Some(&thinking),
             false,
+            true,
             ProviderFamily::Anthropic,
             true,
             TurnId(1),
@@ -711,10 +721,24 @@ mod tests {
             }
         );
 
+        // Sealed turn when fold_sealed_reasoning=false preserves verbatim reasoning.
+        let retained = project_reasoning(
+            Some(&thinking),
+            false,
+            false,
+            ProviderFamily::Anthropic,
+            true,
+            TurnId(1),
+            StepId(1),
+        )
+        .expect("retained");
+        assert!(matches!(retained, ProjectedReasoning::Verbatim { .. }));
+
         // Missing intra-turn reasoning fails closed when required.
         assert!(matches!(
             project_reasoning(
                 None,
+                true,
                 true,
                 ProviderFamily::OpenAiCompatible,
                 true,
@@ -1045,5 +1069,99 @@ mod tests {
             .expect("commit async lease");
 
         guard.commit(&mut lease).expect("commit lease");
+    }
+
+    #[test]
+    fn fold_sealed_reasoning_gating_preserves_bytes_when_disabled() {
+        let (mut ledger, mut lease, guard) = seed_ledger();
+        let z1 = make_zone1(&[], RuleOverflowPolicy::Reject).expect("zone1");
+        append_surface(
+            &mut ledger,
+            TurnId(1),
+            None,
+            SessionEvent::UserMessage {
+                content: "Turn 1 task".into(),
+            },
+            guard.proof(),
+        );
+        append_surface(
+            &mut ledger,
+            TurnId(1),
+            Some(StepId(1)),
+            SessionEvent::AssistantMessage {
+                visible_text: "Done".into(),
+                reasoning_content: Some("deep trace turn 1".into()),
+                interrupted: false,
+            },
+            guard.proof(),
+        );
+        append_surface(
+            &mut ledger,
+            TurnId(1),
+            None,
+            SessionEvent::TurnSealed { turn_id: TurnId(1) },
+            guard.proof(),
+        );
+        append_surface(
+            &mut ledger,
+            TurnId(2),
+            None,
+            SessionEvent::UserMessage {
+                content: "Turn 2 follow-up".into(),
+            },
+            guard.proof(),
+        );
+
+        let keep_cfg = ProjectionConfig {
+            fold_sealed_reasoning: false,
+            require_intra_turn_reasoning: false,
+            ..ProjectionConfig::default()
+        };
+        let keep_ctx = project_context(
+            &ledger,
+            &z1,
+            Some(TurnId(2)),
+            TurnStatus::Active,
+            VolatileTail::default(),
+            &keep_cfg,
+        )
+        .expect("keep verbatim");
+        assert!(matches!(
+            &keep_ctx.zone2_entries[1],
+            DerivedTurnEntry::AssistantStep {
+                reasoning: ProjectedReasoning::Verbatim { text, .. },
+                ..
+            } if text == "deep trace turn 1"
+        ));
+
+        let fold_cfg = ProjectionConfig {
+            fold_sealed_reasoning: true,
+            require_intra_turn_reasoning: false,
+            ..ProjectionConfig::default()
+        };
+        let fold_ctx = project_context(
+            &ledger,
+            &z1,
+            Some(TurnId(2)),
+            TurnStatus::Active,
+            VolatileTail::default(),
+            &fold_cfg,
+        )
+        .expect("fold sealed");
+        assert!(matches!(
+            &fold_ctx.zone2_entries[1],
+            DerivedTurnEntry::AssistantStep {
+                reasoning: ProjectedReasoning::Folded { .. },
+                ..
+            }
+        ));
+        let fold_parts = fold_ctx.encode_wire_parts(256, 1);
+        assert_eq!(fold_parts.active_turn_id, Some(2));
+        assert_eq!(
+            fold_parts.sealed_zone2_bytes_len,
+            fold_parts.zone2_event_surface.len()
+        );
+
+        guard.commit(&mut lease).expect("commit");
     }
 }

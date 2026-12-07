@@ -271,6 +271,7 @@ pub struct StratifiedContext<A: Allocator = Global> {
     pub zone2_entries: Vec<DerivedTurnEntry, A>,
     pub cache_breakpoint: CacheBreakpoint,
     pub zone3: VolatileTail,
+    pub active_open_turn: Option<TurnId>,
 }
 
 /// Canonical serialized byte segments mapped 1-to-1 into `hexcore_ports::model::StratifiedPrompt`.
@@ -282,6 +283,8 @@ pub struct StratifiedWireParts {
     pub zone3_volatile_tail: Vec<u8>,
     pub max_output_tokens: u32,
     pub attempt_id: u64,
+    pub active_turn_id: Option<u64>,
+    pub sealed_zone2_bytes_len: usize,
 }
 
 impl<A: Allocator> StratifiedContext<A> {
@@ -292,13 +295,28 @@ impl<A: Allocator> StratifiedContext<A> {
         max_output_tokens: u32,
         attempt_id: u64,
     ) -> StratifiedWireParts {
+        let mut zone2_event_surface = Vec::new();
+        let mut sealed_zone2_bytes_len: Option<usize> = None;
+        for entry in &self.zone2_entries {
+            if sealed_zone2_bytes_len.is_none()
+                && let (Some(open_tid), DerivedTurnEntry::AssistantStep { turn_id, .. }) =
+                    (self.active_open_turn, entry)
+                && *turn_id == open_tid
+            {
+                sealed_zone2_bytes_len = Some(zone2_event_surface.len());
+            }
+            encode_zone2_entry_into(&mut zone2_event_surface, entry);
+        }
+        let sealed_len = sealed_zone2_bytes_len.unwrap_or(zone2_event_surface.len());
         StratifiedWireParts {
             zone1_immutable_prefix: encode_zone1_bytes(&self.zone1),
-            zone2_event_surface: encode_zone2_bytes(&self.zone2_entries),
+            zone2_event_surface,
             cache_breakpoint_id: self.cache_breakpoint.compaction_epoch,
             zone3_volatile_tail: encode_zone3_bytes(&self.zone3),
             max_output_tokens,
             attempt_id,
+            active_turn_id: self.active_open_turn.map(|t| t.0),
+            sealed_zone2_bytes_len: sealed_len,
         }
     }
 }

@@ -948,17 +948,23 @@ fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if !is_safe_rel_path(rel) {
         return Err(format!("unsafe relative path `{rel}`"));
     }
+    let canon_root = fs::canonicalize(root).map_err(|e| format!("repo root unavailable: {e}"))?;
     let clean = rel.trim().trim_start_matches("./");
     let joined = if clean.is_empty() || clean == "." {
-        root.to_path_buf()
+        canon_root.clone()
     } else {
-        root.join(clean)
+        canon_root.join(clean)
     };
     let canon = fs::canonicalize(&joined).map_err(|e| format!("path `{rel}` unavailable: {e}"))?;
-    if !canon.starts_with(root) {
+    if !canon.starts_with(&canon_root) {
         return Err(format!("path `{rel}` escapes confined repo root"));
     }
     Ok(canon)
+}
+
+fn canonical_cite_key(alias: &str, rel: &str) -> String {
+    let clean = rel.trim().trim_start_matches("./");
+    format!("{alias}:{clean}")
 }
 
 fn execute_grounded_or_catalog_tool(
@@ -966,6 +972,7 @@ fn execute_grounded_or_catalog_tool(
     args_json: &str,
     item: &WorkItemSpec,
     repos: &BTreeMap<String, PathBuf>,
+    verified_read_paths: &mut BTreeSet<String>,
 ) -> (String, bool, bool) {
     match name {
         "inspect_work_item" => {
@@ -1001,8 +1008,8 @@ fn execute_grounded_or_catalog_tool(
             (out, true, false)
         }
         "list_directory" => exec_list_directory(args_json, repos),
-        "read_file_slice" => exec_read_file_slice(args_json, repos),
-        "read_files_batch" => exec_read_files_batch(args_json, repos),
+        "read_file_slice" => exec_read_file_slice(args_json, repos, verified_read_paths),
+        "read_files_batch" => exec_read_files_batch(args_json, repos, verified_read_paths),
         "search_repo" => exec_search_repo(args_json, repos),
         _ => {
             let (body, st) = execute_catalog_tool(name, args_json);
@@ -1112,6 +1119,7 @@ fn read_bounded_slice(
 fn exec_read_file_slice(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
+    verified_read_paths: &mut BTreeSet<String>,
 ) -> (String, bool, bool) {
     let Ok(parsed) = MiniJson::parse(args_json) else {
         return (
@@ -1152,6 +1160,7 @@ fn exec_read_file_slice(
         .unwrap_or((start_line + 119) as u64) as usize;
     match read_bounded_slice(root, rel, start_line, req_end, 160, 16 * 1024) {
         Ok((s, e, total, trunc, rendered)) => {
+            verified_read_paths.insert(canonical_cite_key(alias, rel));
             let mut out = String::from("{\"ok\":true,\"repo\":");
             push_json_escaped(&mut out, alias);
             out.push_str(",\"rel_path\":");
@@ -1170,6 +1179,7 @@ fn exec_read_file_slice(
 fn exec_read_files_batch(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
+    verified_read_paths: &mut BTreeSet<String>,
 ) -> (String, bool, bool) {
     let Ok(parsed) = MiniJson::parse(args_json) else {
         return (
@@ -1212,6 +1222,7 @@ fn exec_read_files_batch(
         let per_file_cap = (6 * 1024).min(rem_total);
         match read_bounded_slice(root, rel, start_line, req_end, 120, per_file_cap) {
             Ok((s, e, total, trunc, rendered)) => {
+                verified_read_paths.insert(canonical_cite_key(alias, rel));
                 rem_total = rem_total.saturating_sub(rendered.len());
                 out.push_str("{\"ok\":true,\"repo\":");
                 push_json_escaped(&mut out, alias);
@@ -1590,6 +1601,60 @@ You are a principal platform/infrastructure engineer and systems philosopher run
 For every task, call at least two of your available tools across turns before giving your final answer. \
 Write a direct, mechanism-first synthesis with concrete failure modes, invariants, and trade-offs.";
 
+fn build_final_turn_notice(verified_reads: &BTreeSet<String>) -> String {
+    if verified_reads.is_empty() {
+        return String::from(FINAL_TURN_NOTICE);
+    }
+    let list: Vec<&str> = verified_reads.iter().map(String::as_str).take(64).collect();
+    format!(
+        "{FINAL_TURN_NOTICE} Cite ONLY `<alias>:<relative_path>` files from your verified read set in this session: [{}]. Never cite unread or guessed paths.",
+        list.join(", ")
+    )
+}
+
+fn try_reserve_budget_nusd(
+    spent: &AtomicU64,
+    limit: u64,
+    desired_reserve: u64,
+    min_reserve: u64,
+) -> Option<u64> {
+    if limit == 0 {
+        return Some(0);
+    }
+    loop {
+        let cur = spent.load(Ordering::Acquire);
+        let rem = limit.checked_sub(cur)?;
+        if rem == 0 {
+            return None;
+        }
+        let alloc = if rem >= desired_reserve {
+            desired_reserve
+        } else if rem >= min_reserve || cur == 0 {
+            rem
+        } else {
+            return None;
+        };
+        if spent
+            .compare_exchange_weak(cur, cur + alloc, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(alloc);
+        }
+    }
+}
+
+fn reconcile_budget_nusd(spent: &AtomicU64, limit: u64, reserved: u64, actual: u64) {
+    if limit == 0 {
+        spent.fetch_add(actual, Ordering::AcqRel);
+        return;
+    }
+    if actual <= reserved {
+        spent.fetch_sub(reserved - actual, Ordering::AcqRel);
+    } else {
+        spent.fetch_add(actual - reserved, Ordering::AcqRel);
+    }
+}
+
 const AUDIT_SYSTEM_PROMPT: &str = "\
 You are a principal systems auditor running inside HexCore. \
 First call `inspect_work_item` to retrieve target metadata and `seed_paths`. \
@@ -1693,6 +1758,7 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
         target_family: dialect.provider_family,
         origin_family: dialect.provider_family,
         require_intra_turn_reasoning: false,
+        fold_sealed_reasoning: dialect.user_msg_folds_prior_reasoning,
         inline_tool_token_cap: 16_384,
         shadow_bytes_per_token: 3,
     };
@@ -1709,6 +1775,7 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
     let mut prior_reasoning_present = false;
     let mut seen_tool_sigs: BTreeSet<(String, String)> = BTreeSet::new();
     let mut seen_reads: BTreeSet<String> = BTreeSet::new();
+    let mut verified_read_paths: BTreeSet<String> = BTreeSet::new();
     let mut trajectory = Vec::new();
     let mut sess_model_ineff = Vec::new();
     let mut sess_harness_ineff = Vec::new();
@@ -1716,11 +1783,19 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
     let mut invalid_citations = 0u32;
     let mut next_tool_num = 1u64;
 
+    let desired_turn_reserve = pricing.cost_nusd(32_768, 0, 4_096).max(1);
+    let min_turn_reserve = pricing.cost_nusd(4_096, 0, 512).max(1);
+
     for turn_idx in 0..max_turns.max(1) {
-        if limit_nusd > 0 && spent_nusd.load(Ordering::Relaxed) >= limit_nusd {
+        let Some(reserved_nusd) = try_reserve_budget_nusd(
+            spent_nusd,
+            limit_nusd,
+            desired_turn_reserve,
+            min_turn_reserve,
+        ) else {
             last_err = Some(String::from("budget_ceiling_reached"));
             break;
-        }
+        };
         turns += 1;
         let was_active = state.has_active_lease();
         let epoch = active_epoch;
@@ -1745,6 +1820,7 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
             }
         }
         if last_err.is_some() {
+            reconcile_budget_nusd(spent_nusd, limit_nusd, reserved_nusd, 0);
             break;
         }
         if !was_active && state.has_active_lease() {
@@ -1769,9 +1845,10 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
             && (convergence == ConvergencePolicy::ProseUserNotice
                 || (convergence == ConvergencePolicy::TwoStageEscalation
                     && !use_vendor_tool_choice_none));
+        let notice_text = build_final_turn_notice(&verified_read_paths);
         if escalate_terminal_user {
             tail.steering_feedback
-                .push(format!("[System Notice: {FINAL_TURN_NOTICE}]"));
+                .push(format!("[System Notice: {notice_text}]"));
         }
 
         let ctx = match project_context(
@@ -1784,6 +1861,7 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
         ) {
             Ok(c) => c,
             Err(e) => {
+                reconcile_budget_nusd(spent_nusd, limit_nusd, reserved_nusd, 0);
                 last_err = Some(format!("project_context failed: {e:?}"));
                 break;
             }
@@ -1826,6 +1904,7 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
         let stream = match port.stream(&prompt) {
             Ok(s) => s,
             Err(e) => {
+                reconcile_budget_nusd(spent_nusd, limit_nusd, reserved_nusd, 0);
                 last_err = Some(format!("stream_start: {e:?}"));
                 break;
             }
@@ -1924,22 +2003,25 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
             turn_tokens.billed_output,
         );
         task_cost = task_cost.saturating_add(turn_cost);
-        spent_nusd.fetch_add(turn_cost, Ordering::Relaxed);
+        reconcile_budget_nusd(spent_nusd, limit_nusd, reserved_nusd, turn_cost);
 
         if last_err.is_some() {
             break;
         }
 
         let attempt_id = AttemptId((turn_idx + 1) as u32);
-        if !visible.is_empty() || !reasoning.is_empty() {
-            let _ = kernel_step_wrap(
+        if (!visible.is_empty() || !reasoning.is_empty())
+            && let Err(err) = kernel_step_wrap(
                 &mut state,
                 CoreInput::ModelDelta {
                     attempt_id,
                     reasoning_delta: (!reasoning.is_empty()).then_some(reasoning.clone()),
                     visible_delta: (!visible.is_empty()).then_some(visible.clone()),
                 },
-            );
+            )
+        {
+            last_err = Some(err);
+            break;
         }
 
         let proposed: Vec<(ToolCallId, String, String)> = calls
@@ -1966,13 +2048,16 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
             verified_citations = vc;
             invalid_citations = ic;
             final_visible = visible.clone();
-            let _ = kernel_step_wrap(
+            if let Err(err) = kernel_step_wrap(
                 &mut state,
                 CoreInput::InboxChecked {
                     steer: None,
                     completion_verified: true,
                 },
-            );
+            ) {
+                last_err = Some(err);
+                break;
+            }
 
             let (model_ineff, mut harness_ineff) =
                 classify_turn_inefficiencies(&TurnClassificationInput {
@@ -2064,68 +2149,160 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                 canonical_json: call.arguments_json.clone(),
             });
 
-            let (mut result_json, tool_ok, policy_denied, err_code) = match decision {
+            let (result_json, tool_ok, policy_denied, err_code) = match decision {
                 GateDecision::Denied { rule_id, reason } => {
                     policy_denied_count += 1;
+                    let combined_reason = format!("{rule_id}: {reason}");
                     match step(
                         &mut state,
                         CoreInput::InterventionResolved {
                             tool_call_id: *tc_id,
                             verdict: KernelVerdict::Deny {
-                                reason: reason.clone(),
+                                reason: combined_reason.clone(),
                             },
                         },
                     ) {
                         Ok(out) if out.next_phase == StepPhase::Phase9VerifySealReclaim => {
-                            let _ = kernel_step_wrap(
+                            if let Err(err) = kernel_step_wrap(
                                 &mut state,
                                 CoreInput::InboxChecked {
                                     steer: None,
                                     completion_verified: false,
                                 },
-                            );
+                            ) {
+                                last_err = Some(err);
+                                break;
+                            }
                         }
                         Ok(_) => {}
                         Err(e) => {
                             last_err = Some(format!("kernel deny error: {e:?}"));
+                            break;
                         }
                     }
+                    let mut preview =
+                        String::from("{\"ok\":false,\"error\":\"policy_denied\",\"reason\":");
+                    push_json_escaped(&mut preview, &combined_reason);
+                    preview.push('}');
+                    (preview, false, true, Some(rule_id))
+                }
+                GateDecision::Guided { notes } => {
+                    policy_denied_count += 1;
+                    let feedback: String = notes
+                        .iter()
+                        .map(|n| format!("{}: {}", n.handler_id, n.message))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    match step(
+                        &mut state,
+                        CoreInput::InterventionResolved {
+                            tool_call_id: *tc_id,
+                            verdict: KernelVerdict::Guide {
+                                feedback: feedback.clone(),
+                            },
+                        },
+                    ) {
+                        Ok(out) if out.next_phase == StepPhase::Phase9VerifySealReclaim => {
+                            if let Err(err) = kernel_step_wrap(
+                                &mut state,
+                                CoreInput::InboxChecked {
+                                    steer: None,
+                                    completion_verified: false,
+                                },
+                            ) {
+                                last_err = Some(err);
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            last_err = Some(format!("kernel guide error: {e:?}"));
+                            break;
+                        }
+                    }
+                    let mut preview = String::from(
+                        "{\"ok\":false,\"error\":\"intervention_guided\",\"feedback\":",
+                    );
+                    push_json_escaped(&mut preview, &feedback);
+                    preview.push('}');
                     (
-                        json_error(&format!("policy_denied ({rule_id}): {reason}")),
+                        preview,
+                        false,
+                        true,
+                        Some(String::from("intervention_guided")),
+                    )
+                }
+                GateDecision::ConfirmPending {
+                    rule_id,
+                    prompt: confirm_prompt,
+                    ..
+                } => {
+                    policy_denied_count += 1;
+                    if let Err(err) = kernel_step_wrap(
+                        &mut state,
+                        CoreInput::InterventionResolved {
+                            tool_call_id: *tc_id,
+                            verdict: KernelVerdict::Confirm {
+                                prompt_digest: [0u8; 32],
+                            },
+                        },
+                    ) {
+                        last_err = Some(err);
+                        break;
+                    }
+                    if let Err(err) = kernel_step_wrap(
+                        &mut state,
+                        CoreInput::PreExecClaimPersisted {
+                            tool_call_id: *tc_id,
+                        },
+                    ) {
+                        last_err = Some(err);
+                        break;
+                    }
+                    last_err = Some(format!("confirm_required ({rule_id}): {confirm_prompt}"));
+                    (
+                        json_error(&format!("confirm_required ({rule_id}): {confirm_prompt}")),
                         false,
                         true,
                         Some(rule_id),
                     )
                 }
                 GateDecision::Cleared { args, .. } => {
-                    let _ = kernel_step_wrap(
+                    if let Err(err) = kernel_step_wrap(
                         &mut state,
                         CoreInput::InterventionResolved {
                             tool_call_id: *tc_id,
                             verdict: KernelVerdict::Proceed,
                         },
-                    );
-                    let _ = kernel_step_wrap(
+                    ) {
+                        last_err = Some(err);
+                        break;
+                    }
+                    if let Err(err) = kernel_step_wrap(
                         &mut state,
                         CoreInput::PreExecClaimPersisted {
                             tool_call_id: *tc_id,
                         },
-                    );
+                    ) {
+                        last_err = Some(err);
+                        break;
+                    }
                     let (mut res, ok, schema_err) = execute_grounded_or_catalog_tool(
                         &call.name,
                         &args.canonical_json,
                         &item,
                         repos,
+                        &mut verified_read_paths,
                     );
                     if schema_err {
                         schema_failed = true;
                     }
                     if inject_notice_in_last_tool && c_idx + 1 == calls.len() {
-                        append_tool_result_notice(&mut res, FINAL_TURN_NOTICE);
+                        append_tool_result_notice(&mut res, &notice_text);
                     } else if inject_budget_in_last_tool && c_idx + 1 == calls.len() {
                         append_turn_budget_telemetry(&mut res, turn_idx + 1, max_turns);
                     }
-                    let _ = kernel_step_wrap(
+                    if let Err(err) = kernel_step_wrap(
                         &mut state,
                         CoreInput::ToolResult {
                             tool_call_id: *tc_id,
@@ -2134,34 +2311,27 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                             requires_offload: false,
                             is_error: !ok,
                         },
-                    );
-                    let _ = kernel_step_wrap(&mut state, CoreInput::AfterHooksSettled);
-                    let _ = kernel_step_wrap(
+                    ) {
+                        last_err = Some(err);
+                        break;
+                    }
+                    if let Err(err) = kernel_step_wrap(&mut state, CoreInput::AfterHooksSettled) {
+                        last_err = Some(err);
+                        break;
+                    }
+                    if let Err(err) = kernel_step_wrap(
                         &mut state,
                         CoreInput::InboxChecked {
                             steer: None,
                             completion_verified: false,
                         },
-                    );
+                    ) {
+                        last_err = Some(err);
+                        break;
+                    }
                     (res, ok, false, (!ok).then(|| String::from("tool_error")))
                 }
-                other => {
-                    policy_denied_count += 1;
-                    (
-                        json_error(&format!("intervention_parked: {other:?}")),
-                        false,
-                        true,
-                        Some(String::from("intervention_parked")),
-                    )
-                }
             };
-            if policy_denied && c_idx + 1 == calls.len() {
-                if inject_notice_in_last_tool {
-                    append_tool_result_notice(&mut result_json, FINAL_TURN_NOTICE);
-                } else if inject_budget_in_last_tool {
-                    append_turn_budget_telemetry(&mut result_json, turn_idx + 1, max_turns);
-                }
-            }
 
             let tool_ns = tool_t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             total_tool_calls += 1;
@@ -2187,6 +2357,9 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                 policy_denied,
                 duration_ns: tool_ns,
             });
+            if last_err.is_some() {
+                break;
+            }
         }
 
         let (model_ineff, mut harness_ineff) =
@@ -2251,6 +2424,9 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
             model_inefficiencies: model_ineff,
             harness_inefficiencies: harness_ineff,
         });
+        if last_err.is_some() {
+            break;
+        }
         prior_cached_read = turn_tokens.cached_read;
         prior_reasoning_present = this_turn_had_reasoning;
     }
@@ -3066,6 +3242,174 @@ mod tests {
         let jsonl = fs::read_to_string(&out_path).expect("out jsonl");
         assert!(jsonl.contains("\"vendor_tuning\":\"quantized-or-distilled\""));
         assert!(jsonl.contains("\"convergence_policy\":\"two-stage-escalation\""));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mixed_deny_and_allowed_batch_preserves_settled_tool_pair_without_orphan_or_400() {
+        let base =
+            std::env::temp_dir().join(format!("hexcore-rt-mixed-deny-{}", std::process::id()));
+        let repo_dir = base.join("sample_repo");
+        fs::create_dir_all(repo_dir.join("crates")).expect("mkdir");
+        fs::write(repo_dir.join("crates/a.rs"), "pub fn alpha() {}\n").expect("write a");
+
+        let manifest_path = base.join("manifest.jsonl");
+        fs::write(
+            &manifest_path,
+            "{\"id\":\"DENY-1\",\"domain\":\"audit\",\"repo\":\"sample\",\"prompt\":\"Read a.rs\",\"seed_paths\":[\"crates/a.rs\"]}\n",
+        )
+        .expect("manifest");
+
+        let out_path = base.join("out.jsonl");
+        let telemetry = Arc::new(TestTelemetry::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let obs_clone = Arc::clone(&observed);
+
+        let cfg = FarmRunConfig {
+            model_id: String::from("accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b"),
+            provider_label: String::from("https://api.fireworks.ai/inference/v1"),
+            service_tier_label: String::from("standard"),
+            max_output_tokens: 0,
+            convergence_override: None,
+            out_path: out_path.to_string_lossy().into_owned(),
+            manifest: Some(manifest_path.to_string_lossy().into_owned()),
+            repos: vec![(
+                String::from("sample"),
+                repo_dir.to_string_lossy().into_owned(),
+            )],
+            reports_dir: None,
+            limit: 1,
+            concurrency: 1,
+            max_turns: 2,
+            budget_usd: 1.0,
+            pricing: PricingSchedule::nemotron_3_5_lightning(),
+            llm_fake: false,
+        };
+
+        let summary = run_farm(
+            cfg,
+            move |_item| {
+                // Tool 0 attempts path escape (PolicyGate::Deny), Tool 1 reads crates/a.rs cleanly.
+                let t0 = vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("c1"),
+                        tool_name: String::from("read_file_slice"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"sample\",\"rel_path\":\"../etc/passwd\"}",
+                        ),
+                    },
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 1,
+                        call_id: String::from("c2"),
+                        tool_name: String::from("read_file_slice"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"sample\",\"rel_path\":\"crates/a.rs\"}",
+                        ),
+                    },
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 200,
+                        cached_input_tokens: 0,
+                        output_tokens: 30,
+                        reasoning_tokens: 10,
+                        pressure_tokens: 230,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ];
+                let t1 = vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from(
+                        "Verified sample:crates/a.rs.",
+                    )),
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 320,
+                        cached_input_tokens: 150,
+                        output_tokens: 25,
+                        reasoning_tokens: 5,
+                        pressure_tokens: 345,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ];
+                Ok(ScriptedPort {
+                    steps: VecDeque::from([t0, t1]),
+                    observed_prompts: Arc::clone(&obs_clone),
+                })
+            },
+            telemetry,
+        )
+        .expect("mixed deny/allow farm");
+
+        assert_eq!(summary.completed, 1);
+        assert_eq!(summary.verified_citations, 1);
+        let prompts = observed.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+
+        // Turn 1 view must contain BOTH Tool messages matching both proposed assistant calls,
+        // AND the terminal notice must include the verified read-set manifest [sample:crates/a.rs].
+        let t1_view = prompts[1].structured.as_ref().expect("t1 view");
+        let tool_msgs: Vec<_> = t1_view
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                ProjectedMessage::Tool {
+                    tool_call_id,
+                    content,
+                    ..
+                } => Some((tool_call_id.as_str(), content.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert_eq!(tool_msgs[0].0, "call_1");
+        assert!(tool_msgs[0].1.contains("policy_denied"));
+        assert_eq!(tool_msgs[1].0, "call_2");
+        assert!(tool_msgs[1].1.contains("pub fn alpha()"));
+        assert!(matches!(
+            t1_view.messages.last(),
+            Some(ProjectedMessage::User(msg)) if msg.contains("[sample:crates/a.rs]")
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_confined_path_handles_symlinked_root_and_atomic_budget_caps_concurrency() {
+        let base = std::env::temp_dir().join(format!("hexcore-rt-cas-{}", std::process::id()));
+        let real_root = base.join("real_repo");
+        let link_root = base.join("link_repo");
+        fs::create_dir_all(&real_root).expect("mkdir real");
+        fs::write(real_root.join("ok.rs"), "pub fn ok() {}\n").expect("write");
+        let _ = fs::remove_file(&link_root);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink");
+        #[cfg(unix)]
+        {
+            let resolved =
+                resolve_confined_path(&link_root, "ok.rs").expect("symlinked root works");
+            assert_eq!(resolved, fs::canonicalize(real_root.join("ok.rs")).unwrap());
+        }
+
+        // Concurrent atomic budget CAS never overshoots limit_nusd across 8 threads.
+        let spent = Arc::new(AtomicU64::new(0));
+        let limit = 10_000u64;
+        let grants = Arc::new(AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let spent = Arc::clone(&spent);
+                let grants = Arc::clone(&grants);
+                s.spawn(move || {
+                    for _ in 0..100 {
+                        if let Some(res) = try_reserve_budget_nusd(&spent, limit, 2_500, 1_000) {
+                            assert!(spent.load(Ordering::Acquire) <= limit);
+                            grants.fetch_add(1, Ordering::Relaxed);
+                            reconcile_budget_nusd(&spent, limit, res, 1_500);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(grants.load(Ordering::Relaxed) >= 4);
+        assert!(spent.load(Ordering::Acquire) <= limit + 2_500);
 
         let _ = fs::remove_dir_all(&base);
     }

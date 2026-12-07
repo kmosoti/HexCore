@@ -47,12 +47,13 @@ pub enum ProjectedReasoning {
 pub fn project_reasoning(
     thinking: Option<&PortableThinking>,
     turn_is_open: bool,
+    fold_sealed_reasoning: bool,
     target_family: ProviderFamily,
     require_intra_turn_reasoning: bool,
     turn_id: TurnId,
     step_id: StepId,
 ) -> Result<ProjectedReasoning, ContextError> {
-    if !turn_is_open {
+    if !turn_is_open && fold_sealed_reasoning {
         let folded_char_count = thinking.map_or(0, |t| t.text.chars().count());
         return Ok(ProjectedReasoning::Folded { folded_char_count });
     }
