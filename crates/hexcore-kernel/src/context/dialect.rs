@@ -1,36 +1,153 @@
-//! Model-family and vendor-serving dialect specifications orthogonal to API platform transport.
+//! Model-family and serving-custody dialect specifications orthogonal to API transport.
 //!
-//! Inference providers (Fireworks, Together, OpenRouter, vLLM, Anthropic, Google, OpenAI)
-//! share HTTP transports, yet deployed endpoints differ across three orthogonal axes:
-//! Wire Transport × Base Model Family × Vendor Serving/Post-Training Profile (FP8/NVFP4
-//! QAT/QAD distillation, function-calling SFT/LoRA, grammar decoders, and patched Jinja
-//! templates). Isolating those behaviors into explicit data avoids splitting core runtime
-//! execution across ad-hoc provider branches.
+//! Deployed model endpoints vary across orthogonal behavioral axes:
+//! Serving Custody × Weight Fidelity × Base Model Family (FP8/NVFP4/AWQ/GPTQ
+//! quantization, function-calling SFT, grammar decoders, and chat templates).
+//! Isolating those behaviors into pure Sans-I/O data keeps core runtime execution
+//! unified without ad-hoc provider branches.
 
-use crate::context::reasoning::ProviderFamily;
+use core::ops::{BitAnd, BitOr};
 
-/// Vendor serving or checkpoint post-training class observed behind a model identifier.
+use crate::context::reasoning::SignatureDomain;
+
+/// Operational custody and template-control boundary behind a model endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VendorTuningClass {
-    /// Unmodified canonical weights served locally or by the first-party model developer.
-    CanonicalWeights,
-    /// Quantization-Aware Training/Distillation (FP8/NVFP4/W4A16) or speculative-distilled checkpoint.
-    QuantizedOrDistilled,
-    /// Vendor SFT/RL function-calling or tool-specialized checkpoint (`firefunction`, `tool-tuned`).
-    FunctionPostTrained,
-    /// Third-party open-weights host without explicit checkpoint suffix where custom Jinja/parsers may apply.
-    UnknownVendorStack,
+pub enum ServingCustody {
+    /// Self-hosted or local inference engine where weights and chat templates are pinned.
+    PinnedEngine { non_folding_template: bool },
+    /// Third-party hosted open-weights API with vendor-managed parser/grammar shims.
+    ManagedOpenWeights,
+    /// First-party proprietary cloud API with opaque serving infrastructure.
+    OpaqueVendorApi,
 }
 
-impl VendorTuningClass {
+impl ServingCustody {
     /// Canonical lowercase identifier (`O(1)`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::CanonicalWeights => "canonical-weights",
-            Self::QuantizedOrDistilled => "quantized-or-distilled",
-            Self::FunctionPostTrained => "function-post-trained",
-            Self::UnknownVendorStack => "unknown-vendor-stack",
+            Self::PinnedEngine { .. } => "pinned-engine",
+            Self::ManagedOpenWeights => "managed-open-weights",
+            Self::OpaqueVendorApi => "opaque-vendor-api",
+        }
+    }
+}
+
+/// Checkpoint precision or post-training specialization profile behind a model identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeightFidelity {
+    /// Unmodified canonical or full-precision reference checkpoint weights.
+    ReferencePrecision,
+    /// Quantized or speculative/distilled checkpoint (`fp8`, `nvfp4`, `int4`, `awq`, `gptq`, `qat`, `qad`).
+    CompressedOrDistilled,
+    /// Vendor SFT/RL function-calling or tool-specialized checkpoint (`firefunction`, `tool-tuned`).
+    ToolSpecializedSft,
+    /// Opaque proprietary or undisclosed third-party weight stack.
+    UndisclosedVendorStack,
+}
+
+impl WeightFidelity {
+    /// Canonical lowercase identifier (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReferencePrecision => "reference-precision",
+            Self::CompressedOrDistilled => "compressed-or-distilled",
+            Self::ToolSpecializedSft => "tool-specialized-sft",
+            Self::UndisclosedVendorStack => "undisclosed-vendor-stack",
+        }
+    }
+}
+
+/// Bitmask of stochastic model capabilities advertised by a [`ModelDescriptor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CapabilityMask(pub u8);
+
+impl CapabilityMask {
+    pub const DELIBERATION: Self = Self(1 << 0);
+    pub const TOOL_PROPOSAL: Self = Self(1 << 1);
+    pub const DECISION: Self = Self(1 << 2);
+    pub const COMPRESSION: Self = Self(1 << 3);
+    pub const EMBEDDING: Self = Self(1 << 4);
+    pub const ALL_LANGUAGE: Self =
+        Self(Self::DELIBERATION.0 | Self::TOOL_PROPOSAL.0 | Self::DECISION.0 | Self::COMPRESSION.0);
+
+    /// Returns an empty capability mask (`O(1)`).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Returns `true` when every bit in `required` is present in `self` (`O(1)`).
+    #[must_use]
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+
+    /// Combines two capability masks (`O(1)`).
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl BitOr for CapabilityMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for CapabilityMask {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Full orthogonal model custody, fidelity, capability, and dialect descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelDescriptor {
+    pub custody: ServingCustody,
+    pub fidelity: WeightFidelity,
+    pub capabilities: CapabilityMask,
+    pub supports_logit_tool_subset: bool,
+    pub dialect: ModelDialect,
+}
+
+impl ModelDescriptor {
+    /// Resolves a [`ModelDescriptor`] from provider endpoint context and model identifier (`O(|provider| + |model_id|)`).
+    #[must_use]
+    pub fn resolve(provider: &str, model_id: &str) -> Self {
+        let dialect = ModelDialect::resolve(provider, model_id);
+        let lower = model_id.to_ascii_lowercase();
+        let capabilities =
+            if lower.contains("embed") || lower.contains("bge") || lower.contains("nomic-embed") {
+                CapabilityMask::EMBEDDING
+            } else {
+                CapabilityMask::ALL_LANGUAGE
+            };
+        Self {
+            custody: dialect.custody,
+            fidelity: dialect.fidelity,
+            capabilities,
+            supports_logit_tool_subset: false,
+            dialect,
+        }
+    }
+}
+
+impl Default for ModelDescriptor {
+    fn default() -> Self {
+        let dialect = ModelDialect::generic();
+        Self {
+            custody: dialect.custody,
+            fidelity: dialect.fidelity,
+            capabilities: CapabilityMask::ALL_LANGUAGE,
+            supports_logit_tool_subset: false,
+            dialect,
         }
     }
 }
@@ -98,24 +215,26 @@ pub enum ToolCallPrior {
     SerialPrior,
 }
 
-/// Declarative per-model-family and vendor-serving execution contract (`#62` / `#55`).
+/// Declarative per-model-family and serving-custody execution contract (`#62` / `#55`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelDialect {
     pub family_id: &'static str,
-    pub provider_family: ProviderFamily,
-    pub vendor_tuning: VendorTuningClass,
+    pub signature_domain: SignatureDomain,
+    pub custody: ServingCustody,
+    pub fidelity: WeightFidelity,
     pub reasoning_wire_mode: ReasoningWireMode,
-    /// True when introducing a `user` turn causes server-side Jinja templates to fold prior
-    /// assistant `reasoning_content`, breaking the KV prefix at Turn 0's end.
+    /// True when introducing a `user` turn causes server-side chat templates to fold prior
+    /// assistant reasoning, breaking the KV prefix at Turn 0's end.
+    /// Orthogonal to [`ServingCustody`].
     pub user_msg_folds_prior_reasoning: bool,
     pub convergence_policy: ConvergencePolicy,
     pub tool_call_prior: ToolCallPrior,
     pub require_sticky_session_affinity: bool,
     pub omit_temperature_when_thinking: bool,
     pub system_role_name: &'static str,
-    /// False when the vendor parser/grammar shim still emits `tool_calls` despite `"tool_choice":"none"`.
+    /// False when a managed cloud parser/grammar shim still emits `tool_calls` despite `"tool_choice":"none"`.
     pub honors_tool_choice_none: bool,
-    /// True when toggling `"tool_choice"` between `"auto"` and `"none"` mutates the rendered prefix token 0.
+    /// True when toggling `"tool_choice"` between `"auto"` and `"none"` mutates rendered prefix token 0.
     pub tool_choice_mutates_prefix: bool,
     /// True when omitting `tools` on the terminal synthesis turn cleanly suppresses tool emission.
     pub supports_toolless_synthesis_turn: bool,
@@ -125,16 +244,22 @@ impl ModelDialect {
     /// Returns whether inserting a mid-turn `user` role message preserves prior KV prefix stability (`O(1)`).
     #[must_use]
     pub const fn is_mid_turn_user_injection_safe(&self) -> bool {
-        !self.user_msg_folds_prior_reasoning
+        match self.custody {
+            ServingCustody::PinnedEngine {
+                non_folding_template: true,
+            } => true,
+            _ => !self.user_msg_folds_prior_reasoning,
+        }
     }
 
-    /// Fallback OpenAI-compatible dialect for unrecognized model identifiers (`O(1)`).
+    /// Fallback neutral dialect for unrecognized model identifiers (`O(1)`).
     #[must_use]
-    pub const fn generic_openai() -> Self {
+    pub const fn generic() -> Self {
         Self {
-            family_id: "generic-openai",
-            provider_family: ProviderFamily::OpenAiCompatible,
-            vendor_tuning: VendorTuningClass::UnknownVendorStack,
+            family_id: "generic",
+            signature_domain: SignatureDomain::None,
+            custody: ServingCustody::ManagedOpenWeights,
+            fidelity: WeightFidelity::UndisclosedVendorStack,
             reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
             user_msg_folds_prior_reasoning: false,
             convergence_policy: ConvergencePolicy::ToolChoiceNone,
@@ -148,17 +273,19 @@ impl ModelDialect {
         }
     }
 
-    /// Resolves [`ModelDialect`] across both API vendor context and model identifier (`O(|provider| + |model_id|)`).
+    /// Resolves [`ModelDialect`] across both serving context and model identifier (`O(|provider| + |model_id|)`).
     #[must_use]
     pub fn resolve(provider: &str, model_id: &str) -> Self {
         let prov = provider.to_ascii_lowercase();
         let lower = model_id.to_ascii_lowercase();
         let is_local = prov.contains("127.0.0.1")
             || prov.contains("localhost")
+            || prov.contains("::1")
             || prov == "local"
             || prov.contains("vllm")
             || prov.contains("ollama")
-            || prov.contains("llama.cpp");
+            || prov.contains("llama.cpp")
+            || prov.contains("mistral.rs");
         let is_fireworks = prov.contains("fireworks") || lower.contains("fireworks");
         let is_third_party_cloud = is_fireworks
             || prov.contains("together")
@@ -167,24 +294,7 @@ impl ModelDialect {
             || prov.contains("deepinfra")
             || prov.contains("groq")
             || lower.contains("together");
-
-        let vendor_tuning = if lower.contains("firefunction") || lower.contains("tool-tuned") {
-            VendorTuningClass::FunctionPostTrained
-        } else if lower.contains("lightning")
-            || lower.contains("turbo")
-            || lower.contains("nvfp4")
-            || lower.contains("fp4")
-            || lower.contains("int4")
-            || lower.contains("awq")
-            || lower.contains("gptq")
-            || lower.contains("qat")
-            || lower.contains("qad")
-        {
-            VendorTuningClass::QuantizedOrDistilled
-        } else if is_third_party_cloud {
-            VendorTuningClass::UnknownVendorStack
-        } else if is_local
-            || lower.contains("claude")
+        let is_proprietary = lower.contains("claude")
             || lower.contains("gemini")
             || lower.contains("gpt-5")
             || lower.starts_with("o1")
@@ -192,20 +302,51 @@ impl ModelDialect {
             || lower.starts_with("o4")
             || lower.contains("/o1")
             || lower.contains("/o3")
-            || lower.contains("/o4")
-        {
-            VendorTuningClass::CanonicalWeights
+            || lower.contains("/o4");
+
+        let custody = if is_proprietary {
+            ServingCustody::OpaqueVendorApi
+        } else if is_local {
+            ServingCustody::PinnedEngine {
+                non_folding_template: false,
+            }
         } else {
-            VendorTuningClass::UnknownVendorStack
+            ServingCustody::ManagedOpenWeights
         };
+
+        let fidelity = if is_proprietary {
+            WeightFidelity::UndisclosedVendorStack
+        } else if lower.contains("firefunction") || lower.contains("tool-tuned") {
+            WeightFidelity::ToolSpecializedSft
+        } else if lower.contains("lightning")
+            || lower.contains("turbo")
+            || lower.contains("nvfp4")
+            || lower.contains("fp4")
+            || lower.contains("fp8")
+            || lower.contains("int4")
+            || lower.contains("awq")
+            || lower.contains("gptq")
+            || lower.contains("qat")
+            || lower.contains("qad")
+            || lower.contains("gguf")
+        {
+            WeightFidelity::CompressedOrDistilled
+        } else if is_local {
+            WeightFidelity::ReferencePrecision
+        } else {
+            WeightFidelity::UndisclosedVendorStack
+        };
+
+        let is_pinned = matches!(custody, ServingCustody::PinnedEngine { .. });
 
         if lower.contains("nemotron") {
             let degraded_tool_choice =
-                is_fireworks || vendor_tuning == VendorTuningClass::QuantizedOrDistilled;
+                !is_pinned && (is_fireworks || fidelity == WeightFidelity::CompressedOrDistilled);
             Self {
                 family_id: "nemotron",
-                provider_family: ProviderFamily::OpenAiCompatible,
-                vendor_tuning,
+                signature_domain: SignatureDomain::None,
+                custody,
+                fidelity,
                 reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
                 user_msg_folds_prior_reasoning: true,
                 convergence_policy: ConvergencePolicy::TwoStageEscalation,
@@ -220,8 +361,9 @@ impl ModelDialect {
         } else if lower.contains("firefunction") {
             Self {
                 family_id: "firefunction",
-                provider_family: ProviderFamily::OpenAiCompatible,
-                vendor_tuning,
+                signature_domain: SignatureDomain::None,
+                custody,
+                fidelity,
                 reasoning_wire_mode: ReasoningWireMode::None,
                 user_msg_folds_prior_reasoning: false,
                 convergence_policy: ConvergencePolicy::ToolChoiceNone,
@@ -236,8 +378,9 @@ impl ModelDialect {
         } else if lower.contains("deepseek") {
             Self {
                 family_id: "deepseek",
-                provider_family: ProviderFamily::OpenAiCompatible,
-                vendor_tuning,
+                signature_domain: SignatureDomain::None,
+                custody,
+                fidelity,
                 reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
                 user_msg_folds_prior_reasoning: true,
                 convergence_policy: ConvergencePolicy::TwoStageEscalation,
@@ -245,15 +388,16 @@ impl ModelDialect {
                 require_sticky_session_affinity: true,
                 omit_temperature_when_thinking: true,
                 system_role_name: "system",
-                honors_tool_choice_none: !is_third_party_cloud,
+                honors_tool_choice_none: is_pinned || !is_third_party_cloud,
                 tool_choice_mutates_prefix: true,
                 supports_toolless_synthesis_turn: true,
             }
         } else if lower.contains("qwen3") || lower.contains("qwq") {
             Self {
                 family_id: "qwen3",
-                provider_family: ProviderFamily::OpenAiCompatible,
-                vendor_tuning,
+                signature_domain: SignatureDomain::None,
+                custody,
+                fidelity,
                 reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning"),
                 user_msg_folds_prior_reasoning: true,
                 convergence_policy: ConvergencePolicy::TwoStageEscalation,
@@ -261,15 +405,16 @@ impl ModelDialect {
                 require_sticky_session_affinity: true,
                 omit_temperature_when_thinking: false,
                 system_role_name: "system",
-                honors_tool_choice_none: !is_third_party_cloud,
+                honors_tool_choice_none: is_pinned || !is_third_party_cloud,
                 tool_choice_mutates_prefix: true,
                 supports_toolless_synthesis_turn: true,
             }
         } else if lower.contains("kimi") {
             Self {
                 family_id: "kimi",
-                provider_family: ProviderFamily::OpenAiCompatible,
-                vendor_tuning,
+                signature_domain: SignatureDomain::None,
+                custody,
+                fidelity,
                 reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
                 user_msg_folds_prior_reasoning: false,
                 convergence_policy: ConvergencePolicy::ToolChoiceNone,
@@ -284,8 +429,9 @@ impl ModelDialect {
         } else if lower.contains("claude") {
             Self {
                 family_id: "claude",
-                provider_family: ProviderFamily::Anthropic,
-                vendor_tuning,
+                signature_domain: SignatureDomain::AnthropicSigned,
+                custody: ServingCustody::OpaqueVendorApi,
+                fidelity: WeightFidelity::UndisclosedVendorStack,
                 reasoning_wire_mode: ReasoningWireMode::OpaqueSignature,
                 user_msg_folds_prior_reasoning: false,
                 convergence_policy: ConvergencePolicy::ToolChoiceNone,
@@ -306,9 +452,10 @@ impl ModelDialect {
             || lower.contains("/o4")
         {
             Self {
-                family_id: "openai-reasoning",
-                provider_family: ProviderFamily::OpenAiCompatible,
-                vendor_tuning,
+                family_id: "reasoning-api",
+                signature_domain: SignatureDomain::None,
+                custody: ServingCustody::OpaqueVendorApi,
+                fidelity: WeightFidelity::UndisclosedVendorStack,
                 reasoning_wire_mode: ReasoningWireMode::None,
                 user_msg_folds_prior_reasoning: false,
                 convergence_policy: ConvergencePolicy::ToolChoiceNone,
@@ -323,8 +470,9 @@ impl ModelDialect {
         } else if lower.contains("gemini") {
             Self {
                 family_id: "gemini",
-                provider_family: ProviderFamily::Gemini,
-                vendor_tuning,
+                signature_domain: SignatureDomain::GeminiThought,
+                custody: ServingCustody::OpaqueVendorApi,
+                fidelity: WeightFidelity::UndisclosedVendorStack,
                 reasoning_wire_mode: ReasoningWireMode::OpaqueSignature,
                 user_msg_folds_prior_reasoning: false,
                 convergence_policy: ConvergencePolicy::ToolChoiceNone,
@@ -337,8 +485,9 @@ impl ModelDialect {
                 supports_toolless_synthesis_turn: true,
             }
         } else {
-            let mut fallback = Self::generic_openai();
-            fallback.vendor_tuning = vendor_tuning;
+            let mut fallback = Self::generic();
+            fallback.custody = custody;
+            fallback.fidelity = fidelity;
             fallback
         }
     }
@@ -352,7 +501,7 @@ impl ModelDialect {
 
 impl Default for ModelDialect {
     fn default() -> Self {
-        Self::generic_openai()
+        Self::generic()
     }
 }
 
@@ -361,16 +510,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_expected_dialects_and_vendor_post_training_profiles() {
+    fn resolves_expected_dialects_and_orthogonal_custody_fidelity() {
         let nem_fw = ModelDialect::resolve(
             "https://api.fireworks.ai/inference/v1",
             "accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b",
         );
         assert_eq!(nem_fw.family_id, "nemotron");
-        assert_eq!(
-            nem_fw.vendor_tuning,
-            VendorTuningClass::QuantizedOrDistilled
-        );
+        assert_eq!(nem_fw.custody, ServingCustody::ManagedOpenWeights);
+        assert_eq!(nem_fw.fidelity, WeightFidelity::CompressedOrDistilled);
         assert!(!nem_fw.is_mid_turn_user_injection_safe());
         assert!(!nem_fw.honors_tool_choice_none);
         assert!(nem_fw.tool_choice_mutates_prefix);
@@ -390,21 +537,57 @@ mod tests {
             "nvidia/NVIDIA-Nemotron-3.5-30B-A3B",
         );
         assert_eq!(nem_local.family_id, "nemotron");
-        assert_eq!(nem_local.vendor_tuning, VendorTuningClass::CanonicalWeights);
+        assert_eq!(
+            nem_local.custody,
+            ServingCustody::PinnedEngine {
+                non_folding_template: false
+            }
+        );
+        assert_eq!(nem_local.fidelity, WeightFidelity::ReferencePrecision);
         assert!(nem_local.honors_tool_choice_none);
         assert!(nem_local.tool_choice_mutates_prefix);
+        assert!(!nem_local.is_mid_turn_user_injection_safe());
+
+        // Local quantized checkpoint on PinnedEngine must NOT be misclassified as degraded cloud tool decoder.
+        let nem_local_nvfp4 = ModelDialect::resolve(
+            "http://127.0.0.1:8000/v1",
+            "nvidia/NVIDIA-Nemotron-3.5-30B-A3B-NVFP4",
+        );
+        assert_eq!(
+            nem_local_nvfp4.custody,
+            ServingCustody::PinnedEngine {
+                non_folding_template: false
+            }
+        );
+        assert_eq!(
+            nem_local_nvfp4.fidelity,
+            WeightFidelity::CompressedOrDistilled
+        );
+        assert!(nem_local_nvfp4.honors_tool_choice_none);
+        assert!(nem_local_nvfp4.user_msg_folds_prior_reasoning);
+
+        // Orthogonal non_folding_template vs user_msg_folds_prior_reasoning.
+        let mut custom_local = nem_local_nvfp4;
+        custom_local.custody = ServingCustody::PinnedEngine {
+            non_folding_template: true,
+        };
+        assert!(custom_local.user_msg_folds_prior_reasoning);
+        assert!(custom_local.is_mid_turn_user_injection_safe());
 
         let firefn =
             ModelDialect::resolve("fireworks", "accounts/fireworks/models/firefunction-v2");
         assert_eq!(firefn.family_id, "firefunction");
-        assert_eq!(firefn.vendor_tuning, VendorTuningClass::FunctionPostTrained);
+        assert_eq!(firefn.custody, ServingCustody::ManagedOpenWeights);
+        assert_eq!(firefn.fidelity, WeightFidelity::ToolSpecializedSft);
 
         let turbo = ModelDialect::resolve("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo");
-        assert_eq!(turbo.vendor_tuning, VendorTuningClass::QuantizedOrDistilled);
+        assert_eq!(turbo.custody, ServingCustody::ManagedOpenWeights);
+        assert_eq!(turbo.fidelity, WeightFidelity::CompressedOrDistilled);
 
         let kimi_or = ModelDialect::resolve("openrouter", "moonshotai/kimi-k2");
         assert_eq!(kimi_or.family_id, "kimi");
-        assert_eq!(kimi_or.vendor_tuning, VendorTuningClass::UnknownVendorStack);
+        assert_eq!(kimi_or.custody, ServingCustody::ManagedOpenWeights);
+        assert_eq!(kimi_or.fidelity, WeightFidelity::UndisclosedVendorStack);
         assert!(kimi_or.is_mid_turn_user_injection_safe());
 
         let qwen = ModelDialect::resolve_for_model("Qwen/Qwen3-32B");
@@ -421,17 +604,38 @@ mod tests {
 
         let claude = ModelDialect::resolve_for_model("claude-sonnet-4-6");
         assert_eq!(claude.family_id, "claude");
-        assert_eq!(claude.provider_family, ProviderFamily::Anthropic);
-        assert_eq!(claude.vendor_tuning, VendorTuningClass::CanonicalWeights);
+        assert_eq!(claude.signature_domain, SignatureDomain::AnthropicSigned);
+        assert_eq!(claude.custody, ServingCustody::OpaqueVendorApi);
+        assert_eq!(claude.fidelity, WeightFidelity::UndisclosedVendorStack);
         assert!(claude.is_mid_turn_user_injection_safe());
 
         let gpt5 = ModelDialect::resolve_for_model("gpt-5-codex");
         assert_eq!(gpt5.system_role_name, "developer");
+        assert_eq!(gpt5.custody, ServingCustody::OpaqueVendorApi);
+        assert_eq!(gpt5.fidelity, WeightFidelity::UndisclosedVendorStack);
         assert!(gpt5.is_mid_turn_user_injection_safe());
 
+        let o3 = ModelDialect::resolve_for_model("o3-mini");
+        assert_eq!(o3.custody, ServingCustody::OpaqueVendorApi);
+        assert_eq!(o3.fidelity, WeightFidelity::UndisclosedVendorStack);
+
         let gem = ModelDialect::resolve_for_model("gemini-2.5-pro");
-        assert_eq!(gem.provider_family, ProviderFamily::Gemini);
+        assert_eq!(gem.signature_domain, SignatureDomain::GeminiThought);
+        assert_eq!(gem.custody, ServingCustody::OpaqueVendorApi);
+        assert_eq!(gem.fidelity, WeightFidelity::UndisclosedVendorStack);
         assert_eq!(gem.reasoning_wire_mode, ReasoningWireMode::OpaqueSignature);
+
+        let desc = ModelDescriptor::resolve("http://127.0.0.1:8000/v1", "Qwen/Qwen3-32B-AWQ");
+        assert!(
+            desc.capabilities
+                .contains(CapabilityMask::DELIBERATION | CapabilityMask::TOOL_PROPOSAL)
+        );
+        assert!(!desc.capabilities.contains(CapabilityMask::EMBEDDING));
+        assert!(!desc.supports_logit_tool_subset);
+        assert_eq!(desc.fidelity, WeightFidelity::CompressedOrDistilled);
+
+        let emb = ModelDescriptor::resolve("local", "BAAI/bge-large-en-v1.5");
+        assert_eq!(emb.capabilities, CapabilityMask::EMBEDDING);
     }
 
     #[test]

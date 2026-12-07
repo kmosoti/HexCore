@@ -179,7 +179,7 @@ impl Drop for SecretLeaseMaterial {
     }
 }
 
-/// Containment, policy, and sandbox bootstrap failures.
+/// Containment, policy, confined filesystem, and sandbox bootstrap failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxError {
     ConfinementUnavailable(String),
@@ -190,6 +190,13 @@ pub enum SandboxError {
         limit_bytes: usize,
     },
     BridgeProtocolError(String),
+    NotFound(String),
+    AlreadyExists(String),
+    PreImageMismatch {
+        expected: PreImageDigest,
+        actual: PreImageDigest,
+    },
+    IoError(String),
 }
 
 /// Validates platform attestation and mints [`SandboxConfinedProof`].
@@ -380,6 +387,100 @@ pub trait SandboxBootstrapPort {
 
     /// Terminates execution immediately without falling back to unconfined execution (`-> !`).
     fn fail_closed(&self, err: SandboxError) -> !;
+}
+
+/// Expected SHA-256 pre-image state before an atomic swap beneath a confined workspace root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreImageDigest {
+    /// Target file must exist with this exact SHA-256 digest.
+    Present([u8; 32]),
+    /// Target file must not exist prior to the swap.
+    Absent,
+}
+
+/// Rename overwrite posture for [`ConfinedFsPort::atomic_swap_beneath`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapMode {
+    /// Atomically replace an existing file (or create when `PreImageDigest::Absent` allows).
+    ReplaceExisting,
+    /// Fail closed (`EEXIST`) if the target path already exists (`RENAME_NOREPLACE`).
+    CreateNoReplace,
+}
+
+/// Entry kind returned by [`ConfinedFsPort::open_dir_beneath`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinedEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+/// Directory entry beneath a confined workspace root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfinedDirEntry {
+    pub name: String,
+    pub kind: ConfinedEntryKind,
+}
+
+/// Bounded read-only file handle returned by [`ConfinedFsPort::open_beneath_readonly`].
+pub struct ConfinedReadFile {
+    pub size_bytes: u64,
+    pub reader: Box<dyn std::io::Read + Send>,
+}
+
+impl std::io::Read for ConfinedReadFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+/// Driven port for capability-confined filesystem reads, directory walks, and
+/// proof-gated atomic swaps beneath a workspace root.
+///
+/// Mutating operations require both `&ActiveLeaseProof` and an affine
+/// `RuntimeGatedProof`, preventing unleased or ungated workspace writes at compile time:
+///
+/// ```compile_fail,E0061
+/// use hexcore_ports::containment::{ConfinedFsPort, PreImageDigest, SwapMode};
+/// fn bypass(fs: &mut dyn ConfinedFsPort) {
+///     let _ = fs.atomic_swap_beneath("a.rs", b"hi", PreImageDigest::Absent, SwapMode::CreateNoReplace);
+/// }
+/// ```
+///
+/// Reusing one `RuntimeGatedProof` across two atomic swaps is also a compile error:
+///
+/// ```compile_fail,E0382
+/// use hexcore_kernel::lease::ActiveLeaseProof;
+/// use hexcore_ports::containment::{ConfinedFsPort, PreImageDigest, RuntimeGatedProof, SwapMode};
+/// fn replay(
+///     fs: &mut dyn ConfinedFsPort,
+///     lease: &ActiveLeaseProof,
+///     gate: RuntimeGatedProof,
+/// ) {
+///     let _ = fs.atomic_swap_beneath("a.rs", b"1", PreImageDigest::Absent, SwapMode::CreateNoReplace, lease, gate);
+///     let _ = fs.atomic_swap_beneath("b.rs", b"2", PreImageDigest::Absent, SwapMode::CreateNoReplace, lease, gate);
+/// }
+/// ```
+pub trait ConfinedFsPort {
+    /// Opens `rel_path` read-only strictly beneath the confined root (rejecting `..`, symlinks, and magiclinks).
+    fn open_beneath_readonly(&self, rel_path: &str) -> Result<ConfinedReadFile, SandboxError>;
+
+    /// Opens directory `rel_path` strictly beneath the confined root and lists its entries.
+    fn open_dir_beneath(&self, rel_path: &str) -> Result<Vec<ConfinedDirEntry>, SandboxError>;
+
+    /// Atomically swaps `new_bytes` into `rel_path` when the pre-image matches `expected_pre_image`
+    /// and both `&ActiveLeaseProof` and `RuntimeGatedProof` are presented.
+    /// Returns the verified SHA-256 post-image digest of `new_bytes`.
+    fn atomic_swap_beneath(
+        &mut self,
+        rel_path: &str,
+        new_bytes: &[u8],
+        expected_pre_image: PreImageDigest,
+        mode: SwapMode,
+        _lease: &ActiveLeaseProof,
+        _gate: RuntimeGatedProof,
+    ) -> Result<[u8; 32], SandboxError>;
 }
 
 #[cfg(test)]

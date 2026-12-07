@@ -7,17 +7,66 @@
 
 use core::alloc::Allocator;
 
+pub use hexcore_kernel::context::{CompactionNode, DerivedTurnEntry};
 use hexcore_kernel::context::{
-    CompactionNode, DerivedTurnEntry, ModelDialect, ProjectedReasoning, StratifiedContext,
-    TokenBudgetConfig, TokenMeterState, ToolOutputView, WatermarkDecision, evaluate_watermark,
+    ModelDialect, ProjectedReasoning, StratifiedContext, TokenBudgetConfig, TokenMeterState,
+    ToolOutputView, WatermarkDecision, evaluate_watermark,
 };
+pub use hexcore_kernel::ledger::{EventId, TurnId};
 
 use crate::model::{
-    ModelStreamDelta, ProjectedMessage, StratifiedPrompt, StructuredPromptView, ToolCallRecord,
-    ToolChoiceMode, ToolSpec,
+    ModelPortError, ModelStreamDelta, ProjectedMessage, SamplingPolicy, StochasticModelPort,
+    StochasticReceipt, StratifiedPrompt, StructuredPromptView, ToolCallRecord, ToolChoiceMode,
+    ToolSpec,
 };
 
-/// Driven port implemented by cache-preserving or auxiliary-model compaction adapters.
+/// Input payload for [`SpanCompressionPort::compress_span`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionRequest<'a> {
+    pub epoch: u64,
+    pub covered_through_event: EventId,
+    pub covered_through_seq: u64,
+    pub prior_summary: Option<&'a str>,
+    pub events_to_fold: &'a [DerivedTurnEntry],
+    pub target_max_tokens: u64,
+    pub sampling: SamplingPolicy,
+}
+
+/// Driven port implemented by cache-preserving or auxiliary-model span compression adapters.
+pub trait SpanCompressionPort: StochasticModelPort {
+    type Err;
+
+    /// Compresses `req.events_to_fold` (optionally extending `req.prior_summary`) into
+    /// a lease-locked [`CompactionNode`] wrapped in an audited [`StochasticReceipt`].
+    fn compress_span(
+        &mut self,
+        req: CompactionRequest<'_>,
+    ) -> Result<StochasticReceipt<CompactionNode>, Self::Err>;
+}
+
+/// Object-safe view over [`SpanCompressionPort`] normalized to [`ModelPortError`].
+pub trait DynCompressionPort: StochasticModelPort {
+    /// Compresses a ledger span normalized to [`ModelPortError`].
+    fn compress_span_dyn(
+        &mut self,
+        req: CompactionRequest<'_>,
+    ) -> Result<StochasticReceipt<CompactionNode>, ModelPortError>;
+}
+
+impl<T> DynCompressionPort for T
+where
+    T: SpanCompressionPort,
+    T::Err: Into<ModelPortError>,
+{
+    fn compress_span_dyn(
+        &mut self,
+        req: CompactionRequest<'_>,
+    ) -> Result<StochasticReceipt<CompactionNode>, ModelPortError> {
+        self.compress_span(req).map_err(Into::into)
+    }
+}
+
+/// Legacy driven port implemented by cache-preserving or auxiliary-model compaction adapters.
 pub trait CompactionPort {
     type Err;
 

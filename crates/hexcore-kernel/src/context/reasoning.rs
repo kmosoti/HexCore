@@ -12,20 +12,19 @@ use alloc::string::{String, ToString};
 use crate::context::zones::ContextError;
 use crate::ledger::{StepId, TurnId};
 
-/// Provider family tag governing opaque thinking signature reuse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProviderFamily {
-    OpenAiCompatible,
-    Anthropic,
-    Gemini,
-    LocalGguf,
-    Fake,
+/// Cryptographic signature domain governing opaque thinking token round-trips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SignatureDomain {
+    #[default]
+    None,
+    AnthropicSigned,
+    GeminiThought,
 }
 
 /// Normalized intra-turn reasoning block projected from ledger records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortableThinking {
-    pub origin_family: ProviderFamily,
+    pub origin_domain: SignatureDomain,
     pub text: String,
     pub opaque_signature: Option<String>,
     pub redacted: bool,
@@ -34,7 +33,7 @@ pub struct PortableThinking {
 /// Projection output for a single assistant step after applying Dual-Horizon Hygiene.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectedReasoning {
-    /// Verbatim intra-turn passback (same provider keeps signature; cross-provider strips signature).
+    /// Verbatim intra-turn passback (matching signature domain keeps signature; mismatch strips signature).
     Verbatim {
         text: String,
         opaque_signature: Option<String>,
@@ -48,7 +47,7 @@ pub fn project_reasoning(
     thinking: Option<&PortableThinking>,
     turn_is_open: bool,
     fold_sealed_reasoning: bool,
-    target_family: ProviderFamily,
+    target_domain: SignatureDomain,
     require_intra_turn_reasoning: bool,
     turn_id: TurnId,
     step_id: StepId,
@@ -68,7 +67,7 @@ pub fn project_reasoning(
         });
     };
 
-    if block.origin_family == target_family {
+    if block.origin_domain == target_domain {
         return Ok(ProjectedReasoning::Verbatim {
             text: block.text.clone(),
             opaque_signature: block.opaque_signature.clone(),
@@ -91,12 +90,12 @@ pub fn project_reasoning(
     })
 }
 
-/// Normalizes inline `<think>...</think>` tags emitted by local or OpenAI-compatible servers
+/// Normalizes inline `<think>...</think>` tags emitted by local or hosted inference servers
 /// into a [`PortableThinking`] block plus stripped visible text.
 #[must_use]
 pub fn normalize_inline_think_tags(
     raw: &str,
-    origin_family: ProviderFamily,
+    origin_domain: SignatureDomain,
 ) -> (Option<PortableThinking>, String) {
     let Some(start) = raw.find("<think>") else {
         return (None, raw.to_string());
@@ -117,7 +116,7 @@ pub fn normalize_inline_think_tags(
     visible.push_str(tail_trimmed);
 
     let thinking = PortableThinking {
-        origin_family,
+        origin_domain,
         text: thought.to_string(),
         opaque_signature: None,
         redacted: false,
