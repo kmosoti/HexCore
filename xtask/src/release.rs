@@ -304,10 +304,10 @@ fn resolve_target_dir(root: &Path) -> Result<PathBuf, String> {
     }
     let stdout = String::from_utf8(output.stdout)
         .map_err(|e| format!("cargo metadata output is not valid UTF-8: {e}"))?;
-    let json = crate::json::Json::parse(&stdout)?;
+    let json = hexcore_kernel::json::Json::parse(&stdout)?;
     let dir = json
         .field("target_directory")
-        .and_then(crate::json::Json::as_str)
+        .and_then(hexcore_kernel::json::Json::as_str)
         .ok_or_else(|| "cargo metadata missing target_directory".to_string())?;
     Ok(PathBuf::from(dir))
 }

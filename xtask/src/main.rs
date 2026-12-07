@@ -15,7 +15,6 @@
 //! Space complexity: O(D + V + E + B_meta), where D is directory depth and V, E are workspace crates/edges.
 
 mod arch;
-mod json;
 mod release;
 
 use std::env;
@@ -197,6 +196,13 @@ fn run_ci() -> Result<(), String> {
         name: "arch",
         status: Status::Passed,
         scope: arch_scope,
+    });
+
+    run_rustdoc_check(&root, locked)?;
+    results.push(CheckResult {
+        name: "rustdoc",
+        status: Status::Passed,
+        scope: "RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps".into(),
     });
 
     let test_scope = run_tests(&root, &["--workspace"], locked)?;
@@ -414,6 +420,23 @@ fn run_tests(root: &Path, targets: &[&str], locked: bool) -> Result<String, Stri
         "cargo test"
     };
     Ok(format!("{runner} {}", targets.join(" ")))
+}
+
+fn run_rustdoc_check(root: &Path, locked: bool) -> Result<(), String> {
+    let mut args = vec!["doc", "--workspace", "--no-deps"];
+    if locked {
+        args.push("--locked");
+    }
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .env("RUSTDOCFLAGS", "-D warnings")
+        .args(&args)
+        .status()
+        .map_err(|e| format!("failed to run `cargo {}`: {e}", args.join(" ")))?;
+    if !status.success() {
+        return Err(format!("`cargo {}` exited with {status}", args.join(" ")));
+    }
+    Ok(())
 }
 
 fn run_cargo(root: &Path, args: &[&str]) -> Result<(), String> {

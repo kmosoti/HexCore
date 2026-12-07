@@ -12,6 +12,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::json::json_quote;
 use crate::lease::{
     ActiveLeaseProof, DedupIndex, DedupReceipt, LeaseClaim, LeaseError, LeaseGuard, LeaseState,
     ParkReason, ParkedToolSpec, ParkedTurnCheckpoint,
@@ -338,6 +339,38 @@ impl CoreState {
     #[must_use]
     pub fn has_active_lease(&self) -> bool {
         self.lease_guard.is_some()
+    }
+
+    /// Appends a lease-fenced `CompactionSummary` and `CompactionCommitted` pair onto the active branch
+    /// when `EffectCommand::RunSyncCompactionOrRollover` or async compaction fires (`O(1)`).
+    pub fn append_compaction_rollover(
+        &mut self,
+        covered_through_event: EventId,
+        summary_text: String,
+        pressure_tokens: u64,
+    ) -> Result<EventId, StepError> {
+        let active_turn = self.active_turn;
+        let active_step = self.active_step;
+        let summary_event_id = self.append_event(
+            active_turn,
+            active_step,
+            None,
+            SessionEvent::CompactionSummary {
+                summary_text,
+                covered_through_event,
+            },
+        )?;
+        self.append_event(
+            active_turn,
+            active_step,
+            None,
+            SessionEvent::CompactionCommitted {
+                covered_through_event,
+                summary_event_id,
+                pressure_tokens,
+            },
+        )?;
+        Ok(summary_event_id)
     }
 
     fn require_proof(&self) -> Result<&ActiveLeaseProof, StepError> {
@@ -1589,27 +1622,6 @@ fn append_synthetic_tool_settled(
         },
     )?;
     Ok(())
-}
-
-fn json_quote(raw: &str) -> String {
-    use core::fmt::Write as _;
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

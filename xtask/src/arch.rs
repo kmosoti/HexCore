@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::json::Json;
+use hexcore_kernel::json::Json;
 
 /// Hexagonal ring classification of a workspace crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,7 +400,12 @@ fn verify_single_brain_invariants(root: &Path) -> Result<(), String> {
     for path in cli_files {
         let body = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        for forbidden in ["hexcore_kernel::step", "stream_conversation"] {
+        for forbidden in [
+            "hexcore_kernel::step",
+            "stream_conversation",
+            "StratifiedPrompt::flat",
+            "port.stream(",
+        ] {
             if body.contains(forbidden) {
                 return Err(format!(
                     "single-brain violation: {} references `{forbidden}` outside hexcore-runtime",

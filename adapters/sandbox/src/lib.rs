@@ -1,14 +1,17 @@
 //! Deny-by-default OS containment adapter (`openat2`, Landlock LSM, seccomp-BPF, `bwrap`).
 //!
 //! Provides kernel-enforced beneath-root read opening (`openat2(RESOLVE_BENEATH |
-//! RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`), fail-closed in-process confinement
-//! (RLIMIT_CORE=0, PR_SET_DUMPABLE=0, PR_SET_NO_NEW_PRIVS, Landlock LSM, seccomp-BPF),
-//! and isolated child execution via `bubblewrap` (`OsSandboxPort`).
+//! RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`), pre-main core-dump and ptrace
+//! hardening, fail-closed in-process confinement (Landlock LSM + seccomp-BPF
+//! including `io_uring` and `socket`/`socketpair` lockdown + verified environment
+//! scrubbing), and isolated child execution via `bubblewrap --seccomp` (`OsSandboxPort`).
 //!
 //! Time complexity:
+//! - `harden_process_pre_main`: `O(1)` syscalls (`setrlimit`, `getrlimit`, `prctl`/`ptrace`).
 //! - `open_beneath_readonly`: `O(L_path)` kernel path walk in `openat2`.
-//! - `confine_current_process`: `O(P + S)` where `P` is Landlock paths and `S` is blocked syscalls.
-//! - `LinuxOsSandbox::spawn_confined`: `O(B_out)` bounded pipe copy capped at `max_output_bytes`.
+//! - `confine_current_process`: `O(P + S + E_env)` where `P` is Landlock paths,
+//!   `S` is blocked syscalls, and `E_env` is environment variable count.
+//! - `LinuxOsSandbox::spawn_confined`: `O(S + B_out)` bounded pipe copy capped at `max_output_bytes`.
 //!
 //! Space complexity: `O(B_out)` capped stdout/stderr buffers plus `O(S)` BPF instructions.
 
@@ -23,16 +26,21 @@ use hexcore_ports::containment::{
 /// Default per-stream cap (`256 KiB`) for confined child stdout and stderr pipes.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
+/// Non-secret environment variable keys permitted inside an attested confined process.
+pub const ALLOWED_CONFINED_ENV_KEYS: &[&str] = &["PATH", "TERM", "LANG", "LC_ALL", "HOME"];
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-mod linux {
+mod imp {
     use core::ffi::{c_char, c_int, c_long, c_void};
     use core::mem::size_of;
+    use std::env;
     use std::ffi::CString;
     use std::fs::{self, File};
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
@@ -46,6 +54,7 @@ mod linux {
     const SECCOMP_MODE_FILTER: usize = 2;
 
     const F_GETFD: c_int = 1;
+    const F_SETFD: c_int = 2;
     const O_RDONLY: c_int = 0;
     const O_CLOEXEC: c_int = 0o200_0000;
     const O_PATH: c_int = 0o1000_0000;
@@ -99,6 +108,7 @@ mod linux {
     #[cfg(target_arch = "x86_64")]
     const BLOCKED_SYSCALLS: &[u32] = &[
         41,  // socket
+        53,  // socketpair
         101, // ptrace
         155, // pivot_root
         165, // mount
@@ -113,11 +123,15 @@ mod linux {
         313, // finit_module
         320, // kexec_file_load
         321, // bpf
+        425, // io_uring_setup (blocks asynchronous kernel worker seccomp bypass)
+        426, // io_uring_enter
+        427, // io_uring_register
     ];
 
     #[cfg(target_arch = "aarch64")]
     const BLOCKED_SYSCALLS: &[u32] = &[
         198, // socket
+        199, // socketpair
         117, // ptrace
         41,  // pivot_root
         40,  // mount
@@ -132,6 +146,9 @@ mod linux {
         273, // finit_module
         294, // kexec_file_load
         280, // bpf
+        425, // io_uring_setup (blocks asynchronous kernel worker seccomp bypass)
+        426, // io_uring_enter
+        427, // io_uring_register
     ];
 
     #[repr(C)]
@@ -191,7 +208,7 @@ mod linux {
         unsafe { fcntl(fd, F_GETFD) >= 0 }
     }
 
-    pub fn harden_dumpable_and_core() -> Result<(), SandboxError> {
+    pub fn harden_process_pre_main() -> Result<(), SandboxError> {
         let zero = Rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -316,6 +333,11 @@ mod linux {
         Ok(abi as i32)
     }
 
+    pub fn probe_in_process_confinement_support() -> Result<(), SandboxError> {
+        let _abi = landlock_abi_version()?;
+        Ok(())
+    }
+
     fn apply_landlock(canon_workspace: &Path, allow_write: bool) -> Result<(), SandboxError> {
         let abi = landlock_abi_version()?;
         let mut handled_fs = FS_ABI1_ALL;
@@ -434,7 +456,7 @@ mod linux {
         Ok(())
     }
 
-    fn apply_seccomp_filter() -> Result<(), SandboxError> {
+    fn build_seccomp_insns() -> Vec<SockFilter> {
         let mut insns = Vec::with_capacity(6 + BLOCKED_SYSCALLS.len());
         // Verify ABI architecture (`seccomp_data.arch` at byte offset 4).
         insns.push(SockFilter {
@@ -483,7 +505,11 @@ mod linux {
             jf: 0,
             k: SECCOMP_RET_ERRNO_EPERM,
         });
+        insns
+    }
 
+    fn apply_seccomp_filter() -> Result<(), SandboxError> {
+        let insns = build_seccomp_insns();
         let prog = SockFprog {
             len: insns.len() as u16,
             filter: insns.as_ptr(),
@@ -507,6 +533,43 @@ mod linux {
         Ok(())
     }
 
+    fn create_seccomp_pipe() -> Result<std::io::PipeReader, SandboxError> {
+        let insns = build_seccomp_insns();
+        let (rx, mut tx) = std::io::pipe().map_err(|e| {
+            SandboxError::ConfinementUnavailable(format!("failed to open seccomp pipe: {e}"))
+        })?;
+        let byte_len = insns.len() * size_of::<SockFilter>();
+        // SAFETY: `SockFilter` is `#[repr(C)]` with initialized fields and zero padding (`u16 + u8 + u8 + u32 = 8 B`).
+        let bytes = unsafe { core::slice::from_raw_parts(insns.as_ptr().cast::<u8>(), byte_len) };
+        tx.write_all(bytes).map_err(|e| {
+            SandboxError::ConfinementUnavailable(format!("failed to write seccomp filter: {e}"))
+        })?;
+        drop(tx);
+        Ok(rx)
+    }
+
+    fn attach_bwrap_seccomp_fd(cmd: &mut Command, seccomp_rx: &std::io::PipeReader) {
+        let raw_fd = seccomp_rx.as_raw_fd();
+        cmd.args(["--seccomp", &raw_fd.to_string()]);
+        // SAFETY: `pre_exec` runs between `fork` and `exec` in the child; `fcntl(F_SETFD, 0)`
+        // is async-signal-safe and clears `FD_CLOEXEC` only for `bwrap` in the child process.
+        unsafe {
+            cmd.pre_exec(move || {
+                if fcntl(raw_fd, F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn verify_env_allowlisted() -> bool {
+        env::vars_os().all(|(k, _)| {
+            k.to_str()
+                .is_some_and(|key| ALLOWED_CONFINED_ENV_KEYS.contains(&key))
+        })
+    }
+
     pub fn confine_current_process(
         workspace_root: &Path,
         allow_write: bool,
@@ -524,7 +587,7 @@ mod linux {
             )));
         }
 
-        harden_dumpable_and_core()?;
+        harden_process_pre_main()?;
         // SAFETY: `PR_SET_NO_NEW_PRIVS` takes integer arguments only.
         if unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
             return Err(SandboxError::ConfinementUnavailable(format!(
@@ -533,6 +596,7 @@ mod linux {
             )));
         }
 
+        let env_secrets_scrubbed = verify_env_allowlisted();
         apply_landlock(&canon_ws, allow_write)?;
         apply_seccomp_filter()?;
 
@@ -543,7 +607,7 @@ mod linux {
             syscall_filtered: true,
             ptrace_disabled: true,
             core_dumps_disabled: true,
-            env_secrets_scrubbed: true,
+            env_secrets_scrubbed,
         })
     }
 
@@ -564,21 +628,10 @@ mod linux {
         }
     }
 
-    fn build_bwrap_probe(bwrap_path: &Path) -> Command {
-        let mut cmd = Command::new(bwrap_path);
-        cmd.args(["--unshare-all", "--die-with-parent", "--clearenv"]);
-        cmd.args(["--ro-bind", "/usr", "/usr"]);
-        for sys_link in ["/bin", "/lib", "/lib64"] {
-            append_root_mount(&mut cmd, sys_link);
-        }
-        cmd.args(["--proc", "/proc", "--dev", "/dev", "--", "/usr/bin/true"]);
-        cmd
-    }
-
     pub fn verify_bwrap_and_kernel(
         bwrap_path: &Path,
     ) -> Result<ConfinementAttestation, SandboxError> {
-        harden_dumpable_and_core()?;
+        harden_process_pre_main()?;
         let _abi = landlock_abi_version()?;
         if !bwrap_path.is_file() {
             return Err(SandboxError::ConfinementUnavailable(format!(
@@ -586,18 +639,25 @@ mod linux {
                 bwrap_path.display()
             )));
         }
-        let out = build_bwrap_probe(bwrap_path)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| {
-                SandboxError::ConfinementUnavailable(format!(
-                    "failed to launch bwrap probe {}: {e}",
-                    bwrap_path.display()
-                ))
-            })?;
+        let seccomp_rx = create_seccomp_pipe()?;
+        let mut cmd = Command::new(bwrap_path);
+        cmd.args(["--unshare-all", "--die-with-parent", "--clearenv"]);
+        cmd.args(["--ro-bind", "/usr", "/usr"]);
+        for sys_link in ["/bin", "/lib", "/lib64"] {
+            append_root_mount(&mut cmd, sys_link);
+        }
+        attach_bwrap_seccomp_fd(&mut cmd, &seccomp_rx);
+        cmd.args(["--proc", "/proc", "--dev", "/dev", "--", "/usr/bin/true"]);
+        let out = cmd.stdin(Stdio::null()).output().map_err(|e| {
+            SandboxError::ConfinementUnavailable(format!(
+                "failed to launch bwrap probe {}: {e}",
+                bwrap_path.display()
+            ))
+        })?;
+        drop(seccomp_rx);
         if !out.status.success() {
             return Err(SandboxError::ConfinementUnavailable(format!(
-                "bwrap --unshare-all probe failed ({}): {}",
+                "bwrap --unshare-all --seccomp probe failed ({}): {}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
@@ -643,6 +703,7 @@ mod linux {
             )));
         }
 
+        let seccomp_rx = create_seccomp_pipe()?;
         let mut cmd = Command::new(bwrap_path);
         cmd.args([
             "--unshare-all",
@@ -677,6 +738,7 @@ mod linux {
         if Path::new("/etc/ld.so.cache").is_file() {
             cmd.args(["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"]);
         }
+        attach_bwrap_seccomp_fd(&mut cmd, &seccomp_rx);
         cmd.arg("--").arg(&cmd_spec.program).args(&cmd_spec.args);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -685,6 +747,7 @@ mod linux {
         let mut child = cmd
             .spawn()
             .map_err(|e| SandboxError::SpawnFailed(format!("bwrap spawn failed: {e}")))?;
+        drop(seccomp_rx);
         let stdout = child
             .stdout
             .take()
@@ -745,8 +808,109 @@ mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-mod linux {
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod imp {
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    const RLIMIT_CORE: i32 = 4;
+    const PT_DENY_ATTACH: i32 = 31;
+
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+
+    unsafe extern "C" {
+        fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+        fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+        fn ptrace(request: i32, pid: i32, addr: *mut u8, data: i32) -> i32;
+    }
+
+    pub fn is_valid_open_fd(_fd: i32) -> bool {
+        false
+    }
+
+    pub fn harden_process_pre_main() -> Result<(), SandboxError> {
+        let zero = Rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `zero` is an initialized stack `Rlimit` valid for `setrlimit`.
+        if unsafe { setrlimit(RLIMIT_CORE, &raw const zero) } != 0 {
+            return Err(SandboxError::ConfinementUnavailable(String::from(
+                "setrlimit(RLIMIT_CORE, 0) failed",
+            )));
+        }
+        let mut observed = Rlimit {
+            rlim_cur: u64::MAX,
+            rlim_max: u64::MAX,
+        };
+        // SAFETY: `observed` is valid writable stack storage for `getrlimit`.
+        if unsafe { getrlimit(RLIMIT_CORE, &raw mut observed) } != 0 || observed.rlim_cur != 0 {
+            return Err(SandboxError::ConfinementUnavailable(String::from(
+                "RLIMIT_CORE failed post-set verification",
+            )));
+        }
+        // SAFETY: `PT_DENY_ATTACH` ignores `addr` (`null`) on macOS.
+        if unsafe { ptrace(PT_DENY_ATTACH, 0, core::ptr::null_mut(), 0) } != 0 {
+            return Err(SandboxError::ConfinementUnavailable(String::from(
+                "ptrace(PT_DENY_ATTACH) failed",
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn probe_in_process_confinement_support() -> Result<(), SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "Landlock + seccomp confinement requires Linux",
+        )))
+    }
+
+    pub fn open_beneath_readonly(_root: &Path, _rel: &str) -> Result<File, SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "openat2 RESOLVE_BENEATH confinement requires Linux",
+        )))
+    }
+
+    pub fn confine_current_process(
+        _workspace_root: &Path,
+        _allow_write: bool,
+    ) -> Result<ConfinementAttestation, SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "Landlock + seccomp confinement requires Linux",
+        )))
+    }
+
+    pub fn verify_bwrap_and_kernel(
+        _bwrap_path: &Path,
+    ) -> Result<ConfinementAttestation, SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "Linux OS sandbox backend unavailable on macOS",
+        )))
+    }
+
+    pub fn spawn_bwrap_confined(
+        _bwrap_path: &Path,
+        _max_output_bytes: usize,
+        _cmd_spec: &ConfinedCommand,
+    ) -> Result<ConfinedOutput, SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "Linux OS sandbox backend unavailable on macOS",
+        )))
+    }
+
+    pub fn resolve_default_bwrap() -> PathBuf {
+        PathBuf::from("bwrap")
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod imp {
     use std::fs::File;
     use std::path::{Path, PathBuf};
 
@@ -754,6 +918,18 @@ mod linux {
 
     pub fn is_valid_open_fd(_fd: i32) -> bool {
         false
+    }
+
+    pub fn harden_process_pre_main() -> Result<(), SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "pre-main kernel hardening is unimplemented for this target OS",
+        )))
+    }
+
+    pub fn probe_in_process_confinement_support() -> Result<(), SandboxError> {
+        Err(SandboxError::ConfinementUnavailable(String::from(
+            "Landlock + seccomp confinement requires Linux",
+        )))
     }
 
     pub fn open_beneath_readonly(_root: &Path, _rel: &str) -> Result<File, SandboxError> {
@@ -797,24 +973,38 @@ mod linux {
 /// Checks that `fd >= 3` refers to a currently open OS file descriptor (`O(1)`).
 #[must_use]
 pub fn is_valid_open_fd(fd: i32) -> bool {
-    linux::is_valid_open_fd(fd)
+    imp::is_valid_open_fd(fd)
+}
+
+/// Disables core dumps (`RLIMIT_CORE = 0`) and ptrace attach (`PR_SET_DUMPABLE = 0` / `PT_DENY_ATTACH`)
+/// with post-set kernel readback verification (`O(1)`).
+pub fn harden_process_pre_main() -> Result<(), SandboxError> {
+    imp::harden_process_pre_main()
+}
+
+/// Probes whether the active kernel supports in-process Landlock + seccomp confinement (`O(1)`).
+pub fn probe_in_process_confinement_support() -> Result<(), SandboxError> {
+    imp::probe_in_process_confinement_support()
 }
 
 /// Opens `rel` strictly beneath `root` using kernel `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
 pub fn open_beneath_readonly(root: &Path, rel: &str) -> Result<std::fs::File, SandboxError> {
-    linux::open_beneath_readonly(root, rel)
+    imp::open_beneath_readonly(root, rel)
 }
 
 /// Confines the current process in-place with `RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`,
 /// `PR_SET_NO_NEW_PRIVS`, Linux Landlock LSM, and a seccomp-BPF syscall filter.
+///
+/// Sets `env_secrets_scrubbed: true` on the returned attestation *only* when every
+/// remaining process environment variable key belongs to [`ALLOWED_CONFINED_ENV_KEYS`].
 pub fn confine_current_process(
     workspace_root: &Path,
     allow_write: bool,
 ) -> Result<ConfinementAttestation, SandboxError> {
-    linux::confine_current_process(workspace_root, allow_write)
+    imp::confine_current_process(workspace_root, allow_write)
 }
 
-/// Concrete [`OsSandboxPort`] backend backed by `bubblewrap` (`--unshare-all`), Landlock, and pipes.
+/// Concrete [`OsSandboxPort`] backend backed by `bubblewrap` (`--unshare-all --seccomp`), Landlock, and pipes.
 #[derive(Debug, Clone)]
 pub struct LinuxOsSandbox {
     bwrap_path: PathBuf,
@@ -834,13 +1024,13 @@ impl LinuxOsSandbox {
 
 impl Default for LinuxOsSandbox {
     fn default() -> Self {
-        Self::with_bwrap_path(linux::resolve_default_bwrap(), DEFAULT_MAX_OUTPUT_BYTES)
+        Self::with_bwrap_path(imp::resolve_default_bwrap(), DEFAULT_MAX_OUTPUT_BYTES)
     }
 }
 
 impl OsSandboxPort for LinuxOsSandbox {
     fn verify_confinement(&self) -> Result<ConfinementAttestation, SandboxError> {
-        linux::verify_bwrap_and_kernel(&self.bwrap_path)
+        imp::verify_bwrap_and_kernel(&self.bwrap_path)
     }
 
     fn spawn_confined(
@@ -850,7 +1040,7 @@ impl OsSandboxPort for LinuxOsSandbox {
         _gate: RuntimeGatedProof,
         _confined: &SandboxConfinedProof,
     ) -> Result<ConfinedOutput, SandboxError> {
-        linux::spawn_bwrap_confined(&self.bwrap_path, self.max_output_bytes, &cmd)
+        imp::spawn_bwrap_confined(&self.bwrap_path, self.max_output_bytes, &cmd)
     }
 }
 
@@ -869,7 +1059,7 @@ mod tests {
         PolicyEvaluator, PolicyGate, ResolvedArgs, SandboxError, attest_sandbox_confined,
     };
 
-    use super::{LinuxOsSandbox, open_beneath_readonly};
+    use super::{LinuxOsSandbox, harden_process_pre_main, open_beneath_readonly};
 
     struct AllowAllRule;
 
@@ -907,7 +1097,9 @@ mod tests {
     }
 
     #[test]
-    fn open_beneath_readonly_allows_regular_files_and_blocks_symlinks_and_traversal() {
+    fn pre_main_hardening_succeeds_and_open_beneath_blocks_symlinks_and_traversal() {
+        harden_process_pre_main().expect("pre-main hardening succeeds");
+
         let dir = TempDir::new("openat2");
         let root = dir.path.join("repo");
         let outside = dir.path.join("outside.txt");
@@ -945,13 +1137,12 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_confinement_scrubs_env_isolates_root_and_caps_output() {
+    fn bwrap_confinement_enforces_seccomp_scrubs_env_and_caps_output() {
         let dir = TempDir::new("bwrap");
         fs::write(dir.path.join("hello.txt"), "confined-data\n").unwrap();
 
         let mut sbx = LinuxOsSandbox::default();
         let Ok(attestation) = sbx.verify_confinement() else {
-            // Unprivileged CI container or missing user namespaces: verify fail-closed path only.
             assert!(matches!(
                 sbx.verify_confinement(),
                 Err(SandboxError::ConfinementUnavailable(_))
@@ -991,8 +1182,7 @@ mod tests {
         assert!(!out.stdout_preview.contains("FIREWORKS_API_KEY"));
         assert!(!out.stdout_preview.contains("GITHUB_TOKEN"));
 
-        let mut capped =
-            LinuxOsSandbox::with_bwrap_path(super::linux::resolve_default_bwrap(), 128);
+        let mut capped = LinuxOsSandbox::with_bwrap_path(super::imp::resolve_default_bwrap(), 128);
         let proof_cap = match gate.evaluate(ResolvedArgs {
             tool_name: String::from("spawn"),
             call_id: String::from("c2"),

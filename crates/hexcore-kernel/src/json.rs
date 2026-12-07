@@ -1,19 +1,26 @@
-#![forbid(unsafe_code)]
-
-//! Minimal, zero-dependency JSON parser and string escaper for OpenAI-compatible
-//! Chat Completions SSE frames.
+//! Pure `#![no_std]` + `alloc` RFC 8259 JSON parser and string escaper.
 //!
-//! Time complexity: O(B), where B is the byte length of the JSON input or escaped string.
-//! Space complexity: O(B + D), where D is nesting depth (bounded at `MAX_DEPTH = 64`).
+//! Eliminates duplicate per-crate JSON parsers and string escapers across the
+//! workspace while preserving `hexcore-kernel` zero-dependency effect closure.
+//!
+//! Time complexity: `O(B)` worst-case and amortized over `B` input or output bytes.
+//! Space complexity: `O(B + D)` where `D <= MAX_DEPTH` (`64`).
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
 
-const MAX_DEPTH: usize = 64;
+/// Maximum permitted nested array/object depth (`O(1)` stack ceiling).
+pub const MAX_DEPTH: usize = 64;
 
+/// Parsed RFC 8259 JSON value tree using deterministic `BTreeMap` object keys.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Json {
+pub enum Json {
     Null,
     Bool(bool),
+    Uint(u64),
     Int(i64),
     Float(f64),
     Str(String),
@@ -22,7 +29,8 @@ pub(crate) enum Json {
 }
 
 impl Json {
-    pub(crate) fn parse(input: &str) -> Result<Self, String> {
+    /// Parses a complete UTF-8 JSON document (`O(B)`).
+    pub fn parse(input: &str) -> Result<Self, String> {
         let mut parser = Parser {
             bytes: input.as_bytes(),
             pos: 0,
@@ -35,38 +43,77 @@ impl Json {
         Ok(value)
     }
 
-    pub(crate) fn field(&self, key: &str) -> Option<&Json> {
+    #[must_use]
+    pub fn field(&self, key: &str) -> Option<&Json> {
+        self.as_object().and_then(|map| map.get(key))
+    }
+
+    #[must_use]
+    pub fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
         match self {
-            Self::Object(map) => map.get(key),
+            Self::Object(map) => Some(map),
             _ => None,
         }
     }
 
-    pub(crate) fn as_array(&self) -> Option<&[Json]> {
+    #[must_use]
+    pub fn as_array(&self) -> Option<&[Json]> {
         match self {
             Self::Array(items) => Some(items),
             _ => None,
         }
     }
 
-    pub(crate) fn as_str(&self) -> Option<&str> {
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s),
             _ => None,
         }
     }
 
-    pub(crate) fn as_u64(&self) -> Option<u64> {
+    #[must_use]
+    pub fn as_str_array(&self) -> Vec<String> {
+        self.as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn as_bool(&self) -> Option<bool> {
         match self {
+            Self::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns an unsigned integer when the JSON token is a non-negative integer.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Uint(n) => Some(*n),
             Self::Int(n) if *n >= 0 => Some(*n as u64),
             _ => None,
         }
     }
+
+    /// Lenient unsigned integer extraction for model tool arguments (accepts `"42"` or `42`).
+    #[must_use]
+    pub fn as_u64_lenient(&self) -> Option<u64> {
+        self.as_u64().or_else(|| match self {
+            Self::Str(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        })
+    }
 }
 
-/// Appends a JSON-escaped string literal (including surrounding quotes) to `out`.
-pub(crate) fn push_json_str(out: &mut String, s: &str) {
-    use std::fmt::Write;
+/// Appends an RFC 8259 JSON-escaped string literal (including surrounding quotes) to `out` (`O(|s|)`).
+pub fn push_json_escaped(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -82,6 +129,14 @@ pub(crate) fn push_json_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+/// Formats `raw` as a standalone JSON string literal (`O(|raw|)`).
+#[must_use]
+pub fn json_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    push_json_escaped(&mut out, raw);
+    out
 }
 
 struct Parser<'a> {
@@ -141,7 +196,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<Json, String> {
-        self.bump(); // '{'
+        self.bump();
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -170,7 +225,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Json, String> {
-        self.bump(); // '['
+        self.bump();
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -189,7 +244,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
-        self.bump(); // '"'
+        self.bump();
         let mut out = String::new();
         while let Some(b) = self.bump() {
             match b {
@@ -208,7 +263,6 @@ impl<'a> Parser<'a> {
                         b'u' => {
                             let code = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code) {
-                                // High surrogate: expect \uXXXX low surrogate
                                 if self.bytes[self.pos..].starts_with(b"\\u") {
                                     self.pos += 2;
                                     let low = self.parse_hex4()?;
@@ -235,9 +289,8 @@ impl<'a> Parser<'a> {
                 }
                 byte if byte < 0x80 => out.push(byte as char),
                 _ => {
-                    // Decode UTF-8 scalar starting at `self.pos - 1`
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
+                    let rest = core::str::from_utf8(&self.bytes[start..])
                         .map_err(|_| String::from("invalid UTF-8 in JSON string"))?;
                     let ch = rest.chars().next().ok_or("empty UTF-8 slice")?;
                     out.push(ch);
@@ -253,7 +306,7 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or("truncated \\uXXXX escape")?;
-        let s = std::str::from_utf8(slice).map_err(|_| "non-UTF8 \\uXXXX escape")?;
+        let s = core::str::from_utf8(slice).map_err(|_| "non-UTF8 \\uXXXX escape")?;
         self.pos += 4;
         u16::from_str_radix(s, 16).map_err(|_| format!("invalid hex escape \\u{s}"))
     }
@@ -261,11 +314,16 @@ impl<'a> Parser<'a> {
     fn parse_number(&mut self) -> Result<Json, String> {
         let start = self.pos;
         let mut is_float = false;
-        if self.peek() == Some(b'-') {
+        let negative = self.peek() == Some(b'-');
+        if negative {
             self.bump();
         }
+        let digit_start = self.pos;
         while let Some(b'0'..=b'9') = self.peek() {
             self.bump();
+        }
+        if self.pos == digit_start {
+            return Err(format!("invalid JSON number at offset {start}"));
         }
         if self.peek() == Some(b'.') {
             is_float = true;
@@ -284,16 +342,47 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+        let s = core::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid UTF-8 in JSON number")?;
         if is_float {
             s.parse::<f64>()
                 .map(Json::Float)
                 .map_err(|_| format!("invalid float `{s}`"))
-        } else {
+        } else if negative {
             s.parse::<i64>()
                 .map(Json::Int)
                 .map_err(|_| format!("invalid integer `{s}`"))
+        } else {
+            s.parse::<u64>()
+                .map(Json::Uint)
+                .or_else(|_| s.parse::<f64>().map(Json::Float))
+                .map_err(|_| format!("invalid unsigned integer `{s}`"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Json, json_quote};
+    use alloc::string::String;
+
+    #[test]
+    fn decodes_surrogate_pairs_numbers_and_round_trips_escapes() {
+        let raw = r#"{"emoji":"\uD83D\uDE80","path":"a\u002fb","u":18446744073709551615,"n":-7,"s":"42","arr":["x","y"]}"#;
+        let doc = Json::parse(raw).expect("valid RFC 8259 JSON");
+        assert_eq!(doc.field("emoji").and_then(Json::as_str), Some("🚀"));
+        assert_eq!(doc.field("path").and_then(Json::as_str), Some("a/b"));
+        assert_eq!(doc.field("u").and_then(Json::as_u64), Some(u64::MAX));
+        assert_eq!(doc.field("n").and_then(Json::as_u64), None);
+        assert_eq!(doc.field("s").and_then(Json::as_u64_lenient), Some(42));
+        assert_eq!(
+            doc.field("arr").map(Json::as_str_array),
+            Some(alloc::vec![String::from("x"), String::from("y")])
+        );
+
+        let quoted = json_quote("line1\n\"tab\"\t\u{0007}");
+        assert_eq!(quoted, "\"line1\\n\\\"tab\\\"\\t\\u0007\"");
+        let reparsed = Json::parse(&quoted).expect("quoted string parses");
+        assert_eq!(reparsed.as_str(), Some("line1\n\"tab\"\t\u{0007}"));
     }
 }

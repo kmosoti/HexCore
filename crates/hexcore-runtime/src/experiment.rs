@@ -1,5 +1,5 @@
 //! Exhaustive 7-scenario state-machine experimentation & profiling harness
-//! driving the real `hexcore-kernel` 9-phase [`step`] loop, [`SessionLedger`],
+//! driving the real `hexcore-kernel` 9-phase [`step`] loop, [`hexcore_kernel::ledger::SessionLedger`],
 //! [`PolicyGate`], and any [`ModelStreamPort`] (offline `llm-fake` or live
 //! Fireworks/local endpoints).
 //!

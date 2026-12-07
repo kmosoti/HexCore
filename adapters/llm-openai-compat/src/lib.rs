@@ -5,7 +5,7 @@
 //! `llama.cpp`, `Ollama`, `mistral.rs`).
 //!
 //! Security & prefix-cache invariants:
-//! - Raw API keys are held in zeroizing [`SecretString`] values and injected
+//! - Raw API keys are held in zeroizing [`SecretLeaseMaterial`] values and injected
 //!   exclusively at this L7 egress boundary; plaintext `http://` with an API
 //!   key is rejected fail-closed for non-loopback hosts.
 //! - Zone 1 and Zone 2 byte prefixes are tracked across turns and checked for
@@ -18,8 +18,6 @@
 //! Space complexity: O(B_z1 + B_z2 + B_line), holding the tracked prefix
 //! bytes and a single bounded SSE line buffer.
 
-mod json;
-
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
@@ -31,7 +29,7 @@ use hexcore_ports::model::{
 };
 pub use hexcore_ports::model::{ToolCallRecord, ToolChoiceMode, ToolSpec};
 
-use crate::json::{Json, push_json_str};
+use hexcore_ports::json::{Json, push_json_escaped as push_json_str};
 
 /// Default Fireworks AI OpenAI-compatible base URL.
 pub const FIREWORKS_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
@@ -940,10 +938,7 @@ fn build_chat_completions_payload(
     out
 }
 
-/// Appends a JSON-escaped string literal (including quotes) to `out`.
-pub fn push_json_escaped(out: &mut String, s: &str) {
-    push_json_str(out, s);
-}
+pub use hexcore_ports::json::push_json_escaped;
 
 fn build_structured_payload(
     model: &str,

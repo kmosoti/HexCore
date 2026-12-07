@@ -12,15 +12,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use hexcore_ports::containment::SandboxBootstrapPort;
-use hexcore_ports::model::{
-    ConvergencePolicy, ModelStreamDelta, ModelStreamError, ModelStreamPort, StratifiedPrompt,
-};
+use hexcore_ports::model::{ConvergencePolicy, ModelStreamDelta};
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
-use hexcore_runtime::RuntimeConfig;
 use hexcore_runtime::experiment::{
     ExperimentBudget, PricingSchedule, run_state_machine_experiment,
 };
 use hexcore_runtime::farm::{FarmRunConfig, WorkItemSpec, run_farm};
+use hexcore_runtime::{PromptSessionRequest, run_prompt_session};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
@@ -42,9 +40,6 @@ fn main() -> ExitCode {
     if let Err(err) = bootstrap.harden_pre_main() {
         bootstrap.fail_closed(err);
     }
-    let status = bootstrap.status.take().unwrap_or_else(|| {
-        bootstrap::fail_closed("pre-main hardening produced empty status");
-    });
 
     let action = match cli::parse_args(env::args().skip(1)) {
         Ok(action) => action,
@@ -113,14 +108,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(opts, &status) {
+        CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore run error: {err}");
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(mode) => dispatch_surface(mode, status),
+        CliAction::Execute(mode) => dispatch_unimplemented_surface(mode),
     }
 }
 
@@ -539,33 +534,17 @@ fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
     Ok(summary.failed == 0)
 }
 
-fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result<(), String> {
-    let runtime_cfg = RuntimeConfig::new();
-    let _ = (
-        runtime_cfg.kernel(),
-        status.core_dumps_disabled,
-        status.child_env.len(),
-    );
-
+fn dispatch_run(opts: RunOptions) -> Result<(), String> {
     let saved = config::default_config_path()
         .and_then(|p| config::load_config(&p))
         .unwrap_or_default();
 
-    // `0` omits `max_tokens` so the endpoint uses the model's full published context window.
     let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(0);
     let show_reasoning = opts
         .show_reasoning
         .or(saved.show_reasoning)
         .unwrap_or(false);
     let system = opts.system.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);
-    let prompt = StratifiedPrompt::flat(
-        system.as_bytes().to_vec(),
-        opts.prompt.as_bytes().to_vec(),
-        1,
-        Vec::new(),
-        max_tokens,
-        1,
-    );
 
     if opts.llm_fake {
         let mut fake = FakeLlmAdapter::new(16);
@@ -573,8 +552,18 @@ fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result
             "[hexcore llm-fake] echoed prompt: {}",
             opts.prompt
         )));
-        return stream_to_terminal(&mut fake, &prompt, show_reasoning)
-            .map_err(|err| format!("{err:?}"));
+        return render_runtime_session(
+            &mut fake,
+            PromptSessionRequest {
+                system_prompt: system,
+                user_prompt: &opts.prompt,
+                provider_label: "fake",
+                model_id: "llm-fake",
+                max_output_tokens: max_tokens,
+                llm_fake: true,
+            },
+            show_reasoning,
+        );
     }
 
     let preset = opts
@@ -602,45 +591,53 @@ fn dispatch_run(opts: RunOptions, status: &bootstrap::HardeningStatus) -> Result
         ..RetryPolicy::default()
     };
     let requested_model = cfg.model.clone();
+    let provider_url = cfg.base_url.clone();
 
     let mut adapter =
         OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-    match stream_to_terminal(&mut adapter, &prompt, show_reasoning) {
-        Ok(()) => Ok(()),
-        Err(ModelStreamError::ProviderFault {
-            status: 404,
-            message,
-        }) => {
-            if let Ok(available) = adapter.list_models() {
-                let suggestions = suggest_models(&requested_model, &available, 5);
-                if !suggestions.is_empty() {
-                    eprintln!("Model `{requested_model}` not found. Closest available models:");
-                    for s in suggestions {
-                        eprintln!("  {s}");
-                    }
-                    eprintln!("Tip: run `hexcore config set --model <id>` to save your default.");
-                }
+    let res = render_runtime_session(
+        &mut adapter,
+        PromptSessionRequest {
+            system_prompt: system,
+            user_prompt: &opts.prompt,
+            provider_label: &provider_url,
+            model_id: &requested_model,
+            max_output_tokens: max_tokens,
+            llm_fake: false,
+        },
+        show_reasoning,
+    );
+    if let Err(ref err_msg) = res
+        && err_msg.contains("status: 404")
+        && let Ok(available) = adapter.list_models()
+    {
+        let suggestions = suggest_models(&requested_model, &available, 5);
+        if !suggestions.is_empty() {
+            eprintln!("Model `{requested_model}` not found. Closest available models:");
+            for s in suggestions {
+                eprintln!("  {s}");
             }
-            Err(format!("HTTP 404 from provider: {message}"))
+            eprintln!("Tip: run `hexcore config set --model <id>` to save your default.");
         }
-        Err(err) => Err(format!("stream failed: {err:?}")),
     }
+    res
 }
 
-fn stream_to_terminal<P: ModelStreamPort>(
-    port: &mut P,
-    prompt: &StratifiedPrompt,
+fn render_runtime_session<P>(
+    adapter: &mut P,
+    req: PromptSessionRequest<'_>,
     show_reasoning: bool,
-) -> Result<(), P::Err> {
-    let stream = port.stream(prompt)?;
-
+) -> Result<(), String>
+where
+    P: hexcore_ports::model::ModelStreamPort,
+    P::Err: core::fmt::Debug,
+{
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let mut printed_visible = false;
     let mut printed_reasoning = false;
 
-    for item in stream {
-        let delta = item?;
+    run_prompt_session(adapter, req, |delta| {
         match delta {
             ModelStreamDelta::ReasoningDelta(text) => {
                 if show_reasoning {
@@ -688,7 +685,8 @@ fn stream_to_terminal<P: ModelStreamPort>(
             }
             ModelStreamDelta::Terminal(_) | ModelStreamDelta::StreamTiming { .. } => {}
         }
-    }
+        Ok(())
+    })?;
 
     if printed_visible {
         let _ = writeln!(stdout);
@@ -793,24 +791,50 @@ fn build_fake_item_adapter(
     fake
 }
 
-fn dispatch_surface(mode: CliMode, status: bootstrap::HardeningStatus) -> ExitCode {
-    let config = RuntimeConfig::new();
-    let _ = (
-        config.kernel(),
-        status.core_dumps_disabled,
-        status.child_env.len(),
-        mode,
+fn dispatch_unimplemented_surface(mode: CliMode) -> ExitCode {
+    let label = match mode {
+        CliMode::Tui => "tui",
+        CliMode::Rpc => "rpc",
+        CliMode::Mcp => "mcp",
+        CliMode::Ci { .. } => "ci",
+        _ => "surface",
+    };
+    eprintln!(
+        "hexcore error: driving surface `{label}` is not yet wired (`not_run`); use `hexcore run`, `hexcore farm`, or `hexcore experiment`"
     );
-    ExitCode::SUCCESS
+    ExitCode::from(2)
 }
 
 #[cfg(test)]
 mod tests {
-    use hexcore_runtime::RuntimeConfig;
+    use super::*;
 
     #[test]
-    fn cli_initializes_runtime_config() {
-        let config = RuntimeConfig::default();
-        assert_eq!(config.kernel(), config.ports().kernel());
+    fn unimplemented_surface_fails_closed_and_fake_run_routes_via_runtime() {
+        assert_eq!(
+            dispatch_unimplemented_surface(CliMode::Tui),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            dispatch_unimplemented_surface(CliMode::Mcp),
+            ExitCode::from(2)
+        );
+
+        dispatch_run(RunOptions {
+            prompt: String::from("test single-brain cli"),
+            llm_fake: true,
+            provider: None,
+            base_url: None,
+            model: None,
+            service_tier: None,
+            spot_fallback: None,
+            max_retries: None,
+            system: None,
+            max_tokens: Some(64),
+            ask_key: false,
+            save_key: false,
+            show_reasoning: Some(false),
+        })
+        .expect("llm-fake run succeeds via hexcore-runtime");
     }
 }
