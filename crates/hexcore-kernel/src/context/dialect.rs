@@ -409,6 +409,40 @@ impl ModelDialect {
                 tool_choice_mutates_prefix: true,
                 supports_toolless_synthesis_turn: true,
             }
+        } else if lower.contains("glm") {
+            Self {
+                family_id: "glm",
+                signature_domain: SignatureDomain::None,
+                custody,
+                fidelity,
+                reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
+                user_msg_folds_prior_reasoning: true,
+                convergence_policy: ConvergencePolicy::TwoStageEscalation,
+                tool_call_prior: ToolCallPrior::NativeParallel,
+                require_sticky_session_affinity: true,
+                omit_temperature_when_thinking: false,
+                system_role_name: "system",
+                honors_tool_choice_none: is_pinned || !is_third_party_cloud,
+                tool_choice_mutates_prefix: true,
+                supports_toolless_synthesis_turn: true,
+            }
+        } else if lower.contains("gpt-oss") {
+            Self {
+                family_id: "gpt-oss",
+                signature_domain: SignatureDomain::None,
+                custody,
+                fidelity,
+                reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning_content"),
+                user_msg_folds_prior_reasoning: true,
+                convergence_policy: ConvergencePolicy::TwoStageEscalation,
+                tool_call_prior: ToolCallPrior::NativeParallel,
+                require_sticky_session_affinity: true,
+                omit_temperature_when_thinking: false,
+                system_role_name: "system",
+                honors_tool_choice_none: is_pinned || !is_third_party_cloud,
+                tool_choice_mutates_prefix: true,
+                supports_toolless_synthesis_turn: true,
+            }
         } else if lower.contains("kimi") {
             Self {
                 family_id: "kimi",
@@ -489,6 +523,28 @@ impl ModelDialect {
             fallback.custody = custody;
             fallback.fidelity = fidelity;
             fallback
+        }
+    }
+
+    /// Conservative usable-input token budget (raw context window minus output and
+    /// safety reserve) derived from the model identifier (`O(|model|)`).
+    #[must_use]
+    pub fn default_usable_input_tokens(model: &str) -> u64 {
+        let lower = model.to_ascii_lowercase();
+        if lower.contains("deepseek-v4")
+            || lower.contains("glm-5")
+            || lower.contains("kimi-k3")
+            || lower.contains("minimax-m3p1")
+            || lower.contains("ember-1")
+            || lower.contains("inkling")
+        {
+            983_040
+        } else if lower.contains("minimax-m3") || lower.contains("hy4") {
+            458_752
+        } else if lower.contains("gpt-oss-120b") {
+            114_688
+        } else {
+            229_376
         }
     }
 

@@ -287,12 +287,16 @@ impl OpenAiCompatAdapter {
         let descriptor = ModelDescriptor::resolve(&config.base_url, &config.model);
         let fingerprint = format!("{}@{}", config.model, config.base_url).into_boxed_str();
         let timeout = Duration::from_secs(config.timeout_secs.max(1));
+        let connect_timeout = Duration::from_secs(timeout.as_secs().min(15));
+        let per_read_timeout = Duration::from_secs(timeout.as_secs().min(45));
         let tls_cfg = ureq::tls::TlsConfig::builder()
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build();
         let mut builder = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(timeout))
+            .timeout_connect(Some(connect_timeout))
+            .timeout_recv_response(Some(timeout))
+            .timeout_per_read(Some(per_read_timeout))
             .tls_config(tls_cfg);
         if is_loopback {
             builder = builder.proxy(None);
@@ -553,16 +557,18 @@ impl OpenAiCompatAdapter {
                         && policy.spot_fallback == SpotFallback::Standard
                     {
                         active_tier = ServiceTier::Standard;
-                        let fallback_payload = build_payload(active_tier);
-                        let (resp, instant) = self.send_http_once(
-                            endpoint,
-                            accept,
-                            &fallback_payload,
-                            session_affinity,
-                        )?;
-                        return Ok((resp, instant, attempt));
+                        attempt = 0;
+                        continue;
                     }
                     return Err(ModelPortError::RateLimited { retry_after_ms });
+                }
+                Err(ModelPortError::ProviderFault { status: 403, .. })
+                    if active_tier == ServiceTier::Spot
+                        && policy.spot_fallback == SpotFallback::Standard =>
+                {
+                    active_tier = ServiceTier::Standard;
+                    attempt = 0;
+                    continue;
                 }
                 Err(other) => return Err(other),
             }
