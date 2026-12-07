@@ -6,7 +6,7 @@ HexCore uses colocated Jujutsu (`jj`) over Git, targets Rust `1.100.1` (`rust-to
 
 HexCore protects `main` as an immutable history of verified releases and promotes changes through three tiers:
 
-1. **Feature development (`feature/*` or `fix/*` -> `develop`, untagged).** Rapid feature iteration, A/B experiments, and soak testing land directly on `develop` identified by commit SHA. Do not cut `alpha` or `beta` tags per PR or hardcode version strings into active code or CLI flags. Force-pushes and branch deletion are blocked on `develop` so history stays intact, while direct integration keeps iteration fast.
+1. **Feature development (`feature/*` or `fix/*` -> `develop`, untagged).** Rapid feature iteration, A/B experiments, and soak testing integrate into `develop` via squash-merged pull requests identified by commit SHA. Do not cut `alpha` or `beta` tags per PR or hardcode version strings into active code or CLI flags. Force-pushes and branch deletion are blocked on `develop` so history stays intact.
 2. **Time-boxed Alpha snapshots (`vX.Y.Z-alpha.N`).** Cut `alpha` tags from `develop` on a fixed calendar cadence (weekly or biweekly, skipping cycles with no meaningful user-facing change) only when an attested snapshot is needed. Pushing an immutable `v*` tag triggers [release.yml](.github/workflows/release.yml), which runs `cargo xtask preflight-tag`, `cargo xtask verify`, `cargo xtask package` (fat-LTO stripped `hexcore-cli`, host-path leak scan, `SHA256SUMS`, `RELEASE-MANIFEST.json`), SLSA provenance attestation, and publishes a GitHub Pre-release.
 3. **Contract-gated Beta soak (`vX.Y.Z-beta.N`).** Promote from `alpha` to `beta` only when the milestone scope is feature-complete and public contracts (CLI flags, port traits, telemetry schemas) are frozen. Beta branches accept bug fixes, performance hardening, and soak verification only.
 4. **Release candidates (`develop` -> `release/vX.Y-rc.N`).** Once beta soak stabilizes, branch `release/vX.Y-rc.N`, tag `vX.Y.Z-rc.N`, and collect full verification evidence. Release branches require passing `ci` checks and `@kmosoti` code-owner approval.
@@ -26,7 +26,7 @@ Keep commits scoped to a single architectural boundary or specification delivera
 
 Contributions must preserve two foundational invariants:
 
-1. **Inward dependency direction.** Pure inner crates (`hexcore-kernel`, `hexcore-core` in M0 docs prior to `#2`) have zero I/O dependencies and zero workspace dependencies on ports or adapters. Adapters depend on `hexcore-ports`; only the composition root wires adapters together.
+1. **Inward dependency direction.** `hexcore-kernel` has zero workspace or external dependencies and zero I/O; `hexcore-ports` depends only on `hexcore-kernel`; `adapters/*` depend inward on `hexcore-ports` and optionally `hexcore-kernel` with zero lateral edges; `hexcore-cli` orchestrates through `hexcore-runtime` without depending directly on `hexcore-kernel` (see [AGENTS.md](AGENTS.md)).
 2. **Effect closure in the kernel.** State transitions inside the Sans-I/O kernel accept inputs and return deterministic `EffectCommand` values without touching clocks, filesystems, sockets, environment variables, randomness, or async executors.
 
 ## Complexity, Minimalism, and Code Craft

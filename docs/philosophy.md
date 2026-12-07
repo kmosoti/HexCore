@@ -10,7 +10,7 @@ Chat transcripts conflate durable truth, working memory, and ambient credentials
 
 Probabilistic model output must never hold ambient authority over clocks, filesystems, sockets, environment variables, randomness, or async executors. `hexcore-kernel` compiles with `#![no_std]` plus `alloc`, `#![forbid(unsafe_code)]`, and zero workspace or external dependencies. All state transitions are synchronous value transformations (`(&mut CoreState, CoreInput) -> Result<StepOutcome, StepError>`) emitting declarative `EffectCommand` values.
 
-Dependencies point strictly inward (`hexcore-cli` / `hexcore-runtime` -> `adapters/*` -> `hexcore-ports` -> `hexcore-kernel`). Workspace lints set `unsafe_code = "deny"` while keeping `#![forbid(unsafe_code)]` on `hexcore-kernel` and `hexcore-ports`, reserving narrowly audited `#[allow(unsafe_code)]` blocks for outer arena and OS-sandbox crates that interface directly with hardware layouts or kernel syscalls.
+Dependencies point strictly inward (`hexcore-cli` -> `hexcore-runtime` -> `adapters/*` -> `{hexcore-ports, hexcore-kernel}`, with `hexcore-cli` never importing `hexcore-kernel` directly). Workspace lints set `unsafe_code = "deny"` while keeping `#![forbid(unsafe_code)]` on `hexcore-kernel` and `hexcore-ports`, restricting audited `#[allow(unsafe_code)]` blocks to `adapters/arena`, `adapters/sandbox`, and `crates/hexcore-cli` pre-main/TTY syscalls.
 
 ## 3. Scaffolding Depreciates; Reversible Seams Endure
 
@@ -36,7 +36,7 @@ System-prompt instructions, static abstract-syntax-tree (AST) checks, and intera
 
 ## 7. Pure-Rust Tooling and Five-State Epistemic Honesty
 
-HexCore is a Rust-first workspace. Repository automation, architecture fitness checks (`cargo xtask arch`), fast-lane checks (`cargo xtask ci`), and slow-lane release verification (`cargo xtask verify`) belong in `xtask` rather than ad-hoc Python or shell scripts (any pre-workspace bootstrap step in CI is strictly temporary until `#2` and `#3` land).
+HexCore is a Rust-first workspace. Repository automation, architecture fitness checks (`cargo xtask arch`), fast-lane checks (`cargo xtask ci`), and slow-lane release verification (`cargo xtask verify`) belong in `xtask` rather than ad-hoc Python or shell scripts.
 
 Every architectural claim and verification check reports one of five explicit states (`passed`, `failed`, `not_run`, `skipped`, `inconclusive`) in which `not_run` is never silently promoted to `passed`. Upstream vendor benchmarks remain labeled as unverified external hypotheses until reproduced locally, and code-review findings are judged by concrete failure mechanisms on the reviewed revision rather than superficial style checklists.
 

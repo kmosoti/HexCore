@@ -7,6 +7,7 @@
 //! completion tokens when receipts contain `NotRun`, `Skipped`, or unconfined
 //! executions.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,6 +19,15 @@ use crate::topology::IntegrityMode;
 /// Constructible exclusively inside [`seal_verification`].
 #[derive(Debug)]
 pub struct CompletionProof {
+    _private: (),
+}
+
+/// Unforgeable ZST proving raw captured stdout/stderr bytes for a receipt
+/// cleared deterministic anti-tautology and anti-mocking stream inspection.
+///
+/// Constructible exclusively inside [`audit_stream_output`].
+#[derive(Debug)]
+pub struct AuditedOutputProof {
     _private: (),
 }
 
@@ -60,7 +70,7 @@ pub struct GateRejection {
 }
 
 /// Raw stage assessment returned by an outer [`VerificationGatePort`] adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct VerificationReport {
     pub critic_passed: bool,
     pub challenger_passed: bool,
@@ -68,6 +78,7 @@ pub struct VerificationReport {
     pub required_checks_passed: bool,
     pub rejection: Option<GateRejection>,
     pub receipts: Vec<TerminalReceipt>,
+    pub audited_outputs: Vec<AuditedOutputProof>,
 }
 
 /// Sealed outcome produced by [`seal_verification`].
@@ -146,8 +157,65 @@ pub trait VerificationGatePort {
     ) -> Result<VerificationReport, Self::Err>;
 }
 
-/// Port-owned minting boundary: validates receipts and stage verdicts and halves
-/// `budget` on any failure before constructing [`CompletionProof`].
+/// Inspects raw captured command stdout/stderr bytes in `O(L)` time without
+/// regex backtracking and mints an unforgeable [`AuditedOutputProof`] on pass.
+///
+/// Rejects empty test suites (`0 passed; 0 failed`), failed test summaries,
+/// SUT mock markers (`MOCK_PASS`, `SKIP_ASSERTION`, `stub_verdict`), and
+/// nonzero ignored tests under [`IntegrityMode::StrictFromScratchBenchmark`].
+pub fn audit_stream_output(
+    mode: IntegrityMode,
+    command: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<AuditedOutputProof, String> {
+    if command.trim().is_empty() {
+        return Err(String::from("empty command string in terminal receipt"));
+    }
+    let out_str = String::from_utf8_lossy(stdout);
+    let err_str = String::from_utf8_lossy(stderr);
+    for stream in [out_str.as_ref(), err_str.as_ref()] {
+        if stream.contains("0 passed; 0 failed") {
+            return Err(format!(
+                "command '{command}' ran zero tests (`0 passed; 0 failed`)"
+            ));
+        }
+        if stream.contains("test result: FAILED") {
+            return Err(format!(
+                "command '{command}' output contains `test result: FAILED`"
+            ));
+        }
+        for forbidden in ["MOCK_PASS", "SKIP_ASSERTION", "stub_verdict"] {
+            if stream.contains(forbidden) {
+                return Err(format!(
+                    "command '{command}' output contains forbidden SUT mock marker `{forbidden}`"
+                ));
+            }
+        }
+        if mode == IntegrityMode::StrictFromScratchBenchmark && has_nonzero_ignored(stream) {
+            return Err(format!(
+                "command '{command}' contains ignored tests under StrictFromScratchBenchmark"
+            ));
+        }
+    }
+    Ok(AuditedOutputProof { _private: () })
+}
+
+fn has_nonzero_ignored(text: &str) -> bool {
+    let mut prev: Option<&str> = None;
+    for word in text.split_whitespace() {
+        let bare = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+        if bare == "ignored" && prev.is_some_and(|p| p.parse::<u64>().is_ok_and(|n| n > 0)) {
+            return true;
+        }
+        prev = Some(word);
+    }
+    false
+}
+
+/// Port-owned minting boundary: validates receipts, output-audit proofs, and
+/// stage verdicts and halves `budget` on any failure before constructing
+/// [`CompletionProof`].
 ///
 /// Time complexity: `O(R)` over `R` receipts. Space complexity: `O(R)` on rejection.
 #[must_use]
@@ -157,6 +225,7 @@ pub fn seal_verification(
     budget: &mut HalvingBudget,
 ) -> GateDecision {
     let valid_receipts = !report.receipts.is_empty()
+        && report.audited_outputs.len() == report.receipts.len()
         && report.receipts.iter().all(|r| {
             !r.command.trim().is_empty()
                 && r.exit_code == 0
@@ -225,6 +294,18 @@ mod tests {
     }
 
     fn ok_report(receipts: Vec<TerminalReceipt>) -> VerificationReport {
+        let audited_outputs = receipts
+            .iter()
+            .filter_map(|r| {
+                audit_stream_output(
+                    IntegrityMode::Development,
+                    &r.command,
+                    b"test result: ok. 1 passed; 0 failed",
+                    b"",
+                )
+                .ok()
+            })
+            .collect();
         VerificationReport {
             critic_passed: true,
             challenger_passed: true,
@@ -232,6 +313,7 @@ mod tests {
             required_checks_passed: true,
             rejection: None,
             receipts,
+            audited_outputs,
         }
     }
 
@@ -295,6 +377,25 @@ mod tests {
         assert!(matches!(decision, GateDecision::Accepted(_)));
         assert_eq!(budget.remaining(), 4);
         assert_eq!(budget.rounds_used(), 0);
+
+        // Missing AuditedOutputProof must fail closed even when all booleans claim pass.
+        let unaudited = VerificationReport {
+            critic_passed: true,
+            challenger_passed: true,
+            anti_mocking_passed: true,
+            required_checks_passed: true,
+            rejection: None,
+            receipts: alloc::vec![passing_receipt("cargo test --workspace")],
+            audited_outputs: Vec::new(),
+        };
+        let mut b2 = HalvingBudget::new(4);
+        assert!(matches!(
+            seal_verification(IntegrityMode::Development, unaudited, &mut b2),
+            GateDecision::Rejected {
+                remaining_budget: 2,
+                ..
+            }
+        ));
     }
 }
 
@@ -347,6 +448,7 @@ mod kani_proofs {
             required_checks_passed,
             rejection: None,
             receipts: Vec::new(),
+            audited_outputs: Vec::new(),
         };
         let mut budget = HalvingBudget::new(4);
         let decision = seal_verification(mode, report, &mut budget);

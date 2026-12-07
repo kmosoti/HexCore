@@ -421,6 +421,8 @@ pub fn outline_source(src: &str) -> Vec<OutlineItem> {
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut pending: Option<PendingDecl> = None;
+    let mut last_top_ident: Option<(String, usize)> = None;
+    let mut c_fn_candidate: Option<(String, usize)> = None;
     let mut items = Vec::new();
     let mut prev_was_ident_char = false;
 
@@ -545,8 +547,23 @@ pub fn outline_source(src: &str) -> Vec<OutlineItem> {
         // 8. Delimiters & braces
         match b {
             b'#' => {
-                // Skip outer/inner attribute `#[...]` or `#![...]` at top-level.
-                i += 1;
+                // Rust attributes `#[...]` / `#![...]` continue normally;
+                // C/C++ preprocessor directives (`#include`, `#define`, etc.) skip to EOL.
+                if i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'!') {
+                    i += 1;
+                } else {
+                    i += 1;
+                    while i < len && bytes[i] != b'\n' {
+                        if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == b'\n' {
+                            line += 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    last_top_ident = None;
+                    c_fn_candidate = None;
+                }
                 prev_was_ident_char = false;
                 continue;
             }
@@ -563,6 +580,29 @@ pub fn outline_source(src: &str) -> Vec<OutlineItem> {
                 continue;
             }
             b'(' => {
+                if brace_depth == 0
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && pending.is_none()
+                    && c_fn_candidate.is_none()
+                    && let Some((ref name, start_line)) = last_top_ident
+                    && !matches!(
+                        name.as_str(),
+                        "if" | "while"
+                            | "for"
+                            | "switch"
+                            | "return"
+                            | "sizeof"
+                            | "extern"
+                            | "typedef"
+                            | "struct"
+                            | "enum"
+                            | "union"
+                            | "macro_rules"
+                    )
+                {
+                    c_fn_candidate = Some((name.clone(), start_line));
+                }
                 paren_depth += 1;
                 if let Some(ref mut decl) = pending
                     && decl.body_brace_depth.is_none()
@@ -610,7 +650,23 @@ pub fn outline_source(src: &str) -> Vec<OutlineItem> {
                 continue;
             }
             b'{' => {
-                if let Some(ref mut decl) = pending
+                if pending.is_none()
+                    && brace_depth == 0
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && let Some((name, start_line)) = c_fn_candidate.take()
+                {
+                    pending = Some(PendingDecl {
+                        kind: OutlineKind::Fn,
+                        start_line,
+                        name_tokens: vec![name],
+                        capture_name: false,
+                        angle_depth: 0,
+                        paren_depth: 0,
+                        body_brace_depth: Some(0),
+                    });
+                    last_top_ident = None;
+                } else if let Some(ref mut decl) = pending
                     && decl.body_brace_depth.is_none()
                     && brace_depth == 0
                 {
@@ -641,6 +697,18 @@ pub fn outline_source(src: &str) -> Vec<OutlineItem> {
                 {
                     let finished = pending.take().unwrap();
                     items.push(finalize_decl(finished, line));
+                }
+                if brace_depth == 0 {
+                    last_top_ident = None;
+                    c_fn_candidate = None;
+                }
+                i += 1;
+                prev_was_ident_char = false;
+                continue;
+            }
+            b'=' => {
+                if brace_depth == 0 && paren_depth == 0 {
+                    c_fn_candidate = None;
                 }
                 i += 1;
                 prev_was_ident_char = false;
@@ -681,6 +749,8 @@ pub fn outline_source(src: &str) -> Vec<OutlineItem> {
                 }
 
                 if let Some(kind) = keyword_to_kind(ident) {
+                    last_top_ident = None;
+                    c_fn_candidate = None;
                     pending = Some(PendingDecl {
                         kind,
                         start_line: line,
@@ -690,6 +760,8 @@ pub fn outline_source(src: &str) -> Vec<OutlineItem> {
                         paren_depth: 0,
                         body_brace_depth: None,
                     });
+                } else {
+                    last_top_ident = Some((ident.to_owned(), line));
                 }
             }
             continue;
@@ -966,5 +1038,37 @@ pub async fn execute(x: u32) -> u32 {
         assert_eq!(syms[0].decl_end_line, 5);
         assert!(syms[0].window.content.contains("1: /// Doc line."));
         assert!(syms[0].window.content.contains("x + 1"));
+    }
+
+    #[test]
+    fn outline_and_read_symbol_extract_c_function_definitions() {
+        let mut fs = crate::fs_port::FakeConfinedFs::new();
+        fs.insert_file(
+            "src/wal.c",
+            b"#include \"wal.h\"\n#define CAP 256\n\nint proto_only(int x);\n\nstatic uint32_t helper_crc(uint32_t x) {\n    return x ^ 1u;\n}\n\nint wal_ring_append(void *r, int len) {\n    if (!r) { return -1; }\n    return len;\n}\n",
+        );
+
+        let tools = WorkspaceTools::new(fs);
+        let items = outline(&tools, "src/wal.c").expect("outline");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "helper_crc");
+        assert_eq!(items[0].kind, OutlineKind::Fn);
+        assert_eq!(items[0].start_line, 6);
+        assert_eq!(items[0].end_line, 8);
+        assert_eq!(items[1].name, "wal_ring_append");
+        assert_eq!(items[1].start_line, 10);
+        assert_eq!(items[1].end_line, 13);
+
+        let syms = read_symbol(
+            &tools,
+            "wal_ring_append",
+            Some("fn"),
+            Some("src/wal.c"),
+            None,
+            1,
+        )
+        .expect("c sym");
+        assert_eq!(syms.len(), 1);
+        assert!(syms[0].window.content.contains("if (!r) { return -1; }"));
     }
 }
