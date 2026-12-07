@@ -12,6 +12,7 @@ members = [
     "adapters/arena",
     "adapters/sandbox",
     "adapters/surface-tui",
+    "adapters/surface-web",
     "adapters/workspace",
     "xtask",
 ]
@@ -36,6 +37,7 @@ telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
 hexcore-arena = { path = "adapters/arena" }
 hexcore-sandbox = { path = "adapters/sandbox" }
 hexcore-surface-tui = { path = "adapters/surface-tui" }
+hexcore-surface-web = { path = "adapters/surface-web" }
 hexcore-verification = { path = "adapters/verification" }
 hexcore-workspace = { path = "adapters/workspace" }
 ratatui = "0.29"

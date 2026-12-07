@@ -11,9 +11,12 @@
 //! Space complexity: `O(M_lines)` bounded by `MAX_UI_ENTRIES`.
 
 use std::io::{self, Stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -92,6 +95,30 @@ impl UiTurnState {
     }
 }
 
+/// Braille spinner frames driven by `TuiApp::tick` while a turn is active.
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Clickable UI hit-target rectangles recorded during `TuiApp::render` (`O(1)` lookup).
+#[derive(Debug, Default, Clone, Copy)]
+struct UiHitMap {
+    transcript: Rect,
+    btn_send: Rect,
+    btn_abort: Option<Rect>,
+    btn_reasoning: Rect,
+    btn_quit: Rect,
+    modal_approve: Option<Rect>,
+    modal_deny: Option<Rect>,
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    r.width > 0
+        && r.height > 0
+        && col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
+}
+
 /// Pure, testable Ratatui state machine driven solely by [`EventStreamPort`] and [`SubmissionPort`].
 #[derive(Debug)]
 pub struct TuiApp {
@@ -107,6 +134,9 @@ pub struct TuiApp {
     next_req_id: u128,
     status_notice: Option<String>,
     show_reasoning: bool,
+    tick_count: u64,
+    turn_started_at: Option<Instant>,
+    hit_map: UiHitMap,
 }
 
 impl TuiApp {
@@ -132,7 +162,24 @@ impl TuiApp {
             next_req_id: 1,
             status_notice: None,
             show_reasoning,
+            tick_count: 0,
+            turn_started_at: None,
+            hit_map: UiHitMap::default(),
         }
+    }
+
+    /// Advances the deterministic animation tick counter (`O(1)`).
+    pub fn tick(&mut self) {
+        self.tick_count = self.tick_count.wrapping_add(1);
+    }
+
+    fn toggle_reasoning(&mut self) {
+        self.show_reasoning = !self.show_reasoning;
+        self.status_notice = Some(if self.show_reasoning {
+            String::from("reasoning display: ON")
+        } else {
+            String::from("reasoning display: OFF")
+        });
     }
 
     fn work_item_id(&self) -> hexcore_ports::surface::WorkItemId {
@@ -187,6 +234,7 @@ impl TuiApp {
             SurfaceEvent::TurnStarted { turn_id } => {
                 self.turn_state = UiTurnState::Active;
                 self.active_turn_id = Some(turn_id.0);
+                self.turn_started_at = Some(Instant::now());
                 self.parked_confirm = None;
                 self.status_notice = Some(format!("turn #{} running...", turn_id.0));
             }
@@ -210,6 +258,7 @@ impl TuiApp {
             SurfaceEvent::TurnFinished { turn_id, status } => {
                 self.parked_confirm = None;
                 self.active_turn_id = None;
+                self.turn_started_at = None;
                 self.turn_state = match format!("{status:?}").as_str() {
                     "Interrupted" => UiTurnState::Interrupted,
                     _ => UiTurnState::Idle,
@@ -235,12 +284,7 @@ impl TuiApp {
             match key.code {
                 KeyCode::Char('q') => return TuiAction::Quit,
                 KeyCode::Char('r') => {
-                    self.show_reasoning = !self.show_reasoning;
-                    self.status_notice = Some(if self.show_reasoning {
-                        String::from("reasoning display: ON")
-                    } else {
-                        String::from("reasoning display: OFF")
-                    });
+                    self.toggle_reasoning();
                     return TuiAction::Continue;
                 }
                 KeyCode::Char('c') => {
@@ -303,6 +347,60 @@ impl TuiApp {
             }
             KeyCode::Char(c) => {
                 self.input.push(c);
+            }
+            _ => {}
+        }
+        TuiAction::Continue
+    }
+
+    /// Processes a terminal mouse event (clicks on buttons/modal + wheel scroll) (`O(1)`).
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, sub: &mut dyn SubmissionPort) -> TuiAction {
+        let col = mouse.column;
+        let row = mouse.row;
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if rect_contains(self.hit_map.transcript, col, row) {
+                    self.auto_scroll = false;
+                    self.scroll_offset = self.scroll_offset.saturating_sub(3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if rect_contains(self.hit_map.transcript, col, row) {
+                    self.scroll_offset = self.scroll_offset.saturating_add(3);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((turn_id, _)) = self.parked_confirm.clone() {
+                    if self
+                        .hit_map
+                        .modal_approve
+                        .is_some_and(|r| rect_contains(r, col, row))
+                    {
+                        self.submit_resolve_park(sub, turn_id, true);
+                    } else if self
+                        .hit_map
+                        .modal_deny
+                        .is_some_and(|r| rect_contains(r, col, row))
+                    {
+                        self.submit_resolve_park(sub, turn_id, false);
+                    }
+                    return TuiAction::Continue;
+                }
+
+                if rect_contains(self.hit_map.btn_quit, col, row) {
+                    return TuiAction::Quit;
+                }
+                if rect_contains(self.hit_map.btn_reasoning, col, row) {
+                    self.toggle_reasoning();
+                } else if self
+                    .hit_map
+                    .btn_abort
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.submit_abort(sub);
+                } else if rect_contains(self.hit_map.btn_send, col, row) {
+                    self.submit_input(sub, false);
+                }
             }
             _ => {}
         }
@@ -389,8 +487,10 @@ impl TuiApp {
         }
     }
 
-    /// Renders the 3-pane Ratatui frame (header, scrollable transcript, input + status) (`O(L_visible)`).
-    pub fn render(&self, frame: &mut Frame<'_>) {
+    /// Renders the 3-pane Ratatui frame (animated header + clickable action pills,
+    /// scrollable transcript with streaming cursor, input bar + Send/Stop button,
+    /// and clickable `PolicyGate Confirm` modal) (`O(L_visible)`).
+    pub fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -402,7 +502,50 @@ impl TuiApp {
             ])
             .split(area);
 
-        // 1. Header bar
+        self.hit_map = UiHitMap {
+            transcript: chunks[1],
+            ..UiHitMap::default()
+        };
+
+        // 1. Header bar with animated spinner + clickable [Think] / [Quit] pills
+        let header_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(24),
+                Constraint::Length(14),
+                Constraint::Length(8),
+            ])
+            .split(chunks[0]);
+        self.hit_map.btn_reasoning = header_cols[1];
+        self.hit_map.btn_quit = header_cols[2];
+
+        let spinner_badge = if self.turn_state == UiTurnState::Active {
+            let spin = SPINNER_FRAMES[(self.tick_count as usize / 2) % SPINNER_FRAMES.len()];
+            let elapsed = self
+                .turn_started_at
+                .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
+                .unwrap_or_default();
+            let pulse_color = if (self.tick_count / 6).is_multiple_of(2) {
+                Color::Cyan
+            } else {
+                Color::LightCyan
+            };
+            Span::styled(
+                format!(" {spin} ACTIVE{elapsed} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(pulse_color)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                format!(" [{}] ", self.turn_state.label()),
+                Style::default()
+                    .fg(self.turn_state.color())
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+
         let header_line = Line::from(vec![
             Span::styled(
                 " HEXCORE ",
@@ -415,20 +558,48 @@ impl TuiApp {
                 " {} | {} | {} ",
                 self.cfg.provider_label, self.cfg.model_label, self.cfg.posture_label
             )),
-            Span::styled(
-                format!(" [{}] ", self.turn_state.label()),
-                Style::default()
-                    .fg(self.turn_state.color())
-                    .add_modifier(Modifier::BOLD),
-            ),
+            spinner_badge,
         ]);
         let header = Paragraph::new(header_line)
             .block(Block::default().borders(Borders::ALL).title("Session"));
-        frame.render_widget(header, chunks[0]);
+        frame.render_widget(header, header_cols[0]);
 
-        // 2. Transcript pane
+        let think_label = if self.show_reasoning {
+            " Think: ON "
+        } else {
+            " Think: OFF "
+        };
+        let think_btn = Paragraph::new(Line::from(Span::styled(
+            think_label,
+            Style::default()
+                .fg(if self.show_reasoning {
+                    Color::Black
+                } else {
+                    Color::DarkGray
+                })
+                .bg(if self.show_reasoning {
+                    Color::Green
+                } else {
+                    Color::Reset
+                })
+                .add_modifier(Modifier::BOLD),
+        )))
+        .block(Block::default().borders(Borders::ALL));
+        frame.render_widget(think_btn, header_cols[1]);
+
+        let quit_btn = Paragraph::new(Line::from(Span::styled(
+            " Quit ",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )))
+        .block(Block::default().borders(Borders::ALL));
+        frame.render_widget(quit_btn, header_cols[2]);
+
+        // 2. Transcript pane with live streaming cursor while ACTIVE
         let mut lines: Vec<Line<'_>> = Vec::new();
-        for entry in &self.entries {
+        let entry_count = self.entries.len();
+        let stream_cursor =
+            self.turn_state == UiTurnState::Active && (self.tick_count / 4).is_multiple_of(2);
+        for (e_idx, entry) in self.entries.iter().enumerate() {
             if entry.role == EntryRole::Reasoning && !self.show_reasoning {
                 continue;
             }
@@ -444,15 +615,21 @@ impl TuiApp {
                 EntryRole::Tool => ("tool> ", Style::default().fg(Color::Magenta)),
                 EntryRole::System => ("sys> ", Style::default().fg(Color::Cyan)),
             };
-            for (idx, raw_line) in entry.text.lines().enumerate() {
-                if idx == 0 {
-                    lines.push(Line::from(vec![
-                        Span::styled(prefix, style),
-                        Span::styled(raw_line, style),
-                    ]));
+            let is_last_streaming = stream_cursor
+                && e_idx + 1 == entry_count
+                && matches!(entry.role, EntryRole::Assistant | EntryRole::Reasoning);
+            let raw_lines: Vec<&str> = entry.text.lines().collect();
+            let last_line_idx = raw_lines.len().saturating_sub(1);
+            for (idx, raw_line) in raw_lines.into_iter().enumerate() {
+                let mut spans = if idx == 0 {
+                    vec![Span::styled(prefix, style), Span::styled(raw_line, style)]
                 } else {
-                    lines.push(Line::from(Span::styled(format!("  {raw_line}"), style)));
+                    vec![Span::styled(format!("  {raw_line}"), style)]
+                };
+                if is_last_streaming && idx == last_line_idx {
+                    spans.push(Span::styled("▍", Style::default().fg(Color::Cyan)));
                 }
+                lines.push(Line::from(spans));
             }
             lines.push(Line::from(""));
         }
@@ -470,32 +647,96 @@ impl TuiApp {
             .scroll((scroll, 0));
         frame.render_widget(transcript, chunks[1]);
 
-        // 3. Input bar
+        // 3. Input bar + clickable [Send]/[Steer] and optional [Stop] buttons
+        let input_cols = if self.turn_state == UiTurnState::Active {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Min(16),
+                    Constraint::Length(10),
+                    Constraint::Length(9),
+                ])
+                .split(chunks[2])
+        } else {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(16), Constraint::Length(10)])
+                .split(chunks[2])
+        };
+        self.hit_map.btn_send = input_cols[1];
+        if self.turn_state == UiTurnState::Active {
+            self.hit_map.btn_abort = Some(input_cols[2]);
+        }
+
         let input_title = match self.turn_state {
             UiTurnState::Active => "Steer (Enter) | FollowUp (Ctrl+F) | Abort (Esc)",
-            UiTurnState::Parked => "Approval Required (press y or n)",
-            _ => "Prompt (Enter to send)",
+            UiTurnState::Parked => "Approval Required (click or press y / n)",
+            _ => "Prompt (Enter or click Send)",
         };
-        let input_box = Paragraph::new(self.input.as_str())
+        let cursor_glyph =
+            if self.turn_state != UiTurnState::Parked && (self.tick_count / 10).is_multiple_of(2) {
+                "▏"
+            } else {
+                " "
+            };
+        let input_box = Paragraph::new(format!("{}{cursor_glyph}", self.input))
             .block(Block::default().borders(Borders::ALL).title(input_title));
-        frame.render_widget(input_box, chunks[2]);
+        frame.render_widget(input_box, input_cols[0]);
+
+        let send_label = if self.turn_state == UiTurnState::Active {
+            " Steer "
+        } else {
+            " Send "
+        };
+        let send_btn = Paragraph::new(Line::from(Span::styled(
+            send_label,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .block(Block::default().borders(Borders::ALL));
+        frame.render_widget(send_btn, input_cols[1]);
+
+        if self.turn_state == UiTurnState::Active {
+            let stop_btn = Paragraph::new(Line::from(Span::styled(
+                " Stop ",
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .block(Block::default().borders(Borders::ALL));
+            frame.render_widget(stop_btn, input_cols[2]);
+        }
 
         // 4. Footer status bar
-        let status = self
-            .status_notice
-            .as_deref()
-            .unwrap_or("Ctrl+R: reasoning | PgUp/PgDn: scroll | Ctrl+Q: quit");
+        let status = self.status_notice.as_deref().unwrap_or(
+            "Click buttons or use Ctrl+R: reasoning | Wheel/PgUp/PgDn: scroll | Ctrl+Q: quit",
+        );
         let footer = Paragraph::new(Line::from(Span::styled(
             status,
             Style::default().fg(Color::DarkGray),
         )));
         frame.render_widget(footer, chunks[3]);
 
-        // Optional Confirm approval overlay
+        // Optional Confirm approval overlay with clickable Approve / Deny buttons
         if let Some((turn_id, reason)) = &self.parked_confirm {
-            let modal_area = centered_rect(70, 30, area);
+            let modal_area = centered_rect(70, 35, area);
             frame.render_widget(Clear, modal_area);
-            let modal = Paragraph::new(vec![
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .title("PolicyGate Confirm")
+                .style(Style::default().fg(Color::Yellow));
+            let inner = outer.inner(modal_area);
+            frame.render_widget(outer, modal_area);
+
+            let modal_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(3)])
+                .split(inner);
+
+            let body = Paragraph::new(vec![
                 Line::from(Span::styled(
                     format!("Turn #{turn_id} requires confirmation:"),
                     Style::default()
@@ -504,22 +745,40 @@ impl TuiApp {
                 )),
                 Line::from(""),
                 Line::from(reason.as_str()),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[y] Approve   [n / Esc] Deny",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )),
             ])
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("PolicyGate Confirm")
-                    .style(Style::default().fg(Color::Yellow)),
-            )
             .wrap(Wrap { trim: false });
-            frame.render_widget(modal, modal_area);
+            frame.render_widget(body, modal_rows[0]);
+
+            let btn_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(45),
+                    Constraint::Percentage(10),
+                    Constraint::Percentage(45),
+                ])
+                .split(modal_rows[1]);
+            self.hit_map.modal_approve = Some(btn_cols[0]);
+            self.hit_map.modal_deny = Some(btn_cols[2]);
+
+            let approve_btn = Paragraph::new(Line::from(Span::styled(
+                " [y] Approve ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .block(Block::default().borders(Borders::ALL));
+            frame.render_widget(approve_btn, btn_cols[0]);
+
+            let deny_btn = Paragraph::new(Line::from(Span::styled(
+                " [n] Deny ",
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .block(Block::default().borders(Borders::ALL));
+            frame.render_widget(deny_btn, btn_cols[2]);
         }
     }
 }
@@ -551,7 +810,7 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
         Ok(Self { terminal })
@@ -561,7 +820,11 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = self.terminal.show_cursor();
     }
 }
@@ -576,14 +839,16 @@ where
     let mut app = TuiApp::new(cfg);
 
     loop {
+        app.tick();
         app.poll_events(stream, 32);
         guard.terminal.draw(|frame| app.render(frame))?;
 
-        if event::poll(Duration::from_millis(33))?
-            && let Event::Key(key) = event::read()?
-            && app.handle_key(key, sub) == TuiAction::Quit
-        {
-            break;
+        if event::poll(Duration::from_millis(33))? {
+            match event::read()? {
+                Event::Key(key) if app.handle_key(key, sub) == TuiAction::Quit => break,
+                Event::Mouse(mouse) if app.handle_mouse(mouse, sub) == TuiAction::Quit => break,
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -692,5 +957,67 @@ mod tests {
         });
         app.poll_events(&mut queue, 16);
         assert_eq!(app.turn_state, UiTurnState::Idle);
+    }
+
+    #[test]
+    fn tui_app_mouse_clicks_and_spinner_animation_work() {
+        let wi = WorkItemId(7);
+        let mut queue = BoundedSurfaceQueue::new(wi, 8, 32);
+        let mut app = TuiApp::new(sample_cfg());
+        let backend = TestBackend::new(100, 28);
+        let mut term = Terminal::new(backend).expect("test terminal");
+
+        // Render once to populate hit_map
+        term.draw(|f| app.render(f)).expect("initial render");
+        assert!(app.show_reasoning);
+
+        // Click [Think: ON] button -> toggles reasoning OFF
+        let think_rect = app.hit_map.btn_reasoning;
+        let click = |r: Rect| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + 1,
+            row: r.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            app.handle_mouse(click(think_rect), &mut queue),
+            TuiAction::Continue
+        );
+        assert!(!app.show_reasoning);
+
+        // Type prompt and click [Send]
+        for c in "ping".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut queue);
+        }
+        let send_rect = app.hit_map.btn_send;
+        assert_eq!(
+            app.handle_mouse(click(send_rect), &mut queue),
+            TuiAction::Continue
+        );
+        let sub = queue.pop_immediate_or_control().expect("NewTurn via click");
+        assert!(matches!(sub.kind, SubmissionKind::NewTurn { ref text } if text == "ping"));
+
+        // Start turn + advance tick -> braille spinner renders in header
+        queue.push_event(SurfaceEvent::TurnStarted { turn_id: TurnId(1) });
+        app.poll_events(&mut queue, 8);
+        app.tick();
+        app.tick();
+        term.draw(|f| app.render(f)).expect("active spinner render");
+        let active_buf: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(active_buf.contains("ACTIVE"));
+        assert!(active_buf.contains(SPINNER_FRAMES[1]));
+
+        // Click [Quit] -> returns Quit
+        let quit_rect = app.hit_map.btn_quit;
+        assert_eq!(
+            app.handle_mouse(click(quit_rect), &mut queue),
+            TuiAction::Quit
+        );
     }
 }
