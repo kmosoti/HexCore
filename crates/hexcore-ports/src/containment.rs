@@ -64,6 +64,7 @@ pub struct ConfinedCommand {
     pub args: Vec<String>,
     pub workspace_root: String,
     pub is_mcp_server: bool,
+    pub masked_rel_paths: Vec<String>,
 }
 
 /// Bounded child output returned across anonymous OS pipes.
@@ -637,6 +638,7 @@ mod tests {
                                 args: vec![args.canonical_json],
                                 workspace_root: String::from("/workspace"),
                                 is_mcp_server: false,
+                                masked_rel_paths: Vec::new(),
                             },
                             guard.proof(),
                             proof,

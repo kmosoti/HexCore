@@ -27,8 +27,12 @@ use hexcore_workspace::read::{
 };
 use hexcore_workspace::search::{self, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_HITS, SearchOptions};
 use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError, WorkspaceTools};
+use serde::Serialize;
 
 use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
+use crate::probes::{
+    exec_profile_probe, exec_verify_probe, profile_probe_tool_spec, verify_probe_tool_spec,
+};
 
 /// Bridges `hexcore_arena::SessionSpillStore` into `hexcore_workspace::SpillStore`
 /// without introducing a lateral adapter dependency (`xtask arch` Rule 3).
@@ -95,10 +99,28 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
         ToolSpec {
             name: String::from("read_outline"),
             description: String::from(
-                "Extracts top-level lexical declarations (`fn`, `struct`, `enum`, `trait`, `impl`, `mod`) with 1-based line spans.",
+                "Extracts top-level lexical declarations (`fn`, `struct`, `enum`, `trait`, `impl`, `mod`) with 1-based line spans (`repo` optional if single repo). Pair with `read_slice` or `read_symbol` before citing behavior.",
             ),
             parameters_json: String::from(
                 "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"}},\"required\":[\"rel_path\"]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("read_symbol"),
+            description: String::from(
+                "Extracts exact implementation bodies (<= 16 KiB) for declarations matching `symbol`, including preceding doc comments (`repo` optional if single repo).",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"rel_path\":{\"type\":\"string\"},\"subpath\":{\"type\":\"string\"},\"max_matches\":{\"type\":\"integer\"}},\"required\":[\"symbol\"]}",
+            ),
+        },
+        ToolSpec {
+            name: String::from("workspace_manifest"),
+            description: String::from(
+                "Returns registered `--repo` aliases, `.hexcore/` scope bounds, and milestone status (`O(R + M)`).",
+            ),
+            parameters_json: String::from(
+                "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
             ),
         },
         ToolSpec {
@@ -146,6 +168,7 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
                 "{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"integer\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"},\"regex\":{\"type\":\"string\"}},\"required\":[\"handle\"]}",
             ),
         },
+        verify_probe_tool_spec(),
     ];
     if allow_write {
         specs.push(ToolSpec {
@@ -166,6 +189,7 @@ pub fn workspace_tool_specs(allow_write: bool) -> Vec<ToolSpec> {
                 "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"always_spill\":{\"type\":\"boolean\"}},\"required\":[\"program\"]}",
             ),
         });
+        specs.push(profile_probe_tool_spec());
     }
     specs
 }
@@ -174,6 +198,8 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "read_slice",
     "read_batch",
     "read_outline",
+    "read_symbol",
+    "workspace_manifest",
     "search_literals",
     "search_regex",
     "search_files",
@@ -181,6 +207,8 @@ const WORKSPACE_TOOL_NAMES: &[&str] = &[
     "patch_apply",
     "exec_command",
     "arena_slice",
+    "verify_probe",
+    "profile_probe",
 ];
 
 /// Tier 0 deterministic confinement and write-posture policy evaluator.
@@ -207,7 +235,11 @@ impl WorkspacePolicyEvaluator {
         match alias {
             Some(repo) => {
                 if !self.allowed_repos.contains(repo) {
-                    return Some(Self::deny(format!("unregistered `--repo` alias `{repo}`")));
+                    let valid: Vec<&str> = self.allowed_repos.iter().map(String::as_str).collect();
+                    return Some(Self::deny(format!(
+                        "unregistered `--repo` alias `{repo}`; registered aliases: [{}]",
+                        valid.join(", ")
+                    )));
                 }
             }
             None if self.allowed_repos.len() == 1 => {}
@@ -215,9 +247,11 @@ impl WorkspacePolicyEvaluator {
                 return Some(Self::deny("no `--repo` workspace is registered"));
             }
             None => {
-                return Some(Self::deny(
-                    "missing required `repo` alias (multiple `--repo` mounts active)",
-                ));
+                let valid: Vec<&str> = self.allowed_repos.iter().map(String::as_str).collect();
+                return Some(Self::deny(format!(
+                    "missing required `repo` alias (multiple `--repo` mounts active: [{}])",
+                    valid.join(", ")
+                )));
             }
         }
         if require_rel && obj.field("rel_path").and_then(Json::as_str).is_none() {
@@ -262,7 +296,11 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
             return Self::deny("forbidden secret/metadata target");
         }
 
-        if matches!(args.tool_name.as_str(), "patch_apply" | "exec_command") && !self.allow_write {
+        if matches!(
+            args.tool_name.as_str(),
+            "patch_apply" | "exec_command" | "profile_probe"
+        ) && !self.allow_write
+        {
             return Self::deny(format!(
                 "`{}` disabled in ReadOnly posture; pass `--allow-write` to enable",
                 args.tool_name
@@ -284,11 +322,34 @@ impl PolicyEvaluator for WorkspacePolicyEvaluator {
                     return v;
                 }
             }
-            "search_literals" | "search_regex" | "search_files" | "exec_command" => {
+            "search_literals" | "search_regex" | "search_files" | "exec_command"
+            | "read_symbol" | "profile_probe" => {
                 if let Some(v) = self.check_repo_and_paths(&parsed, false, false) {
                     return v;
                 }
             }
+            "verify_probe" => {
+                if let Some(v) = self.check_repo_and_paths(&parsed, false, false) {
+                    return v;
+                }
+                if let Some(target) = parsed.field("target").and_then(Json::as_str)
+                    && !is_safe_rel_path(target)
+                {
+                    return Self::deny(format!("unsafe relative path `{target}` in `target`"));
+                }
+                if let Some(files) = parsed.field("hunks_by_file").and_then(Json::as_array) {
+                    for item in files {
+                        if let Some(rel) = item.field("rel_path").and_then(Json::as_str)
+                            && !is_safe_rel_path(rel)
+                        {
+                            return Self::deny(format!(
+                                "unsafe relative path `{rel}` in `hunks_by_file`"
+                            ));
+                        }
+                    }
+                }
+            }
+            "workspace_manifest" => {}
             "read_batch" => {
                 let Some(reqs) = parsed.field("requests").and_then(Json::as_array) else {
                     return Self::deny("missing required `requests` array");
@@ -423,11 +484,34 @@ pub fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> 
 /// Counts `(verified, invalid)` repository path citations across inline tokens and Markdown links.
 #[must_use]
 pub fn verify_citations(text: &str, repos: &BTreeMap<String, PathBuf>) -> (u32, u32) {
+    let (grounded, ungrounded, invalid) = verify_grounded_citations_inner(text, repos, None);
+    (grounded.saturating_add(ungrounded), invalid)
+}
+
+/// Counts `(verified_grounded, ungrounded_existing, invalid)` repository path citations.
+///
+/// Citations matching an existing confined path count as `verified_grounded` only when
+/// present in `verified_read_paths` (`<alias>:<rel_path>`).
+#[must_use]
+pub fn verify_grounded_citations(
+    text: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    verified_read_paths: &BTreeSet<String>,
+) -> (u32, u32, u32) {
+    verify_grounded_citations_inner(text, repos, Some(verified_read_paths))
+}
+
+fn verify_grounded_citations_inner(
+    text: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    verified_reads: Option<&BTreeSet<String>>,
+) -> (u32, u32, u32) {
     if repos.is_empty() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let mut seen = BTreeSet::new();
     let mut verified = 0u32;
+    let mut ungrounded = 0u32;
     let mut invalid = 0u32;
 
     for raw_tok in text.split(|c: char| {
@@ -486,13 +570,19 @@ pub fn verify_citations(text: &str, repos: &BTreeMap<String, PathBuf>) -> (u32, 
                 .get(&alias)
                 .is_some_and(|root| resolve_confined_path(root, &rel).is_ok())
             {
-                verified = verified.saturating_add(1);
+                if let Some(reads) = verified_reads
+                    && !reads.contains(&canonical_cite_key(&alias, &rel))
+                {
+                    ungrounded = ungrounded.saturating_add(1);
+                } else {
+                    verified = verified.saturating_add(1);
+                }
             } else {
                 invalid = invalid.saturating_add(1);
             }
         }
     }
-    (verified, invalid)
+    (verified, ungrounded, invalid)
 }
 
 pub(crate) fn json_error(msg: &str) -> String {
@@ -507,7 +597,7 @@ fn canonical_cite_key(alias: &str, rel: &str) -> String {
     format!("{alias}:{clean}")
 }
 
-fn resolve_repo_entry<'a>(
+pub(crate) fn resolve_repo_entry<'a>(
     parsed: &Json,
     repos: &'a BTreeMap<String, PathBuf>,
 ) -> Result<(&'a str, &'a PathBuf), (String, bool, bool)> {
@@ -527,8 +617,12 @@ fn resolve_repo_entry<'a>(
         }
     };
     let Some((k, root)) = repos.get_key_value(alias) else {
+        let valid: Vec<&str> = repos.keys().map(String::as_str).collect();
         return Err((
-            json_error(&format!("unknown repo alias `{alias}`")),
+            json_error(&format!(
+                "unknown repo alias `{alias}`; registered aliases: [{}]",
+                valid.join(", ")
+            )),
             false,
             false,
         ));
@@ -583,31 +677,68 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 ///
 /// Returns `(result_json, ok, schema_error)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_workspace_tool<S: OsSandboxPort>(
+pub(crate) fn execute_workspace_tool<S, G>(
     name: &str,
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     default_search_roots: &[String],
+    hierarchy: Option<&ContextHierarchy>,
     step_arena: &StepArena,
     spill: &mut SessionSpillStore,
     sandbox: &mut S,
     lease_proof: &ActiveLeaseProof,
     gate_proof: RuntimeGatedProof,
+    mint_extra_gate: G,
     verified_read_paths: &mut BTreeSet<String>,
-) -> (String, bool, bool) {
+) -> (String, bool, bool)
+where
+    S: OsSandboxPort,
+    G: FnMut() -> Result<RuntimeGatedProof, String>,
+{
+    let masked_rel_paths: &[String] = hierarchy
+        .map(|h| h.out_of_scope_prefixes.as_slice())
+        .unwrap_or(&[]);
     match name {
         "read_slice" => exec_read_slice(args_json, repos, verified_read_paths),
         "read_batch" => exec_read_batch(args_json, repos, verified_read_paths),
-        "read_outline" => exec_read_outline(args_json, repos, verified_read_paths),
+        "read_outline" => exec_read_outline(args_json, repos),
+        "read_symbol" => exec_read_symbol(args_json, repos, verified_read_paths),
+        "workspace_manifest" => exec_workspace_manifest(repos, hierarchy),
         "search_literals" => exec_search_literals(args_json, repos, default_search_roots),
         "search_regex" => exec_search_regex(args_json, repos, default_search_roots),
         "search_files" => exec_search_files(args_json, repos, default_search_roots),
         "patch_validate" => exec_patch_validate(args_json, repos, step_arena),
         "patch_apply" => exec_patch_apply(args_json, repos, step_arena, lease_proof, gate_proof),
-        "exec_command" => {
-            exec_confined_command(args_json, repos, spill, sandbox, lease_proof, gate_proof)
-        }
+        "exec_command" => exec_confined_command(
+            args_json,
+            repos,
+            masked_rel_paths,
+            spill,
+            sandbox,
+            lease_proof,
+            gate_proof,
+        ),
         "arena_slice" => exec_arena_slice(args_json, spill),
+        "verify_probe" => exec_verify_probe(
+            args_json,
+            repos,
+            hierarchy,
+            step_arena,
+            spill,
+            sandbox,
+            lease_proof,
+            gate_proof,
+        ),
+        "profile_probe" => exec_profile_probe(
+            args_json,
+            repos,
+            masked_rel_paths,
+            spill,
+            sandbox,
+            lease_proof,
+            gate_proof,
+            mint_extra_gate,
+        ),
         _ => (
             json_error(&format!("unknown workspace tool `{name}`")),
             false,
@@ -753,11 +884,7 @@ fn exec_read_batch(
     (out, true, false)
 }
 
-fn exec_read_outline(
-    args_json: &str,
-    repos: &BTreeMap<String, PathBuf>,
-    verified_read_paths: &mut BTreeSet<String>,
-) -> (String, bool, bool) {
+fn exec_read_outline(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
@@ -774,7 +901,6 @@ fn exec_read_outline(
     };
     match read::outline(&tools, rel) {
         Ok(items) => {
-            verified_read_paths.insert(canonical_cite_key(alias, rel));
             let mut out = String::from("{\"ok\":true,\"repo\":");
             push_json_escaped(&mut out, alias);
             out.push_str(",\"rel_path\":");
@@ -797,6 +923,140 @@ fn exec_read_outline(
             (out, true, false)
         }
         Err(err) => (json_error(&err.to_string()), false, false),
+    }
+}
+
+#[derive(Serialize)]
+struct SymbolMatchEntry {
+    rel_path: String,
+    kind: &'static str,
+    name: String,
+    decl_start_line: usize,
+    decl_end_line: usize,
+    start_line: usize,
+    end_line: usize,
+    truncated: bool,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct ReadSymbolReport {
+    ok: bool,
+    repo: String,
+    symbol: String,
+    matches: Vec<SymbolMatchEntry>,
+}
+
+fn exec_read_symbol(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    verified_read_paths: &mut BTreeSet<String>,
+) -> (String, bool, bool) {
+    let Ok(parsed) = Json::parse(args_json) else {
+        return (json_error("invalid arguments JSON"), false, true);
+    };
+    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let Some(symbol) = parsed.field("symbol").and_then(Json::as_str) else {
+        return (json_error("missing `symbol`"), false, true);
+    };
+    let kind_filter = parsed.field("kind").and_then(Json::as_str);
+    let rel_path = parsed.field("rel_path").and_then(Json::as_str);
+    let subpath = parsed.field("subpath").and_then(Json::as_str);
+    let max_matches = parsed
+        .field("max_matches")
+        .and_then(Json::as_u64_lenient)
+        .map_or(2, |n| n as usize);
+    let tools = match open_tools_for_repo(root) {
+        Ok(t) => t,
+        Err(e) => return (json_error(&e), false, false),
+    };
+    match read::read_symbol(&tools, symbol, kind_filter, rel_path, subpath, max_matches) {
+        Ok(found) => {
+            let mut entries = Vec::with_capacity(found.len());
+            for m in found {
+                verified_read_paths.insert(canonical_cite_key(alias, &m.path));
+                entries.push(SymbolMatchEntry {
+                    rel_path: m.path,
+                    kind: m.kind.as_str(),
+                    name: m.name,
+                    decl_start_line: m.decl_start_line,
+                    decl_end_line: m.decl_end_line,
+                    start_line: m.window.start_line,
+                    end_line: m.window.end_line,
+                    truncated: m.window.truncated,
+                    content: m.window.content,
+                });
+            }
+            let report = ReadSymbolReport {
+                ok: true,
+                repo: alias.to_owned(),
+                symbol: symbol.to_owned(),
+                matches: entries,
+            };
+            match serde_json::to_string(&report) {
+                Ok(json) => (json, true, false),
+                Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
+            }
+        }
+        Err(err) => (json_error(&err.to_string()), false, false),
+    }
+}
+
+#[derive(Serialize)]
+struct MilestoneManifestEntry {
+    id: String,
+    completed: bool,
+    command: String,
+}
+
+#[derive(Serialize)]
+struct HierarchyManifestEntry {
+    active_initiative: Option<String>,
+    out_of_scope_prefixes: Vec<String>,
+    allowed_paths: Vec<String>,
+    milestones: Vec<MilestoneManifestEntry>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceManifestReport {
+    ok: bool,
+    repo_aliases: Vec<String>,
+    default_repo: Option<String>,
+    hierarchy: Option<HierarchyManifestEntry>,
+}
+
+fn exec_workspace_manifest(
+    repos: &BTreeMap<String, PathBuf>,
+    hierarchy: Option<&ContextHierarchy>,
+) -> (String, bool, bool) {
+    let repo_aliases: Vec<String> = repos.keys().cloned().collect();
+    let default_repo = (repo_aliases.len() == 1).then(|| repo_aliases[0].clone());
+    let hierarchy_entry = hierarchy.map(|h| HierarchyManifestEntry {
+        active_initiative: h.active_initiative.clone(),
+        out_of_scope_prefixes: h.out_of_scope_prefixes.clone(),
+        allowed_paths: h.allowed_paths.clone(),
+        milestones: h
+            .milestones
+            .iter()
+            .map(|m| MilestoneManifestEntry {
+                id: m.id.clone(),
+                completed: m.completed,
+                command: m.command.clone(),
+            })
+            .collect(),
+    });
+    let report = WorkspaceManifestReport {
+        ok: true,
+        repo_aliases,
+        default_repo,
+        hierarchy: hierarchy_entry,
+    };
+    match serde_json::to_string(&report) {
+        Ok(json) => (json, true, false),
+        Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
     }
 }
 
@@ -1129,6 +1389,7 @@ fn exec_patch_apply(
 fn exec_confined_command<S: OsSandboxPort>(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
+    masked_rel_paths: &[String],
     spill: &mut SessionSpillStore,
     sandbox: &mut S,
     lease_proof: &ActiveLeaseProof,
@@ -1182,6 +1443,7 @@ fn exec_confined_command<S: OsSandboxPort>(
         args,
         workspace_root: root.to_string_lossy().into_owned(),
         is_mcp_server: false,
+        masked_rel_paths: masked_rel_paths.to_vec(),
     };
     let mut bridge = ArenaSpillBridge(spill);
     match exec::command(
@@ -1369,15 +1631,103 @@ mod tests {
             "{\"pattern\":\"fn beta_fn\"}",
             &repos,
             &[],
+            None,
             &step_arena,
             &mut spill,
             &mut sbx,
             guard.proof(),
             proof,
+            || Err(String::from("unused")),
             &mut reads,
         );
         assert!(re_ok);
         assert!(re_json.contains("src/lib.rs"));
+
+        let GateDecision::Cleared { proof: p_out, .. } = ro_gate.evaluate(ResolvedArgs {
+            tool_name: String::from("read_outline"),
+            call_id: String::from("3b"),
+            canonical_json: String::from("{\"rel_path\":\"src/lib.rs\"}"),
+        }) else {
+            panic!("expected cleared read_outline");
+        };
+        let (out_json, out_ok, _) = execute_workspace_tool(
+            "read_outline",
+            "{\"rel_path\":\"src/lib.rs\"}",
+            &repos,
+            &[],
+            None,
+            &step_arena,
+            &mut spill,
+            &mut sbx,
+            guard.proof(),
+            p_out,
+            || Err(String::from("unused")),
+            &mut reads,
+        );
+        assert!(out_ok);
+        assert!(out_json.contains("beta_fn"));
+        assert!(!reads.contains("app:src/lib.rs"));
+
+        let GateDecision::Cleared { proof: p_sym, .. } = ro_gate.evaluate(ResolvedArgs {
+            tool_name: String::from("read_symbol"),
+            call_id: String::from("3c"),
+            canonical_json: String::from("{\"symbol\":\"beta_fn\"}"),
+        }) else {
+            panic!("expected cleared read_symbol");
+        };
+        let (sym_json, sym_ok, _) = execute_workspace_tool(
+            "read_symbol",
+            "{\"symbol\":\"beta_fn\"}",
+            &repos,
+            &[],
+            None,
+            &step_arena,
+            &mut spill,
+            &mut sbx,
+            guard.proof(),
+            p_sym,
+            || Err(String::from("unused")),
+            &mut reads,
+        );
+        assert!(sym_ok);
+        assert!(sym_json.contains("10"));
+        assert!(reads.contains("app:src/lib.rs"));
+
+        let (vc, uc, ic) = verify_grounded_citations("see app:src/lib.rs", &repos, &reads);
+        assert_eq!((vc, uc, ic), (1, 0, 0));
+
+        let GateDecision::Cleared { proof: p_man, .. } = ro_gate.evaluate(ResolvedArgs {
+            tool_name: String::from("workspace_manifest"),
+            call_id: String::from("3d"),
+            canonical_json: String::from("{}"),
+        }) else {
+            panic!("expected cleared workspace_manifest");
+        };
+        let (man_json, man_ok, _) = execute_workspace_tool(
+            "workspace_manifest",
+            "{}",
+            &repos,
+            &[],
+            None,
+            &step_arena,
+            &mut spill,
+            &mut sbx,
+            guard.proof(),
+            p_man,
+            || Err(String::from("unused")),
+            &mut reads,
+        );
+        assert!(man_ok);
+        assert!(man_json.contains("\"default_repo\":\"app\""));
+
+        assert!(matches!(
+            ro_gate.evaluate(ResolvedArgs {
+                tool_name: String::from("read_slice"),
+                call_id: String::from("3e"),
+                canonical_json: String::from("{\"repo\":\"wrong\",\"rel_path\":\"src/lib.rs\"}"),
+            }),
+            GateDecision::Denied { ref reason, .. } if reason.contains("registered aliases: [app]")
+        ));
 
         let GateDecision::Cleared { proof: p2, .. } = ro_gate.evaluate(ResolvedArgs {
             tool_name: String::from("read_batch"),
@@ -1391,11 +1741,13 @@ mod tests {
             "{\"requests\":[{\"rel_path\":\"src/lib.rs\"}]}",
             &repos,
             &[],
+            None,
             &step_arena,
             &mut spill,
             &mut sbx,
             guard.proof(),
             p2,
+            || Err(String::from("unused")),
             &mut reads,
         );
         assert!(batch_ok);
@@ -1416,11 +1768,13 @@ mod tests {
             "{\"rel_path\":\"src/lib.rs\",\"hunks\":[{\"search\":\"    10\",\"replace\":\"    99\"}]}",
             &repos,
             &[],
+            None,
             &step_arena,
             &mut spill,
             &mut sbx,
             guard.proof(),
             p3,
+            || Err(String::from("unused")),
             &mut reads,
         );
         assert!(val_ok);
@@ -1434,6 +1788,115 @@ mod tests {
         let (files_json, files_ok, _) = exec_search_files("{\"glob\":\"**/*.rs\"}", &repos, &[]);
         assert!(files_ok);
         assert!(files_json.contains("src/lib.rs"));
+
+        // `profile_probe` must be denied in ReadOnly posture; `verify_probe` is allowed.
+        assert!(matches!(
+            ro_gate.evaluate(ResolvedArgs {
+                tool_name: String::from("profile_probe"),
+                call_id: String::from("6a"),
+                canonical_json: String::from("{\"program\":\"/usr/bin/true\"}"),
+            }),
+            GateDecision::Denied { .. }
+        ));
+        if Path::new("/usr/bin/cc").is_file() && sbx.verify_confinement().is_ok() {
+            fs::write(repo.join("src/check.c"), "int ok_fn(void) { return 7; }\n").unwrap();
+            let bad_args = "{\"mode\":\"compile\",\"target\":\"src/check.c\",\"hunks_by_file\":[{\"rel_path\":\"src/check.c\",\"hunks\":[{\"search\":\"int ok_fn(void) { return 7; }\",\"replace\":\"int ok_fn(void) { return BAD_SYM; }\"}]}]}";
+            let GateDecision::Cleared { proof: p_bad, .. } = ro_gate.evaluate(ResolvedArgs {
+                tool_name: String::from("verify_probe"),
+                call_id: String::from("6b"),
+                canonical_json: String::from(bad_args),
+            }) else {
+                panic!("expected cleared verify_probe");
+            };
+            let (bad_json, bad_ok, _) = execute_workspace_tool(
+                "verify_probe",
+                bad_args,
+                &repos,
+                &[],
+                None,
+                &step_arena,
+                &mut spill,
+                &mut sbx,
+                guard.proof(),
+                p_bad,
+                || Err(String::from("unused")),
+                &mut reads,
+            );
+            assert!(!bad_ok, "broken C hunk should fail compile: {bad_json}");
+            assert!(
+                bad_json.contains("\"staged_ephemerally\":true"),
+                "expected staged_ephemerally in: {bad_json}"
+            );
+            assert_eq!(
+                fs::read_to_string(repo.join("src/check.c")).unwrap(),
+                "int ok_fn(void) { return 7; }\n"
+            );
+
+            let good_args = "{\"mode\":\"compile\",\"target\":\"src/check.c\",\"hunks_by_file\":[{\"rel_path\":\"src/check.c\",\"hunks\":[{\"search\":\"int ok_fn(void) { return 7; }\",\"replace\":\"int ok_fn(void) { return 42; }\"}]}]}";
+            let GateDecision::Cleared { proof: p_good, .. } = ro_gate.evaluate(ResolvedArgs {
+                tool_name: String::from("verify_probe"),
+                call_id: String::from("6c"),
+                canonical_json: String::from(good_args),
+            }) else {
+                panic!("expected cleared verify_probe");
+            };
+            let (good_json, good_ok, _) = execute_workspace_tool(
+                "verify_probe",
+                good_args,
+                &repos,
+                &[],
+                None,
+                &step_arena,
+                &mut spill,
+                &mut sbx,
+                guard.proof(),
+                p_good,
+                || Err(String::from("unused")),
+                &mut reads,
+            );
+            assert!(good_ok, "valid C hunk should compile: {good_json}");
+            assert_eq!(
+                fs::read_to_string(repo.join("src/check.c")).unwrap(),
+                "int ok_fn(void) { return 7; }\n"
+            );
+
+            let mut rw_gate = build_workspace_policy_gate(&repos, true);
+            let prof_args = "{\"program\":\"/usr/bin/true\",\"runs\":3}";
+            let GateDecision::Cleared { proof: p_prof, .. } = rw_gate.evaluate(ResolvedArgs {
+                tool_name: String::from("profile_probe"),
+                call_id: String::from("6d"),
+                canonical_json: String::from(prof_args),
+            }) else {
+                panic!("expected cleared profile_probe");
+            };
+            let mut n = 0u32;
+            let (prof_json, prof_ok, _) = execute_workspace_tool(
+                "profile_probe",
+                prof_args,
+                &repos,
+                &[],
+                None,
+                &step_arena,
+                &mut spill,
+                &mut sbx,
+                guard.proof(),
+                p_prof,
+                || {
+                    n += 1;
+                    match rw_gate.evaluate(ResolvedArgs {
+                        tool_name: String::from("profile_probe"),
+                        call_id: format!("6d-{n}"),
+                        canonical_json: String::from(prof_args),
+                    }) {
+                        GateDecision::Cleared { proof, .. } => Ok(proof),
+                        other => Err(format!("denied: {other:?}")),
+                    }
+                },
+                &mut reads,
+            );
+            assert!(prof_ok, "profile_probe failed: {prof_json}");
+            assert!(prof_json.contains("\"runs\":3"));
+        }
 
         drop(guard);
         let _ = fs::remove_dir_all(&base);

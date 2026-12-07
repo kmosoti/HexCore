@@ -445,3 +445,59 @@ mod tests {
         assert_eq!(dedup.committed_seq, 3);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_single_writer_exclusivity_and_monotonic_epoch() {
+        let initial_epoch: u64 = kani::any();
+        kani::assume(initial_epoch < u64::MAX);
+        let w1 = WorkerId(kani::any());
+        let w2 = WorkerId(kani::any());
+        let queried: u64 = kani::any();
+
+        let mut lease = LeaseState::new(WorkItemId(1));
+        lease.epoch = initial_epoch;
+        let guard = lease
+            .claim_lease(w1, initial_epoch)
+            .expect("matching epoch claim succeeds");
+        assert_eq!(lease.epoch, initial_epoch + 1);
+        assert!(matches!(
+            lease.claim_lease(w2, lease.epoch),
+            Err(LeaseError::AlreadyHeld { .. })
+        ));
+        let val = lease.validate_active_epoch(queried);
+        if queried == initial_epoch + 1 {
+            assert!(val.is_ok());
+        } else {
+            assert!(matches!(val, Err(LeaseError::StaleFenceEpoch { .. })));
+        }
+        guard.commit(&mut lease).expect("commit releases lease");
+    }
+
+    #[kani::proof]
+    fn kani_fenced_lease_rejects_stale_epochs() {
+        let cur_epoch: u64 = kani::any();
+        kani::assume(cur_epoch > 0 && cur_epoch < u64::MAX);
+        let stale: u64 = kani::any();
+        kani::assume(stale < cur_epoch);
+
+        let mut lease = LeaseState::new(WorkItemId(2));
+        lease.epoch = cur_epoch;
+        lease.status = LeaseStatus::Active {
+            holder: WorkerId(1),
+            epoch: cur_epoch,
+        };
+        lease.fence();
+        assert!(matches!(
+            lease.claim_lease(WorkerId(2), stale),
+            Err(LeaseError::StaleFenceEpoch { .. })
+        ));
+        assert!(matches!(
+            lease.validate_active_epoch(cur_epoch),
+            Err(LeaseError::LeaseFenced { .. })
+        ));
+    }
+}

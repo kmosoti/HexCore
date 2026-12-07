@@ -27,10 +27,11 @@ use hexcore_ports::containment::{
 use hexcore_ports::model::ToolSpec;
 use hexcore_ports::topology::IntegrityMode;
 use hexcore_ports::verification::{
-    CheckStatus, GateDecision, HalvingBudget, TerminalReceipt, VerificationReport,
-    seal_verification,
+    CheckStatus, GateDecision, GateRejection, GateStage, HalvingBudget, TerminalReceipt,
+    VerificationReport, seal_verification,
 };
 use hexcore_sandbox::LinuxConfinedFs;
+use hexcore_verification::{CapturedOutput, audit_captured_output};
 use hexcore_workspace::sha256;
 
 use crate::session::SessionOutcome;
@@ -315,6 +316,24 @@ impl PolicyEvaluator for HierarchyPolicyEvaluator {
             return InterventionVerdict::Proceed;
         }
 
+        if args.tool_name == "verify_probe" {
+            if let Some(target) = parsed.field("target").and_then(Json::as_str)
+                && let Some(v) = self.check_out_of_scope(target)
+            {
+                return v;
+            }
+            if let Some(files) = parsed.field("hunks_by_file").and_then(Json::as_array) {
+                for item in files {
+                    if let Some(rel) = item.field("rel_path").and_then(Json::as_str)
+                        && let Some(v) = self.check_out_of_scope(rel)
+                    {
+                        return v;
+                    }
+                }
+            }
+            return InterventionVerdict::Proceed;
+        }
+
         for key in ["rel_path", "subpath"] {
             if let Some(rel) = parsed.field(key).and_then(Json::as_str) {
                 if let Some(v) = self.check_out_of_scope(rel) {
@@ -338,16 +357,16 @@ pub fn verify_milestone_tool_spec() -> ToolSpec {
     ToolSpec {
         name: String::from("verify_milestone"),
         description: String::from(
-            "Runs the active MILESTONES.md verification gate inside OS kernel confinement (`OsSandboxPort`), seals a TerminalReceipt via `seal_verification`, and atomically flips `[ ] -> [x]` only on `Accepted(CompletionProof)`.",
+            "Runs the active MILESTONES.md verification gate inside OS kernel confinement (`OsSandboxPort`), optionally asserts a seeded `negative_probe` fails, audits stdout/stderr against empty or mocked tests, and atomically flips `[ ] -> [x]` only on `Accepted(CompletionProof)`.",
         ),
         parameters_json: String::from(
-            "{\"type\":\"object\",\"properties\":{\"milestone_id\":{\"type\":\"string\",\"description\":\"Optional milestone ID (defaults to next unchecked milestone)\"}},\"required\":[]}",
+            "{\"type\":\"object\",\"properties\":{\"milestone_id\":{\"type\":\"string\",\"description\":\"Optional milestone ID (defaults to next unchecked milestone)\"},\"negative_probe\":{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"program\"]}},\"required\":[]}",
         ),
     }
 }
 
-/// Runs `verify_milestone` through `OsSandboxPort`, `seal_verification`, and
-/// `CompletionProof`-gated `ConfinedFsPort::atomic_swap_beneath`.
+/// Runs `verify_milestone` through `OsSandboxPort`, `audit_captured_output`, `seal_verification`,
+/// and `CompletionProof`-gated `ConfinedFsPort::atomic_swap_beneath`.
 pub fn execute_verify_milestone<F, S, G>(
     fs: &mut F,
     sandbox: &mut S,
@@ -355,12 +374,12 @@ pub fn execute_verify_milestone<F, S, G>(
     args_json: &str,
     lease_proof: &ActiveLeaseProof,
     gate_spawn: RuntimeGatedProof,
-    mint_commit_gate: G,
+    mut mint_gate: G,
 ) -> (String, bool)
 where
     F: ConfinedFsPort,
     S: OsSandboxPort,
-    G: FnOnce() -> Result<RuntimeGatedProof, String>,
+    G: FnMut(&str) -> Result<RuntimeGatedProof, String>,
 {
     let parsed = Json::parse(args_json).ok();
     let requested_id = parsed
@@ -419,6 +438,7 @@ where
         args: cmd_args,
         workspace_root: hierarchy.context_root.to_string_lossy().into_owned(),
         is_mcp_server: false,
+        masked_rel_paths: hierarchy.out_of_scope_prefixes.clone(),
     };
     let spawn_out = match sandbox.spawn_confined(cmd, lease_proof, gate_spawn, &confined_proof) {
         Ok(o) => o,
@@ -442,20 +462,80 @@ where
             CheckStatus::Failed
         },
     };
-    let anti_mocking_ok = !contains_mock_pass(&spawn_out.stdout_preview);
+    let audit_res = audit_captured_output(
+        IntegrityMode::Development,
+        CapturedOutput {
+            receipt: &receipt,
+            stdout: spawn_out.stdout_preview.as_bytes(),
+            stderr: spawn_out.stderr_preview.as_bytes(),
+        },
+    );
+    let anti_mocking_ok = audit_res.is_ok()
+        && !contains_mock_pass(&spawn_out.stdout_preview)
+        && !contains_mock_pass(&spawn_out.stderr_preview);
+
+    let mut negative_probe_rejection: Option<GateRejection> = None;
+    let mut challenger_passed = spawn_out.exit_code == 0;
+    if challenger_passed
+        && let Some(neg) = parsed.as_ref().and_then(|j| j.field("negative_probe"))
+        && let Some(neg_prog) = neg.field("program").and_then(Json::as_str)
+    {
+        let neg_args = neg
+            .field("args")
+            .map(Json::as_str_array)
+            .unwrap_or_default();
+        let neg_proof = match mint_gate("verify_milestone_negative_probe") {
+            Ok(p) => p,
+            Err(e) => return (json_err(&e), false),
+        };
+        let neg_cmd = ConfinedCommand {
+            program: neg_prog.to_owned(),
+            args: neg_args,
+            workspace_root: hierarchy.context_root.to_string_lossy().into_owned(),
+            is_mcp_server: false,
+            masked_rel_paths: hierarchy.out_of_scope_prefixes.clone(),
+        };
+        match sandbox.spawn_confined(neg_cmd, lease_proof, neg_proof, &confined_proof) {
+            Ok(neg_out) if neg_out.exit_code == 0 => {
+                challenger_passed = false;
+                negative_probe_rejection = Some(GateRejection {
+                    stage: GateStage::Challenger,
+                    reason: String::from(
+                        "Gettier check failed: negative_probe unexpectedly exited 0",
+                    ),
+                    failing_receipts: Vec::new(),
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return (
+                    json_err(&format!("negative_probe execution failed: {e:?}")),
+                    false,
+                );
+            }
+        }
+    }
+
+    let rejection = negative_probe_rejection.or_else(|| {
+        audit_res.err().map(|reason| GateRejection {
+            stage: GateStage::AntiMockingAuditor,
+            reason,
+            failing_receipts: vec![receipt.clone()],
+        })
+    });
     let report = VerificationReport {
         critic_passed: spawn_out.exit_code == 0,
-        challenger_passed: spawn_out.exit_code == 0,
+        challenger_passed,
         anti_mocking_passed: anti_mocking_ok,
-        required_checks_passed: spawn_out.exit_code == 0 && anti_mocking_ok,
-        rejection: None,
+        required_checks_passed: spawn_out.exit_code == 0 && anti_mocking_ok && challenger_passed,
+        rejection,
         receipts: vec![receipt],
     };
 
     let mut budget = HalvingBudget::new(1);
     match seal_verification(IntegrityMode::Development, report, &mut budget) {
         GateDecision::Accepted(completion_proof) => {
-            let gate_commit = match mint_commit_gate() {
+            let gate_commit = match mint_gate("verify_milestone_commit") {
                 Ok(g) => g,
                 Err(e) => return (json_err(&e), false),
             };
@@ -1255,7 +1335,7 @@ mod tests {
             "{}",
             guard.proof(),
             p_fail,
-            || panic!("must not mint commit gate on failed verification"),
+            |_| panic!("must not mint commit gate on failed verification"),
         );
         assert!(!fail_ok);
         assert!(fail_json.contains("\"checked_off\":false"));
@@ -1280,8 +1360,8 @@ mod tests {
             "{}",
             guard.proof(),
             p_pass,
-            || match gate.evaluate(ResolvedArgs {
-                tool_name: String::from("verify_milestone_commit"),
+            |op| match gate.evaluate(ResolvedArgs {
+                tool_name: String::from(op),
                 call_id: String::from("commit"),
                 canonical_json: String::from("{}"),
             }) {
@@ -1296,6 +1376,81 @@ mod tests {
             String::from_utf8(fake_fs.raw_file(".hexcore/MILESTONES.md").unwrap().to_vec())
                 .unwrap();
         assert!(raw_on_disk.contains("- [x] M1:"));
+    }
+
+    #[test]
+    fn verify_milestone_rejects_empty_suite_and_failing_negative_probe() {
+        let mut fake_fs = FakeConfinedFs::new();
+        fake_fs.insert_file(".hexcore/MISSION.md", b"# Mission\n".to_vec());
+        fake_fs.insert_file(".hexcore/INITIATIVE.md", b"# Init\n".to_vec());
+        fake_fs.insert_file(
+            ".hexcore/MILESTONES.md",
+            b"- [ ] M1: Unit check (`cargo test`)\n".to_vec(),
+        );
+
+        let mut h = ContextHierarchy::load(&fake_fs, ".")
+            .expect("load")
+            .expect("present");
+        let mut lease_state = LeaseState::new(WorkItemId(2));
+        let guard = lease_state.claim_lease(WorkerId(1), 0).expect("lease");
+        let mut gate = PolicyGate::new();
+
+        // 1. `"0 passed; 0 failed"` must fail `audit_captured_output` even on exit code 0.
+        let PortGateDecision::Cleared { proof: p_zero, .. } = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("verify_milestone"),
+            call_id: String::from("z1"),
+            canonical_json: String::from("{}"),
+        }) else {
+            panic!("expected cleared");
+        };
+        let mut zero_sbx = StubGateSandbox {
+            exit_code: 0,
+            stdout: String::from("test result: ok. 0 passed; 0 failed; 0 ignored"),
+        };
+        let (zero_json, zero_ok) = execute_verify_milestone(
+            &mut fake_fs,
+            &mut zero_sbx,
+            &mut h,
+            "{}",
+            guard.proof(),
+            p_zero,
+            |_| panic!("must not mint commit gate on zero-test output"),
+        );
+        assert!(!zero_ok);
+        assert!(zero_json.contains("zero tests"));
+        assert!(!h.milestones[0].completed);
+
+        // 2. Gettier negative_probe unexpectedly exiting 0 rejects completion.
+        let PortGateDecision::Cleared { proof: p_neg, .. } = gate.evaluate(ResolvedArgs {
+            tool_name: String::from("verify_milestone"),
+            call_id: String::from("n1"),
+            canonical_json: String::from("{\"negative_probe\":{\"program\":\"/usr/bin/false\"}}"),
+        }) else {
+            panic!("expected cleared");
+        };
+        let mut ok_sbx = StubGateSandbox {
+            exit_code: 0,
+            stdout: String::from("test result: ok. 3 passed"),
+        };
+        let (neg_json, neg_ok) = execute_verify_milestone(
+            &mut fake_fs,
+            &mut ok_sbx,
+            &mut h,
+            "{\"negative_probe\":{\"program\":\"/usr/bin/false\"}}",
+            guard.proof(),
+            p_neg,
+            |op| match gate.evaluate(ResolvedArgs {
+                tool_name: String::from(op),
+                call_id: String::from("n2"),
+                canonical_json: String::from("{}"),
+            }) {
+                PortGateDecision::Cleared { proof, .. } => Ok(proof),
+                other => Err(format!("denied: {other:?}")),
+            },
+        );
+        assert!(!neg_ok);
+        assert!(neg_json.contains("negative_probe"));
+        assert!(!h.milestones[0].completed);
     }
 
     #[test]

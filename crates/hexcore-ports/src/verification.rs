@@ -297,3 +297,66 @@ mod tests {
         assert_eq!(budget.rounds_used(), 0);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[cfg(any(kani, test))]
+    fn any_status() -> CheckStatus {
+        match kani::any::<u8>() % 5 {
+            0 => CheckStatus::Passed,
+            1 => CheckStatus::Failed,
+            2 => CheckStatus::NotRun,
+            3 => CheckStatus::Skipped,
+            _ => CheckStatus::Inconclusive,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn kani_halving_budget_terminates_within_64_rounds() {
+        let initial: u64 = kani::any();
+        let mut budget = HalvingBudget::new(initial);
+        let mut prev = initial;
+        while let Some(rem) = budget.on_rejection() {
+            assert!(rem < prev);
+            assert!(budget.rounds_used() <= 63);
+            prev = rem;
+        }
+        assert_eq!(budget.remaining(), 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_seal_verification_rejects_unconfined_or_failed_receipt() {
+        let critic_passed: bool = kani::any();
+        let challenger_passed: bool = kani::any();
+        let anti_mocking_passed: bool = kani::any();
+        let required_checks_passed: bool = kani::any();
+        let mode = match kani::any::<u8>() % 3 {
+            0 => IntegrityMode::Development,
+            1 => IntegrityMode::StrictFromScratchBenchmark,
+            _ => IntegrityMode::Demo,
+        };
+
+        let report = VerificationReport {
+            critic_passed,
+            challenger_passed,
+            anti_mocking_passed,
+            required_checks_passed,
+            rejection: None,
+            receipts: Vec::new(),
+        };
+        let mut budget = HalvingBudget::new(4);
+        let decision = seal_verification(mode, report, &mut budget);
+        assert!(!matches!(decision, GateDecision::Accepted(_)));
+        assert_eq!(budget.remaining(), 2);
+        assert_eq!(budget.rounds_used(), 1);
+    }
+
+    #[test]
+    fn kani_helper_status_coverage_check() {
+        let _ = any_status();
+    }
+}

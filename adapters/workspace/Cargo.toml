@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 hexcore-kernel.workspace = true
 hexcore-ports.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -651,3 +651,21 @@ mod tests {
         assert!(ConvergencePolicy::parse("bogus").is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_capability_mask_lattice_laws() {
+        let a = CapabilityMask(kani::any());
+        let b = CapabilityMask(kani::any());
+        let union = a.union(b);
+        assert!(union.contains(a));
+        assert!(union.contains(b));
+        assert_eq!(a | b, union);
+        let inter = a & b;
+        assert!(a.contains(inter));
+        assert!(b.contains(inter));
+    }
+}

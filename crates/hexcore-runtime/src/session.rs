@@ -47,7 +47,7 @@ use crate::hierarchy::{
 use crate::pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 use crate::workspace_tools::{
     build_workspace_policy_gate_with_hierarchy, execute_workspace_tool, json_error,
-    verify_citations, workspace_tool_specs,
+    verify_grounded_citations, workspace_tool_specs,
 };
 
 /// Default per-step bump arena capacity (`4 MiB`).
@@ -249,6 +249,7 @@ pub struct SessionOutcome {
     pub tool_calls: u64,
     pub tokens: TokenBreakdown,
     pub verified_citations: u32,
+    pub ungrounded_citations: u32,
     pub invalid_citations: u32,
     pub model_inefficiencies: Vec<ModelInefficiencyClass>,
     pub harness_inefficiencies: Vec<HarnessInefficiencyClass>,
@@ -328,10 +329,24 @@ impl SessionDriver {
         tools.sort_by(|a, b| a.name.cmp(&b.name));
 
         let mut sys_prompt = cfg.system_prompt.clone();
-        if !cfg.repos.is_empty() && dialect.tool_call_prior == ToolCallPrior::SerialPrior {
-            sys_prompt.push_str(
-                " Use `read_batch` to read multiple discovered files per turn rather than issuing single-file serial turns.",
-            );
+        if !cfg.repos.is_empty() {
+            let aliases: Vec<&str> = cfg.repos.keys().map(String::as_str).collect();
+            if aliases.len() == 1 {
+                sys_prompt.push_str(&format!(
+                    " Registered `--repo` alias: `{}` (`repo` defaults to `{}` when omitted; cite files as `{}:<rel_path>`).",
+                    aliases[0], aliases[0], aliases[0]
+                ));
+            } else {
+                sys_prompt.push_str(&format!(
+                    " Registered `--repo` aliases: {} (pass `repo` explicitly; cite files as `<alias>:<rel_path>`).",
+                    aliases.join(", ")
+                ));
+            }
+            if dialect.tool_call_prior == ToolCallPrior::SerialPrior {
+                sys_prompt.push_str(
+                    " Use `read_batch` to read multiple discovered files per turn rather than issuing single-file serial turns.",
+                );
+            }
         }
 
         let core_tools: Vec<CoreToolDescriptor> = tools
@@ -456,6 +471,7 @@ impl SessionDriver {
         let mut sess_model_ineff = Vec::new();
         let mut sess_harness_ineff = Vec::new();
         let mut verified_citations = 0u32;
+        let mut ungrounded_citations = 0u32;
         let mut invalid_citations = 0u32;
         let mut next_tool_num = 1u64;
 
@@ -774,8 +790,10 @@ impl SessionDriver {
             }
 
             if calls.is_empty() {
-                let (vc, ic) = verify_citations(&visible, &cfg.repos);
+                let (vc, uc, ic) =
+                    verify_grounded_citations(&visible, &cfg.repos, &verified_read_paths);
                 verified_citations = vc;
+                ungrounded_citations = uc;
                 invalid_citations = ic;
                 final_visible = visible.clone();
                 if let Err(err) = kernel_step(
@@ -1054,14 +1072,14 @@ impl SessionDriver {
                                         &args.canonical_json,
                                         &lease_proof,
                                         proof,
-                                        || match gate.evaluate(ResolvedArgs {
-                                            tool_name: String::from("verify_milestone_commit"),
-                                            call_id: format!("commit_{}", tc_id.0),
+                                        |op| match gate.evaluate(ResolvedArgs {
+                                            tool_name: String::from(op),
+                                            call_id: format!("gate_{}_{op}", tc_id.0),
                                             canonical_json: String::from("{}"),
                                         }) {
                                             GateDecision::Cleared { proof: cp, .. } => Ok(cp),
                                             other => Err(format!(
-                                                "verify_milestone commit denied by PolicyGate: {other:?}"
+                                                "verify_milestone gate denied by PolicyGate: {other:?}"
                                             )),
                                         },
                                     );
@@ -1082,16 +1100,31 @@ impl SessionDriver {
                                 .as_ref()
                                 .map(|h| h.allowed_paths.as_slice())
                                 .unwrap_or(&[]);
+                            let mut extra_idx = 0u32;
                             execute_workspace_tool(
                                 &call.name,
                                 &args.canonical_json,
                                 &cfg.repos,
                                 default_roots,
+                                hierarchy.as_ref(),
                                 &step_arena,
                                 &mut spill_store,
                                 sandbox,
                                 &lease_proof,
                                 proof,
+                                || {
+                                    extra_idx += 1;
+                                    match gate.evaluate(ResolvedArgs {
+                                        tool_name: call.name.clone(),
+                                        call_id: format!("call_{}_run_{extra_idx}", tc_id.0),
+                                        canonical_json: args.canonical_json.clone(),
+                                    }) {
+                                        GateDecision::Cleared { proof: cp, .. } => Ok(cp),
+                                        other => Err(format!(
+                                            "extra probe run denied by PolicyGate: {other:?}"
+                                        )),
+                                    }
+                                },
                                 &mut verified_read_paths,
                             )
                         };
@@ -1280,6 +1313,7 @@ impl SessionDriver {
             tool_calls: total_tool_calls,
             tokens: session_tokens,
             verified_citations,
+            ungrounded_citations,
             invalid_citations,
             model_inefficiencies: sess_model_ineff,
             harness_inefficiencies: sess_harness_ineff,
@@ -1664,6 +1698,7 @@ fn failed_outcome(
         tool_calls: 0,
         tokens: TokenBreakdown::default(),
         verified_citations: 0,
+        ungrounded_citations: 0,
         invalid_citations: 0,
         model_inefficiencies: Vec::new(),
         harness_inefficiencies: Vec::new(),
@@ -1877,7 +1912,9 @@ mod tests {
         let ro_outcome =
             SessionDriver::run(&mut ro_router, &ro_cfg, &spent, &telemetry, None, None);
         assert_eq!(ro_outcome.status, "ok");
-        assert_eq!(ro_outcome.verified_citations, 1);
+        assert_eq!(ro_outcome.verified_citations, 0);
+        assert_eq!(ro_outcome.ungrounded_citations, 1);
+        assert!(ro_outcome.verified_read_paths.is_empty());
         assert!(ro_outcome.trajectory[0].tool_executions[0].policy_denied);
         assert!(ro_outcome.trajectory[0].tool_executions[1].ok);
         assert!(
