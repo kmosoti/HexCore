@@ -5,20 +5,18 @@ mod cli;
 mod config;
 mod credentials;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use hexcore_ports::containment::SandboxBootstrapPort;
-use hexcore_ports::model::{ConvergencePolicy, ModelStreamDelta};
+use hexcore_ports::model::{ModelStreamDelta, StopReason};
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
-use hexcore_runtime::experiment::{
-    ExperimentBudget, PricingSchedule, run_state_machine_experiment,
-};
-use hexcore_runtime::farm::{FarmRunConfig, WorkItemSpec, run_farm};
-use hexcore_runtime::{PromptSessionRequest, run_prompt_session};
+use hexcore_runtime::{ModelRouter, SessionConfig, SessionDriver, canonicalize_repos};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
@@ -27,13 +25,15 @@ use llm_openai_compat::{
 use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 
 use crate::bootstrap::CliSandboxBootstrap;
-use crate::cli::{
-    AuthCommand, CliAction, CliMode, ConfigCommand, ExperimentOptions, FarmOptions, ModelsOptions,
-    RunOptions,
-};
+use crate::cli::{AuthCommand, CliAction, CliMode, ConfigCommand, ModelsOptions, RunOptions};
 
 const DEFAULT_SYSTEM_PROMPT: &str =
     "You are HexCore, a concise, accurate Sans-I/O engineering assistant.";
+
+const WORKSPACE_SYSTEM_PROMPT: &str = "\
+You are HexCore, a principal systems engineer operating inside confined workspace tools. \
+Inspect files with `read_slice`, `read_batch`, `read_outline`, `search_literals`, `search_regex`, and `search_files`. \
+Cite exact observed `<alias>:<relative_path>` files in your final response.";
 
 fn main() -> ExitCode {
     let mut bootstrap = CliSandboxBootstrap::new();
@@ -79,32 +79,6 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore models error: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        CliAction::Execute(CliMode::Experiment(opts)) => match dispatch_experiment(opts) {
-            Ok(all_passed) => {
-                if all_passed {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-            Err(err) => {
-                eprintln!("hexcore experiment error: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        CliAction::Execute(CliMode::Farm(opts)) => match dispatch_farm(*opts) {
-            Ok(ok) => {
-                if ok {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-            Err(err) => {
-                eprintln!("hexcore farm error: {err}");
                 ExitCode::FAILURE
             }
         },
@@ -292,278 +266,70 @@ fn dispatch_models(opts: ModelsOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn dispatch_experiment(opts: ExperimentOptions) -> Result<bool, String> {
+fn dispatch_run(opts: RunOptions) -> Result<(), String> {
     let saved = config::default_config_path()
         .and_then(|p| config::load_config(&p))
         .unwrap_or_default();
 
-    if opts.llm_fake {
-        let mut total_us = 0u128;
-        let mut last_report = None;
-        for _ in 0..opts.bench_iters {
-            let mut fake = FakeLlmAdapter::new(16);
-            fake.push_script(FakeTurnScript::text("READY"));
-            fake.push_script(FakeTurnScript::text("CONFIRMED"));
-            fake.push_script(FakeTurnScript {
-                reasoning: Some(String::from("17 * 20 = 340; 17 * 3 = 51; 340 + 51 = 391")),
-                visible: Some(String::from("17 * 23 = 391.")),
-                tool_calls: Vec::new(),
-                pressure_tokens_override: None,
-                stop_reason: hexcore_ports::model::StopReason::EndTurn,
-                fault: None,
-            });
-            let budget = ExperimentBudget::with_usd_limit(
-                opts.budget_usd,
-                PricingSchedule::nemotron_3_5_lightning(),
-            );
-            let report = run_state_machine_experiment(&mut fake, budget);
-            total_us = total_us.saturating_add(report.total_elapsed_us);
-            if !report.all_passed() {
-                print!("{}", report.render_text());
-                return Ok(false);
-            }
-            last_report = Some(report);
-        }
-        if let Some(report) = last_report {
-            print!("{}", report.render_text());
-            if opts.bench_iters > 1 {
-                let avg_us = total_us as f64 / f64::from(opts.bench_iters);
-                let suites_per_sec = 1_000_000.0 / avg_us.max(1.0);
-                println!(
-                    "--- Offline Kernel Benchmark ({} iters, $0 spend) ---\n  avg_suite={:.2}us ({:.1} full 7-scenario suites/sec)",
-                    opts.bench_iters, avg_us, suites_per_sec
-                );
-            }
-        }
-        return Ok(true);
-    }
-
-    let preset = opts
-        .provider
-        .or(saved.provider)
-        .unwrap_or(ProviderPreset::Fireworks);
-    let api_key = credentials::resolve_api_key(preset, false, false)?;
-    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-    if let Some(url) = opts.base_url.or(saved.base_url) {
-        cfg.base_url = url;
-    }
-    if let Some(model) = opts.model.or(saved.model) {
-        cfg.model = model;
-    }
-    cfg.service_tier = opts
-        .service_tier
-        .or(saved.service_tier)
-        .unwrap_or(ServiceTier::Standard);
-    cfg.retry_policy = RetryPolicy {
-        max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
-        spot_fallback: opts
-            .spot_fallback
-            .or(saved.spot_fallback)
-            .unwrap_or(SpotFallback::None),
-        ..RetryPolicy::default()
-    };
-
-    let mut adapter =
-        OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-    let budget = ExperimentBudget::with_usd_limit(
-        opts.budget_usd,
-        PricingSchedule::nemotron_3_5_lightning(),
-    );
-    let report = run_state_machine_experiment(&mut adapter, budget);
-    print!("{}", report.render_text());
-    Ok(report.all_passed())
-}
-
-fn dispatch_farm(opts: FarmOptions) -> Result<bool, String> {
-    let saved = config::default_config_path()
-        .and_then(|p| config::load_config(&p))
-        .unwrap_or_default();
-
-    let (telemetry, fabric_active): (Arc<dyn TelemetryPort>, bool) = if opts.no_fabric {
-        (Arc::new(NoopTelemetryPort), false)
+    let telemetry: Arc<dyn TelemetryPort> = if opts.no_fabric {
+        Arc::new(NoopTelemetryPort)
     } else if let Some(sock) = resolve_spindle_socket(opts.fabric_socket.as_deref()) {
-        match FabricSpindlePipeline::connect(&sock, "hexcore-farm") {
+        match FabricSpindlePipeline::connect(&sock, "hexcore-run") {
             Ok(pipeline) => {
                 eprintln!(
-                    "FabricO11y telemetry active: hexcore-farm -> {}",
+                    "FabricO11y telemetry active: hexcore-run -> {}",
                     pipeline.socket().display()
                 );
-                (Arc::new(pipeline), true)
+                Arc::new(pipeline)
             }
             Err(err) => {
                 if opts.fabric_socket.is_some() {
                     return Err(err);
                 }
                 eprintln!("FabricO11y unavailable (continuing without telemetry): {err}");
-                (Arc::new(NoopTelemetryPort), false)
+                Arc::new(NoopTelemetryPort)
             }
         }
     } else {
-        (Arc::new(NoopTelemetryPort), false)
+        Arc::new(NoopTelemetryPort)
     };
 
-    let preset = opts
-        .provider
-        .or(saved.provider)
-        .unwrap_or(ProviderPreset::Fireworks);
-    let api_key = if opts.llm_fake {
-        None
-    } else {
-        credentials::resolve_api_key(preset, false, false)?
-    };
-    let mut adapter_cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-    if let Some(url) = opts.base_url.or(saved.base_url) {
-        adapter_cfg.base_url = url;
-    }
-    if let Some(model) = opts.model.or(saved.model) {
-        adapter_cfg.model = model;
-    }
-    adapter_cfg.service_tier = opts
-        .service_tier
-        .or(saved.service_tier)
-        .unwrap_or(ServiceTier::Standard);
-    adapter_cfg.retry_policy = RetryPolicy {
-        max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
-        spot_fallback: opts
-            .spot_fallback
-            .or(saved.spot_fallback)
-            .unwrap_or(SpotFallback::None),
-        ..RetryPolicy::default()
-    };
-
-    let convergence_override = match opts.convergence_policy.as_deref() {
-        Some(raw) => Some(ConvergencePolicy::parse(raw).map_err(str::to_owned)?),
-        None => None,
-    };
-
-    let out_display = opts.out_path.clone();
-    let budget_limit = opts.budget_usd;
-    let grounded = !opts.repos.is_empty();
-    let default_repo = opts
-        .repos
-        .first()
-        .map(|(alias, _)| alias.clone())
-        .unwrap_or_else(|| String::from("repo"));
-    let max_output_tokens = saved.max_tokens.unwrap_or(0);
-    let tier_label = adapter_cfg
-        .service_tier
-        .wire_value()
-        .unwrap_or("standard")
-        .to_owned();
-
-    let runtime_cfg = FarmRunConfig {
-        model_id: adapter_cfg.model.clone(),
-        provider_label: adapter_cfg.base_url.clone(),
-        service_tier_label: tier_label,
-        max_output_tokens,
-        convergence_override,
-        out_path: opts.out_path,
-        manifest: opts.manifest,
-        repos: opts.repos,
-        reports_dir: opts.reports_dir,
-        limit: opts.limit,
-        concurrency: opts.concurrency,
-        max_turns: opts.max_turns,
-        budget_usd: opts.budget_usd,
-        pricing: PricingSchedule::nemotron_3_5_lightning(),
-        llm_fake: opts.llm_fake,
-    };
-
-    let summary = if opts.llm_fake {
-        run_farm(
-            runtime_cfg,
-            move |item| Ok(build_fake_item_adapter(item, grounded, &default_repo)),
-            telemetry,
-        )?
-    } else {
-        run_farm(
-            runtime_cfg,
-            move |_| {
-                OpenAiCompatAdapter::new(clone_compat_cfg(&adapter_cfg))
-                    .map_err(|e| format!("adapter init failed: {e:?}"))
-            },
-            telemetry,
-        )?
-    };
-
-    let cache_pct = if summary.total_input_tokens == 0 {
-        0.0
-    } else {
-        (summary.total_cached_tokens as f64 / summary.total_input_tokens as f64) * 100.0
-    };
-    let spent_usd = summary.spent_nusd as f64 / 1_000_000_000.0;
-    let tok_s = if summary.wall_ms == 0 {
-        0.0
-    } else {
-        summary.total_output_tokens as f64 / (summary.wall_ms as f64 / 1_000.0)
-    };
-    println!("=== HexCore Knowledge-Work Farm Receipt ===");
-    println!("  dataset_jsonl  = {out_display}");
-    println!(
-        "  tasks          = completed={} failed={} skipped_budget={}",
-        summary.completed, summary.failed, summary.skipped_budget
-    );
-    println!(
-        "  trajectory     = turns={} tool_calls={} citations={}/{}",
-        summary.total_turns,
-        summary.total_tool_calls,
-        summary.verified_citations,
-        summary.invalid_citations
-    );
-    println!(
-        "  tokens         = input={} cached={} ({cache_pct:.1}%) output={} reasoning={}",
-        summary.total_input_tokens,
-        summary.total_cached_tokens,
-        summary.total_output_tokens,
-        summary.total_reasoning_tokens
-    );
-    println!(
-        "  inefficiencies = model={} harness={}",
-        summary.model_inefficiency_hits, summary.harness_inefficiency_hits
-    );
-    println!(
-        "  performance    = wall={:.2}s agg_throughput={tok_s:.1} out_tok/s",
-        summary.wall_ms as f64 / 1_000.0
-    );
-    println!("  spend          = ${spent_usd:.6} / limit=${budget_limit:.6}");
-    if fabric_active {
-        println!("  fabric_o11y    = accepted={}", summary.telemetry_accepted);
-    } else {
-        println!("  fabric_o11y    = disabled");
-    }
-    Ok(summary.failed == 0)
-}
-
-fn dispatch_run(opts: RunOptions) -> Result<(), String> {
-    let saved = config::default_config_path()
-        .and_then(|p| config::load_config(&p))
-        .unwrap_or_default();
-
+    let repos = canonicalize_repos(&opts.repos)?;
     let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(0);
     let show_reasoning = opts
         .show_reasoning
         .or(saved.show_reasoning)
         .unwrap_or(false);
-    let system = opts.system.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT);
+    let system = opts.system.as_deref().unwrap_or(if repos.is_empty() {
+        DEFAULT_SYSTEM_PROMPT
+    } else {
+        WORKSPACE_SYSTEM_PROMPT
+    });
+    let limit_nusd = if opts.budget_usd.is_finite() && opts.budget_usd > 0.0 {
+        (opts.budget_usd * 1_000_000_000.0) as u64
+    } else {
+        0
+    };
 
     if opts.llm_fake {
-        let mut fake = FakeLlmAdapter::new(16);
-        fake.push_script(FakeTurnScript::text(format!(
-            "[hexcore llm-fake] echoed prompt: {}",
-            opts.prompt
-        )));
-        return render_runtime_session(
-            &mut fake,
-            PromptSessionRequest {
-                system_prompt: system,
-                user_prompt: &opts.prompt,
-                provider_label: "fake",
-                model_id: "llm-fake",
-                max_output_tokens: max_tokens,
-                llm_fake: true,
-            },
-            show_reasoning,
+        let mut fake = build_fake_run_adapter(&opts, &repos);
+        let mut cfg = SessionConfig::new(
+            "cli-run",
+            system,
+            &opts.prompt,
+            "fake",
+            "llm-fake",
+            opts.max_turns,
+            max_tokens,
+            repos,
+            opts.allow_write,
+            true,
         );
+        cfg.limit_nusd = limit_nusd;
+        let mut router = ModelRouter::new(&mut fake);
+        let res = drive_and_render(&mut router, &cfg, &*telemetry, show_reasoning);
+        let _ = telemetry.flush();
+        return res;
     }
 
     let preset = opts
@@ -592,23 +358,35 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
     };
     let requested_model = cfg.model.clone();
     let provider_url = cfg.base_url.clone();
+    let tier_label = cfg
+        .service_tier
+        .wire_value()
+        .unwrap_or("standard")
+        .to_owned();
 
     let mut adapter =
         OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
-    let res = render_runtime_session(
-        &mut adapter,
-        PromptSessionRequest {
-            system_prompt: system,
-            user_prompt: &opts.prompt,
-            provider_label: &provider_url,
-            model_id: &requested_model,
-            max_output_tokens: max_tokens,
-            llm_fake: false,
-        },
-        show_reasoning,
+    let mut session_cfg = SessionConfig::new(
+        "cli-run",
+        system,
+        &opts.prompt,
+        &provider_url,
+        &requested_model,
+        opts.max_turns,
+        max_tokens,
+        repos,
+        opts.allow_write,
+        false,
     );
+    session_cfg.service_tier_label = tier_label;
+    session_cfg.limit_nusd = limit_nusd;
+
+    let mut router = ModelRouter::new(&mut adapter);
+    let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
+    let _ = telemetry.flush();
+
     if let Err(ref err_msg) = res
-        && err_msg.contains("status: 404")
+        && (err_msg.contains("status: 404") || err_msg.contains("status:404"))
         && let Ok(available) = adapter.list_models()
     {
         let suggestions = suggest_models(&requested_model, &available, 5);
@@ -623,172 +401,115 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
     res
 }
 
-fn render_runtime_session<P>(
-    adapter: &mut P,
-    req: PromptSessionRequest<'_>,
+fn build_fake_run_adapter(
+    opts: &RunOptions,
+    repos: &BTreeMap<String, std::path::PathBuf>,
+) -> FakeLlmAdapter {
+    let mut fake = FakeLlmAdapter::new(16);
+    if !repos.is_empty() && opts.max_turns > 1 {
+        let first_alias = repos.keys().next().map(String::as_str).unwrap_or("repo");
+        fake.push_script(FakeTurnScript::reasoning_with_tools(
+            "Listing workspace files via search_files.",
+            None,
+            vec![FakeToolCall {
+                call_id: String::from("fake_search_0"),
+                tool_name: String::from("search_files"),
+                args_json: format!("{{\"repo\":\"{first_alias}\",\"glob\":\"*\",\"max_hits\":10}}"),
+            }],
+        ));
+    }
+    fake.push_script(FakeTurnScript::text(format!(
+        "[hexcore llm-fake] echoed prompt: {}",
+        opts.prompt
+    )));
+    fake
+}
+
+fn drive_and_render(
+    router: &mut ModelRouter<'_>,
+    cfg: &SessionConfig,
+    telemetry: &dyn TelemetryPort,
     show_reasoning: bool,
-) -> Result<(), String>
-where
-    P: hexcore_ports::model::ModelStreamPort,
-    P::Err: core::fmt::Debug,
-{
+) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let mut printed_visible = false;
     let mut printed_reasoning = false;
+    let spent_nusd = AtomicU64::new(0);
 
-    run_prompt_session(adapter, req, |delta| {
-        match delta {
-            ModelStreamDelta::ReasoningDelta(text) => {
-                if show_reasoning {
-                    if !printed_reasoning {
-                        let _ = write!(stderr, "[reasoning] ");
-                        printed_reasoning = true;
+    let outcome = SessionDriver::run(
+        router,
+        cfg,
+        &spent_nusd,
+        telemetry,
+        None,
+        Some(&mut |delta: &ModelStreamDelta| {
+            match delta {
+                ModelStreamDelta::ReasoningDelta(text) => {
+                    if show_reasoning {
+                        if !printed_reasoning {
+                            let _ = write!(stderr, "[reasoning] ");
+                            printed_reasoning = true;
+                        }
+                        let _ = write!(stderr, "{text}");
+                        let _ = stderr.flush();
                     }
-                    let _ = write!(stderr, "{text}");
-                    let _ = stderr.flush();
                 }
-            }
-            ModelStreamDelta::VisibleTextDelta(text) => {
-                if printed_reasoning && !printed_visible {
-                    let _ = writeln!(stderr);
+                ModelStreamDelta::VisibleTextDelta(text) => {
+                    if printed_reasoning && !printed_visible {
+                        let _ = writeln!(stderr);
+                    }
+                    let _ = write!(stdout, "{text}");
+                    let _ = stdout.flush();
+                    printed_visible = true;
                 }
-                let _ = write!(stdout, "{text}");
-                let _ = stdout.flush();
-                printed_visible = true;
-            }
-            ModelStreamDelta::ToolCallFragment {
-                index,
-                call_id,
-                tool_name,
-                json_args_fragment,
-            } => {
-                let _ = writeln!(
-                    stderr,
-                    "\n[tool_call #{index} id={call_id} name={tool_name}] {json_args_fragment}"
-                );
-            }
-            ModelStreamDelta::UsageTelemetry {
-                input_tokens,
-                cached_input_tokens,
-                output_tokens,
-                reasoning_tokens,
-                pressure_tokens,
-            } => {
-                if printed_visible {
-                    let _ = writeln!(stdout);
+                ModelStreamDelta::ToolCallFragment {
+                    index,
+                    call_id,
+                    tool_name,
+                    json_args_fragment,
+                } => {
+                    let _ = writeln!(
+                        stderr,
+                        "\n[tool_call #{index} id={call_id} name={tool_name}] {json_args_fragment}"
+                    );
                 }
-                let _ = writeln!(
-                    stderr,
-                    "[usage] input={input_tokens} cached={cached_input_tokens} output={output_tokens} reasoning={reasoning_tokens} total={pressure_tokens}"
-                );
+                ModelStreamDelta::TurnSealed(receipt) => {
+                    if printed_visible {
+                        let _ = writeln!(stdout);
+                    }
+                    let _ = writeln!(
+                        stderr,
+                        "[usage] input={} cached={} output={} reasoning={} cache_hit_bytes={} stop={}",
+                        receipt.usage.billed_input,
+                        receipt.usage.cached_read,
+                        receipt.usage.billed_output,
+                        receipt.usage.reasoning_tokens,
+                        receipt.cache_hit_bytes,
+                        match &receipt.output {
+                            StopReason::EndTurn => "EndTurn",
+                            StopReason::ToolUse => "ToolUse",
+                            StopReason::MaxTokens => "MaxTokens",
+                            StopReason::UserAborted => "UserAborted",
+                            StopReason::Fault(_) => "Fault",
+                        }
+                    );
+                }
+                ModelStreamDelta::UsageTelemetry { .. }
+                | ModelStreamDelta::Terminal(_)
+                | ModelStreamDelta::StreamTiming { .. } => {}
             }
-            ModelStreamDelta::Terminal(_) | ModelStreamDelta::StreamTiming { .. } => {}
-        }
-        Ok(())
-    })?;
+            Ok(())
+        }),
+    );
 
     if printed_visible {
         let _ = writeln!(stdout);
     }
+    if let Some(err) = outcome.error {
+        return Err(err);
+    }
     Ok(())
-}
-
-fn clone_compat_cfg(src: &OpenAiCompatConfig) -> OpenAiCompatConfig {
-    OpenAiCompatConfig {
-        base_url: src.base_url.clone(),
-        model: src.model.clone(),
-        api_key: src.api_key.as_ref().map(|k| {
-            let lossy = String::from_utf8_lossy(&k.raw_value);
-            let token = lossy.strip_prefix("Bearer ").unwrap_or(&lossy);
-            llm_openai_compat::OpenAiCompatConfig::bearer_secret(token)
-        }),
-        service_tier: src.service_tier,
-        retry_policy: src.retry_policy,
-        timeout_secs: src.timeout_secs,
-    }
-}
-
-fn build_fake_item_adapter(
-    item: &WorkItemSpec,
-    grounded: bool,
-    default_repo: &str,
-) -> FakeLlmAdapter {
-    let mut fake = FakeLlmAdapter::new(32);
-    if grounded {
-        let alias = item.repo.as_deref().unwrap_or(default_repo);
-        let mut tool_calls = vec![
-            FakeToolCall {
-                call_id: format!("fake_{}_0", item.id),
-                tool_name: String::from("inspect_work_item"),
-                args_json: String::from("{}"),
-            },
-            FakeToolCall {
-                call_id: format!("fake_{}_1", item.id),
-                tool_name: String::from("list_directory"),
-                args_json: format!("{{\"repo\":\"{alias}\",\"rel_path\":\".\"}}"),
-            },
-        ];
-        if !item.seed_paths.is_empty() {
-            let mut reqs = String::from("{\"requests\":[");
-            for (idx, seed) in item.seed_paths.iter().take(4).enumerate() {
-                if idx > 0 {
-                    reqs.push(',');
-                }
-                reqs.push_str(&format!(
-                    "{{\"repo\":\"{alias}\",\"rel_path\":\"{seed}\",\"start_line\":1,\"end_line\":40}}"
-                ));
-            }
-            reqs.push_str("]}");
-            tool_calls.push(FakeToolCall {
-                call_id: format!("fake_{}_2", item.id),
-                tool_name: String::from("read_files_batch"),
-                args_json: reqs,
-            });
-        }
-        fake.push_script(FakeTurnScript::reasoning_with_tools(
-            format!("Batch reading seed paths for {}.", item.id),
-            None,
-            tool_calls,
-        ));
-        let cite = item
-            .seed_paths
-            .first()
-            .map(|s| format!(" Verified evidence at `{alias}:{s}`."))
-            .unwrap_or_default();
-        fake.push_script(FakeTurnScript {
-            reasoning: Some(format!("Synthesizing report for {}.", item.id)),
-            visible: Some(format!(
-                "[llm-fake] completed {} ({}).{cite}",
-                item.id, item.domain
-            )),
-            ..FakeTurnScript::text("")
-        });
-    } else {
-        fake.push_script(FakeTurnScript::reasoning_with_tools(
-            format!("Calling catalog tools for {}.", item.id),
-            None,
-            vec![
-                FakeToolCall {
-                    call_id: format!("fake_{}_0", item.id),
-                    tool_name: String::from("lookup_invariant"),
-                    args_json: format!("{{\"topic\":\"{}\"}}", item.domain),
-                },
-                FakeToolCall {
-                    call_id: format!("fake_{}_1", item.id),
-                    tool_name: String::from("record_finding"),
-                    args_json: String::from(
-                        "{\"invariant\":\"bounded\",\"failure_mode\":\"unbounded\",\"mitigation\":\"clamp\"}",
-                    ),
-                },
-            ],
-        ));
-        fake.push_script(FakeTurnScript::text(format!(
-            "[llm-fake] completed {} ({})",
-            item.id, item.domain
-        )));
-    }
-    fake
 }
 
 fn dispatch_unimplemented_surface(mode: CliMode) -> ExitCode {
@@ -800,7 +521,7 @@ fn dispatch_unimplemented_surface(mode: CliMode) -> ExitCode {
         _ => "surface",
     };
     eprintln!(
-        "hexcore error: driving surface `{label}` is not yet wired (`not_run`); use `hexcore run`, `hexcore farm`, or `hexcore experiment`"
+        "hexcore error: driving surface `{label}` is not yet wired (`not_run`); use `hexcore run`"
     );
     ExitCode::from(2)
 }
@@ -834,7 +555,41 @@ mod tests {
             ask_key: false,
             save_key: false,
             show_reasoning: Some(false),
+            repos: Vec::new(),
+            max_turns: 4,
+            allow_write: false,
+            budget_usd: 1.00,
+            fabric_socket: None,
+            no_fabric: true,
         })
         .expect("llm-fake run succeeds via hexcore-runtime");
+
+        let tmp = std::env::temp_dir().join(format!("hexcore-cli-repo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        fs::write(tmp.join("README.md"), "# Sample\n").expect("write");
+        dispatch_run(RunOptions {
+            prompt: String::from("inspect sample repo"),
+            llm_fake: true,
+            provider: None,
+            base_url: None,
+            model: None,
+            service_tier: None,
+            spot_fallback: None,
+            max_retries: None,
+            system: None,
+            max_tokens: Some(64),
+            ask_key: false,
+            save_key: false,
+            show_reasoning: Some(false),
+            repos: vec![(String::from("sample"), tmp.to_string_lossy().into_owned())],
+            max_turns: 4,
+            allow_write: false,
+            budget_usd: 1.00,
+            fabric_socket: None,
+            no_fabric: true,
+        })
+        .expect("llm-fake grounded run succeeds via hexcore-runtime");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

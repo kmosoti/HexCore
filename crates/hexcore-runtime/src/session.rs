@@ -1,249 +1,1936 @@
-//! Single-turn and interactive prompt execution routed through `hexcore-kernel`.
+//! Canonical single-brain multi-turn [`SessionDriver`] and [`ModelRouter`].
 //!
-//! Eliminates the `hexcore run` split-brain path where `hexcore-cli` previously
-//! constructed `StratifiedPrompt::flat` and invoked `ModelStreamPort::stream`
-//! directly outside `CoreState` and `SessionLedger`.
+//! Routes every CLI (`hexcore run`) and batch evaluation (`xtask eval soak`) workflow
+//! through one 9-phase `hexcore_kernel::step` loop, [`CoreState`], [`StepArena`]
+//! (reset every step), [`SessionSpillStore`], `PolicyGate`, `adapters/workspace`,
+//! [`TelemetryPort`], and `StochasticReceipt` accounting.
 //!
-//! Time complexity: `O(B_prompt + B_sse)` over prompt bytes and streamed SSE deltas.
-//! Space complexity: `O(Q_arena + B_resp)` bounded by the `256 KiB` `StepArena` slab.
+//! Time complexity: `O(T * (B_sse + B_slice + B_compaction))` across `T` turns.
+//! Space complexity: `O(Q_arena + Q_spill + T * B_msg)` bounded by arena and spill quotas.
 
-use hexcore_arena::StepArena;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
+
+use hexcore_arena::{SessionSpillStore, StepArena};
 use hexcore_kernel::context::{
-    ModelDialect, ProjectionConfig, RuleOverflowPolicy, SessionPrefix, VolatileTail,
-    project_context_in,
+    ConvergencePolicy, CoreToolDescriptor, DerivedTurnEntry, ModelDialect, ProjectionConfig,
+    RuleOverflowPolicy, SessionPrefix, ToolCallPrior, VolatileTail, project_context_in,
 };
-use hexcore_kernel::ledger::{AttemptId, RequestId, TurnId, WorkItemId};
-use hexcore_kernel::step::{CoreInput, CoreState, EffectCommand, TokenBudgetSnapshot, step};
-use hexcore_ports::compaction::to_structured_wire_prompt;
-use hexcore_ports::model::{ModelStreamDelta, ModelStreamPort, ToolChoiceMode};
+use hexcore_kernel::json::push_json_escaped;
+use hexcore_kernel::ledger::{AttemptId, RequestId, SessionEvent, ToolCallId, TurnId, WorkItemId};
+use hexcore_kernel::step::{
+    CoreInput, CoreState, EffectCommand, InterventionVerdict as KernelVerdict, StepOutcome,
+    StepPhase, TokenBudgetSnapshot, step,
+};
+use hexcore_kernel::telemetry::{
+    HarnessInefficiencyClass, ModelInefficiencyClass, TokenBreakdown, TurnClassificationInput,
+    classify_turn_inefficiencies,
+};
+use hexcore_ports::compaction::{CompactionRequest, to_structured_wire_prompt};
+use hexcore_ports::containment::{GateDecision, OsSandboxPort, ResolvedArgs};
+use hexcore_ports::model::{
+    DynCompressionPort, DynDecisionPort, DynDeliberativePort, DynEmbeddingPort, ModelStreamDelta,
+    ProjectedMessage, SamplingPolicy, StopReason, ToolCallRecord, ToolChoiceMode, ToolGrammarMode,
+    ToolSpec,
+};
+use hexcore_ports::telemetry::{
+    SessionObservation, TelemetryPort, ToolObservation, TurnObservation,
+};
+use hexcore_sandbox::LinuxOsSandbox;
 
-/// Parameters for a single-brain `hexcore run` prompt execution.
-pub struct PromptSessionRequest<'a> {
-    pub system_prompt: &'a str,
-    pub user_prompt: &'a str,
-    pub provider_label: &'a str,
-    pub model_id: &'a str,
-    pub max_output_tokens: u32,
-    pub llm_fake: bool,
+use crate::pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
+use crate::workspace_tools::{
+    build_workspace_policy_gate, execute_workspace_tool, json_error, verify_citations,
+    workspace_tool_specs,
+};
+
+/// Default per-step bump arena capacity (`4 MiB`).
+pub const DEFAULT_STEP_ARENA_BYTES: usize = 4 * 1024 * 1024;
+/// Default cross-step spill store capacity (`8 MiB`).
+pub const DEFAULT_SPILL_QUOTA_BYTES: usize = 8 * 1024 * 1024;
+
+/// Multi-capability model router holding object-safe ports for deliberation,
+/// structured decisions, span compression, and embeddings.
+pub struct ModelRouter<'a> {
+    pub deliberative: &'a mut dyn DynDeliberativePort,
+    pub decider: Option<&'a mut dyn DynDecisionPort>,
+    pub compressor: Option<&'a mut dyn DynCompressionPort>,
+    pub embedder: Option<&'a mut dyn DynEmbeddingPort>,
 }
 
-/// Drives a single user prompt through all 9 Sans-I/O kernel phases (`CoreState` ->
-/// `SessionLedger` -> `StepArena` projection -> `ModelStreamPort::stream` -> `TurnSealed`),
-/// forwarding each `ModelStreamDelta` to `on_delta`.
-pub fn run_prompt_session<P, F>(
-    port: &mut P,
-    req: PromptSessionRequest<'_>,
-    mut on_delta: F,
-) -> Result<(), String>
-where
-    P: ModelStreamPort,
-    P::Err: core::fmt::Debug,
-    F: FnMut(ModelStreamDelta) -> Result<(), String>,
-{
-    let dialect = if req.llm_fake {
-        ModelDialect::generic_openai()
-    } else {
-        ModelDialect::resolve(req.provider_label, req.model_id)
-    };
+impl<'a> ModelRouter<'a> {
+    /// Creates a [`ModelRouter`] with the required deliberative streaming port (`O(1)`).
+    #[must_use]
+    pub fn new(deliberative: &'a mut dyn DynDeliberativePort) -> Self {
+        Self {
+            deliberative,
+            decider: None,
+            compressor: None,
+            embedder: None,
+        }
+    }
 
-    let z1_prefix = SessionPrefix::new(
-        req.system_prompt.to_owned(),
-        String::from("single-prompt-cli"),
-        &[],
-        RuleOverflowPolicy::ClampUtf8Boundary,
-        Vec::new(),
-        Vec::new(),
-    )
-    .map_err(|e| format!("session prefix error: {e:?}"))?;
+    /// Attaches an optional structured-decision port (`O(1)`).
+    #[must_use]
+    pub fn with_decider(mut self, decider: &'a mut dyn DynDecisionPort) -> Self {
+        self.decider = Some(decider);
+        self
+    }
 
-    let mut state = CoreState::new(WorkItemId(1), 4);
-    step(
-        &mut state,
-        CoreInput::Submit {
-            request_id: RequestId(1),
-            turn_id: TurnId(1),
-            text: req.user_prompt.to_owned(),
-        },
-    )
-    .map_err(|e| format!("kernel submit error: {e:?}"))?;
+    /// Attaches an optional span-compression port for Phase 2 compaction (`O(1)`).
+    #[must_use]
+    pub fn with_compressor(mut self, compressor: &'a mut dyn DynCompressionPort) -> Self {
+        self.compressor = Some(compressor);
+        self
+    }
 
-    let lease_out = step(
-        &mut state,
+    /// Attaches an optional embedding port (`O(1)`).
+    #[must_use]
+    pub fn with_embedder(mut self, embedder: &'a mut dyn DynEmbeddingPort) -> Self {
+        self.embedder = Some(embedder);
+        self
+    }
+}
+
+/// Output produced by a caller-registered [`ExtraToolHandler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraToolOutput {
+    pub result_json: String,
+    pub ok: bool,
+    pub schema_error: bool,
+}
+
+/// Optional extension point allowing batch harnesses (`xtask eval soak`) to expose
+/// auxiliary non-workspace tools (such as `inspect_work_item` or catalog tools)
+/// through the single canonical [`SessionDriver`] loop.
+pub trait ExtraToolHandler {
+    /// Returns extra tool declarations merged into Zone 1.
+    fn tool_specs(&self) -> Vec<ToolSpec>;
+
+    /// Handles `tool_name` with `args_json`, or returns `None` to fall through to workspace tools.
+    fn execute(&mut self, tool_name: &str, args_json: &str) -> Option<ExtraToolOutput>;
+}
+
+/// Configuration for a single-brain session executed by [`SessionDriver`].
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub work_item_id: u128,
+    pub work_item_label: String,
+    pub correlation_id: String,
+    pub run_id: String,
+    pub domain: String,
+    pub source_ref: Option<String>,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub posture_label: String,
+    pub provider_label: String,
+    pub model_label: String,
+    pub service_tier_label: String,
+    pub dialect: ModelDialect,
+    pub convergence_override: Option<ConvergencePolicy>,
+    pub max_turns: usize,
+    pub max_output_tokens: u32,
+    pub usable_input_tokens: u64,
+    pub pricing: PricingSchedule,
+    pub limit_nusd: u64,
+    pub repos: BTreeMap<String, PathBuf>,
+    pub allow_write: bool,
+    pub sampling: SamplingPolicy,
+    pub step_arena_bytes: usize,
+    pub spill_quota_bytes: usize,
+}
+
+impl SessionConfig {
+    /// Constructs a [`SessionConfig`] resolving [`ModelDialect`] inside `hexcore-runtime`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        work_item_label: impl Into<String>,
+        system_prompt: impl Into<String>,
+        user_prompt: impl Into<String>,
+        provider_label: impl Into<String>,
+        model_label: impl Into<String>,
+        max_turns: usize,
+        max_output_tokens: u32,
+        repos: BTreeMap<String, PathBuf>,
+        allow_write: bool,
+        llm_fake: bool,
+    ) -> Self {
+        let provider_str = provider_label.into();
+        let model_str = model_label.into();
+        let dialect = if llm_fake {
+            ModelDialect::generic()
+        } else {
+            ModelDialect::resolve(&provider_str, &model_str)
+        };
+        let posture_label = if repos.is_empty() {
+            String::from("prompt-only")
+        } else if allow_write {
+            String::from("workspace-rw")
+        } else {
+            String::from("workspace-readonly")
+        };
+        let label = work_item_label.into();
+        Self {
+            work_item_id: 1,
+            work_item_label: label.clone(),
+            correlation_id: format!("corr-{label}"),
+            run_id: format!("run-{label}"),
+            domain: String::from("session"),
+            source_ref: None,
+            system_prompt: system_prompt.into(),
+            user_prompt: user_prompt.into(),
+            posture_label,
+            provider_label: provider_str,
+            model_label: model_str,
+            service_tier_label: String::from("standard"),
+            dialect,
+            convergence_override: None,
+            max_turns: max_turns.max(1),
+            max_output_tokens,
+            usable_input_tokens: 262_144,
+            pricing: PricingSchedule::nemotron_3_5_lightning(),
+            limit_nusd: 0,
+            repos,
+            allow_write,
+            sampling: SamplingPolicy::default(),
+            step_arena_bytes: DEFAULT_STEP_ARENA_BYTES,
+            spill_quota_bytes: DEFAULT_SPILL_QUOTA_BYTES,
+        }
+    }
+}
+
+/// Trace of a single executed tool invocation inside a turn.
+#[derive(Debug, Clone)]
+pub struct ToolExecTrace {
+    pub tool_name: String,
+    pub arguments_json: String,
+    pub result_json: String,
+    pub ok: bool,
+    pub policy_denied: bool,
+    pub duration_ns: u64,
+}
+
+/// Per-turn trajectory and telemetry summary.
+#[derive(Debug, Clone)]
+pub struct TurnTrace {
+    pub turn_index: u32,
+    pub tokens: TokenBreakdown,
+    pub ttft_ns: u64,
+    pub stream_ns: u64,
+    pub sse_frames: u32,
+    pub capacity_retries: u32,
+    pub cache_hit_bytes: usize,
+    pub model_fingerprint: String,
+    pub reasoning_content: String,
+    pub visible_output: String,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub tool_executions: Vec<ToolExecTrace>,
+    pub model_inefficiencies: Vec<ModelInefficiencyClass>,
+    pub harness_inefficiencies: Vec<HarnessInefficiencyClass>,
+}
+
+/// Complete session execution outcome returned by [`SessionDriver::run`].
+#[derive(Debug, Clone)]
+pub struct SessionOutcome {
+    pub status: &'static str,
+    pub custody: &'static str,
+    pub fidelity: &'static str,
+    pub convergence_policy: &'static str,
+    pub turns: u64,
+    pub tool_calls: u64,
+    pub tokens: TokenBreakdown,
+    pub verified_citations: u32,
+    pub invalid_citations: u32,
+    pub model_inefficiencies: Vec<ModelInefficiencyClass>,
+    pub harness_inefficiencies: Vec<HarnessInefficiencyClass>,
+    pub trajectory: Vec<TurnTrace>,
+    pub cost_nusd: u64,
+    pub wall_ms: u128,
+    pub final_visible: String,
+    pub verified_read_paths: BTreeSet<String>,
+    pub error: Option<String>,
+}
+
+/// Streaming delta callback invoked as normalized model deltas arrive.
+pub type DeltaCallback<'a> = &'a mut dyn FnMut(&ModelStreamDelta) -> Result<(), String>;
+
+/// Canonical single-brain bounded multi-turn session driver.
+pub struct SessionDriver;
+
+impl SessionDriver {
+    /// Drives a bounded multi-turn session through all 9 Sans-I/O kernel phases,
+    /// `ModelRouter`, per-step `StepArena`, cross-step `SessionSpillStore`, `PolicyGate`,
+    /// `WorkspaceTools<LinuxConfinedFs>`, and `TelemetryPort`.
+    pub fn run(
+        router: &mut ModelRouter<'_>,
+        cfg: &SessionConfig,
+        spent_nusd: &AtomicU64,
+        telemetry: &dyn TelemetryPort,
+        extra_tools: Option<&mut dyn ExtraToolHandler>,
+        on_delta: Option<DeltaCallback<'_>>,
+    ) -> SessionOutcome {
+        let mut sandbox = LinuxOsSandbox::default();
+        Self::run_with_sandbox(
+            router,
+            cfg,
+            spent_nusd,
+            telemetry,
+            extra_tools,
+            on_delta,
+            &mut sandbox,
+        )
+    }
+
+    /// Drives a session with an explicit [`OsSandboxPort`] backend (used by offline unit tests
+    /// and custom OS sandboxes).
+    pub fn run_with_sandbox<S: OsSandboxPort>(
+        router: &mut ModelRouter<'_>,
+        cfg: &SessionConfig,
+        spent_nusd: &AtomicU64,
+        telemetry: &dyn TelemetryPort,
+        mut extra_tools: Option<&mut dyn ExtraToolHandler>,
+        mut on_delta: Option<DeltaCallback<'_>>,
+        sandbox: &mut S,
+    ) -> SessionOutcome {
+        let t_start = Instant::now();
+        let dialect = cfg.dialect;
+        let convergence = cfg
+            .convergence_override
+            .unwrap_or(dialect.convergence_policy);
+        let custody_str = dialect.custody.as_str();
+        let fidelity_str = dialect.fidelity.as_str();
+        let conv_str = convergence.as_str();
+
+        let mut tools = if cfg.repos.is_empty() {
+            Vec::new()
+        } else {
+            workspace_tool_specs(cfg.allow_write)
+        };
+        if let Some(ref extra) = extra_tools {
+            tools.extend(extra.tool_specs());
+        }
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut sys_prompt = cfg.system_prompt.clone();
+        if !cfg.repos.is_empty() && dialect.tool_call_prior == ToolCallPrior::SerialPrior {
+            sys_prompt.push_str(
+                " Use `read_batch` to read multiple discovered files per turn rather than issuing single-file serial turns.",
+            );
+        }
+
+        let core_tools: Vec<CoreToolDescriptor> = tools
+            .iter()
+            .map(|t| CoreToolDescriptor {
+                name: t.name.clone(),
+                canonical_schema_json: t.parameters_json.clone(),
+            })
+            .collect();
+        let z1_prefix = match SessionPrefix::new(
+            sys_prompt,
+            cfg.posture_label.clone(),
+            &[],
+            RuleOverflowPolicy::ClampUtf8Boundary,
+            core_tools,
+            Vec::new(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return failed_outcome(
+                    custody_str,
+                    fidelity_str,
+                    conv_str,
+                    format!("session prefix build failed: {e:?}"),
+                    t_start.elapsed().as_millis(),
+                );
+            }
+        };
+
+        let mut state = CoreState::new(WorkItemId(cfg.work_item_id), 8);
+        let mut active_epoch = 0u64;
+        if let Err(err) = kernel_step(
+            &mut state,
+            CoreInput::Submit {
+                request_id: RequestId(1),
+                turn_id: TurnId(1),
+                text: cfg.user_prompt.clone(),
+            },
+        ) {
+            return failed_outcome(
+                custody_str,
+                fidelity_str,
+                conv_str,
+                err,
+                t_start.elapsed().as_millis(),
+            );
+        }
+
+        let proj_cfg = ProjectionConfig {
+            target_domain: dialect.signature_domain,
+            origin_domain: dialect.signature_domain,
+            require_intra_turn_reasoning: false,
+            fold_sealed_reasoning: dialect.user_msg_folds_prior_reasoning,
+            inline_tool_token_cap: 16_384,
+            shadow_bytes_per_token: 3,
+        };
+
+        let mut gate = build_workspace_policy_gate(&cfg.repos, cfg.allow_write);
+        let mut step_arena = match StepArena::new(cfg.step_arena_bytes.max(64 * 1024), true) {
+            Ok(a) => a,
+            Err(e) => {
+                return failed_outcome(
+                    custody_str,
+                    fidelity_str,
+                    conv_str,
+                    format!("step arena init failed: {e}"),
+                    t_start.elapsed().as_millis(),
+                );
+            }
+        };
+        let mut spill_store = match SessionSpillStore::new(cfg.spill_quota_bytes.max(64 * 1024)) {
+            Ok(s) => s,
+            Err(e) => {
+                return failed_outcome(
+                    custody_str,
+                    fidelity_str,
+                    conv_str,
+                    format!("spill store init failed: {e}"),
+                    t_start.elapsed().as_millis(),
+                );
+            }
+        };
+
+        let mut turns = 0u64;
+        let mut total_tool_calls = 0u64;
+        let mut session_tokens = TokenBreakdown::default();
+        let mut task_cost = 0u64;
+        let mut final_visible = String::new();
+        let mut last_err: Option<String> = None;
+        let mut last_pressure = 0u64;
+        let mut prior_cached_read = 0u64;
+        let mut prior_reasoning_present = false;
+        let mut seen_tool_sigs: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_reads: BTreeSet<String> = BTreeSet::new();
+        let mut verified_read_paths: BTreeSet<String> = BTreeSet::new();
+        let mut trajectory = Vec::new();
+        let mut sess_model_ineff = Vec::new();
+        let mut sess_harness_ineff = Vec::new();
+        let mut verified_citations = 0u32;
+        let mut invalid_citations = 0u32;
+        let mut next_tool_num = 1u64;
+
+        let desired_turn_reserve = cfg.pricing.cost_nusd(32_768, 0, 4_096).max(1);
+        let min_turn_reserve = cfg.pricing.cost_nusd(4_096, 0, 512).max(1);
+        let max_turns = cfg.max_turns.max(1);
+
+        for turn_idx in 0..max_turns {
+            let Some(reserved_nusd) = try_reserve_budget_nusd(
+                spent_nusd,
+                cfg.limit_nusd,
+                desired_turn_reserve,
+                min_turn_reserve,
+            ) else {
+                last_err = Some(String::from("budget_ceiling_reached"));
+                break;
+            };
+            turns += 1;
+            let was_active = state.has_active_lease();
+            let epoch = active_epoch;
+            if let Err(err) = drive_pre_inference_phases(
+                &mut state,
+                router,
+                &mut step_arena,
+                &proj_cfg,
+                &z1_prefix,
+                epoch,
+                cfg.usable_input_tokens,
+                &mut last_pressure,
+                (turn_idx + 1) as u64,
+                &verified_read_paths,
+                cfg,
+                &mut session_tokens,
+                &mut task_cost,
+                spent_nusd,
+            ) {
+                reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, reserved_nusd, 0);
+                last_err = Some(err);
+                break;
+            }
+            if !was_active && state.has_active_lease() {
+                active_epoch += 1;
+            }
+
+            let mut tail = VolatileTail::default();
+            let is_terminal_turn = turn_idx + 1 == max_turns && turn_idx > 0;
+            let use_vendor_tool_choice_none = is_terminal_turn
+                && match convergence {
+                    ConvergencePolicy::ToolChoiceNone => true,
+                    ConvergencePolicy::TwoStageEscalation => {
+                        dialect.honors_tool_choice_none && !dialect.tool_choice_mutates_prefix
+                    }
+                    ConvergencePolicy::ToolResultNotice | ConvergencePolicy::ProseUserNotice => {
+                        false
+                    }
+                };
+            let detach_tools_for_synthesis = is_terminal_turn
+                && convergence == ConvergencePolicy::TwoStageEscalation
+                && !use_vendor_tool_choice_none
+                && dialect.supports_toolless_synthesis_turn;
+            let escalate_terminal_user = is_terminal_turn
+                && (convergence == ConvergencePolicy::ProseUserNotice
+                    || (convergence == ConvergencePolicy::TwoStageEscalation
+                        && !use_vendor_tool_choice_none));
+            let notice_text = build_final_turn_notice(&verified_read_paths);
+            if escalate_terminal_user {
+                tail.steering_feedback
+                    .push(format!("[System Notice: {notice_text}]"));
+            }
+
+            let turn_tools = if detach_tools_for_synthesis {
+                Vec::new()
+            } else {
+                tools.clone()
+            };
+            let tool_choice = if use_vendor_tool_choice_none {
+                ToolChoiceMode::None
+            } else {
+                ToolChoiceMode::Auto
+            };
+            let tool_grammar = if use_vendor_tool_choice_none {
+                ToolGrammarMode::None
+            } else {
+                ToolGrammarMode::Auto
+            };
+
+            let prompt = {
+                let ctx = match project_context_in(
+                    &state.ledger,
+                    &z1_prefix,
+                    state.active_turn,
+                    state.turn_status,
+                    tail,
+                    &proj_cfg,
+                    &step_arena,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, reserved_nusd, 0);
+                        last_err = Some(format!("project_context_in failed: {e:?}"));
+                        break;
+                    }
+                };
+
+                to_structured_wire_prompt(
+                    &ctx,
+                    turn_tools,
+                    tool_choice,
+                    dialect,
+                    Some(cfg.run_id.clone()),
+                    cfg.max_output_tokens,
+                    (turn_idx + 1) as u64,
+                )
+            };
+            if let Err(err) = step_arena.reset() {
+                reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, reserved_nusd, 0);
+                last_err = Some(format!("step_arena reset failed: {err}"));
+                break;
+            }
+
+            let reasoning_preserved = !prior_reasoning_present
+                || prompt.structured.as_ref().is_some_and(|v| {
+                    v.messages.iter().any(|m| {
+                        matches!(
+                            m,
+                            ProjectedMessage::Assistant {
+                                reasoning_content: Some(rc),
+                                ..
+                            } if !rc.is_empty()
+                        )
+                    })
+                });
+
+            let stream =
+                match router
+                    .deliberative
+                    .stream_turn_dyn(&prompt, tool_grammar, cfg.sampling)
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, reserved_nusd, 0);
+                        last_err = Some(format!("stream_start: {e:?}"));
+                        break;
+                    }
+                };
+
+            let mut visible = String::new();
+            let mut reasoning = String::new();
+            let mut tool_acc: BTreeMap<u16, ToolCallRecord> = BTreeMap::new();
+            let mut turn_tokens = TokenBreakdown::default();
+            let mut stop_reason_str = String::from("EndTurn");
+            let mut ttft_ns = 0u64;
+            let mut stream_ns = 0u64;
+            let mut sse_frames = 0u32;
+            let mut capacity_retries = 0u32;
+            let mut cache_hit_bytes = 0usize;
+            let mut model_fingerprint = router.deliberative.model_fingerprint().to_owned();
+            let mut saw_usage_telemetry = false;
+
+            for item_delta in stream {
+                match item_delta {
+                    Ok(delta) => {
+                        match &delta {
+                            ModelStreamDelta::ReasoningDelta(r) => reasoning.push_str(r),
+                            ModelStreamDelta::VisibleTextDelta(v) => visible.push_str(v),
+                            ModelStreamDelta::ToolCallFragment {
+                                index,
+                                call_id,
+                                tool_name,
+                                json_args_fragment,
+                            } => {
+                                let entry =
+                                    tool_acc.entry(*index).or_insert_with(|| ToolCallRecord {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        arguments_json: String::new(),
+                                    });
+                                if !call_id.is_empty() {
+                                    entry.id = call_id.clone();
+                                }
+                                if !tool_name.is_empty() && entry.name != *tool_name {
+                                    entry.name.push_str(tool_name);
+                                }
+                                entry.arguments_json.push_str(json_args_fragment);
+                            }
+                            ModelStreamDelta::UsageTelemetry {
+                                input_tokens,
+                                cached_input_tokens,
+                                output_tokens,
+                                reasoning_tokens,
+                                pressure_tokens,
+                            } => {
+                                saw_usage_telemetry = true;
+                                turn_tokens = TokenBreakdown::from_provider_usage(
+                                    *input_tokens,
+                                    *cached_input_tokens,
+                                    *output_tokens,
+                                    *reasoning_tokens,
+                                );
+                                last_pressure = *pressure_tokens;
+                            }
+                            ModelStreamDelta::StreamTiming {
+                                ttft_ns: t,
+                                stream_ns: s,
+                                sse_frames: f,
+                                capacity_retries: r,
+                            } => {
+                                ttft_ns = *t;
+                                stream_ns = *s;
+                                sse_frames = *f;
+                                capacity_retries = *r;
+                            }
+                            ModelStreamDelta::TurnSealed(receipt) => {
+                                turn_tokens = receipt.usage;
+                                ttft_ns = receipt.timing.ttft_ns;
+                                stream_ns = receipt.timing.stream_ns;
+                                sse_frames = receipt.timing.sse_frames;
+                                capacity_retries = receipt.timing.capacity_retries;
+                                cache_hit_bytes = receipt.cache_hit_bytes;
+                                model_fingerprint = receipt.model_fingerprint.to_string();
+                                stop_reason_str = format_stop_reason(&receipt.output);
+                                if !saw_usage_telemetry {
+                                    last_pressure = receipt
+                                        .usage
+                                        .billed_input
+                                        .saturating_add(receipt.usage.billed_output);
+                                }
+                            }
+                            ModelStreamDelta::Terminal(reason) => {
+                                stop_reason_str = format_stop_reason(reason);
+                            }
+                        }
+                        if let Some(cb) = on_delta.as_deref_mut()
+                            && let Err(cb_err) = cb(&delta)
+                        {
+                            last_err = Some(cb_err);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("stream_delta: {e:?}"));
+                        break;
+                    }
+                }
+            }
+
+            let mut calls: Vec<ToolCallRecord> = tool_acc
+                .into_values()
+                .enumerate()
+                .map(|(i, mut c)| {
+                    if c.id.is_empty() {
+                        c.id = format!("call_{}_{}_{}", cfg.work_item_label, turn_idx, i);
+                    }
+                    c
+                })
+                .collect();
+
+            let mut spurious_detached_tool_call = false;
+            if detach_tools_for_synthesis && !calls.is_empty() {
+                spurious_detached_tool_call = true;
+                if !visible.trim().is_empty() {
+                    calls.clear();
+                }
+            }
+
+            session_tokens.accum_assign(&turn_tokens);
+            let turn_cost = cfg.pricing.cost_nusd(
+                turn_tokens.billed_input,
+                turn_tokens.cached_read,
+                turn_tokens.billed_output,
+            );
+            task_cost = task_cost.saturating_add(turn_cost);
+            reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, reserved_nusd, turn_cost);
+
+            if last_err.is_some() {
+                break;
+            }
+
+            let attempt_id = AttemptId((turn_idx + 1) as u32);
+            if (!visible.is_empty() || !reasoning.is_empty())
+                && let Err(err) = kernel_step(
+                    &mut state,
+                    CoreInput::ModelDelta {
+                        attempt_id,
+                        reasoning_delta: (!reasoning.is_empty()).then_some(reasoning.clone()),
+                        visible_delta: (!visible.is_empty()).then_some(visible.clone()),
+                    },
+                )
+            {
+                last_err = Some(err);
+                break;
+            }
+
+            let proposed: Vec<(ToolCallId, String, String)> = calls
+                .iter()
+                .map(|c| {
+                    let id = ToolCallId(next_tool_num);
+                    next_tool_num += 1;
+                    (id, c.name.clone(), c.arguments_json.clone())
+                })
+                .collect();
+            if let Err(err) = kernel_step(
+                &mut state,
+                CoreInput::ModelStreamFinished {
+                    attempt_id,
+                    proposed_tools: proposed.clone(),
+                },
+            ) {
+                last_err = Some(err);
+                break;
+            }
+
+            if calls.is_empty() {
+                let (vc, ic) = verify_citations(&visible, &cfg.repos);
+                verified_citations = vc;
+                invalid_citations = ic;
+                final_visible = visible.clone();
+                if let Err(err) = kernel_step(
+                    &mut state,
+                    CoreInput::InboxChecked {
+                        steer: None,
+                        completion_verified: true,
+                    },
+                ) {
+                    last_err = Some(err);
+                    break;
+                }
+
+                let (model_ineff, mut harness_ineff) =
+                    classify_turn_inefficiencies(&TurnClassificationInput {
+                        turn_index: turn_idx as u32,
+                        tokens: turn_tokens,
+                        prior_cached_read,
+                        visible_output_chars: visible.len(),
+                        tool_calls_emitted: u32::from(spurious_detached_tool_call),
+                        repeated_tool_signature_count: 0,
+                        redundant_read_count: 0,
+                        citation_failure: ic > 0,
+                        prefix_digest_changed: false,
+                        prior_reasoning_present,
+                        reasoning_preserved_in_payload: reasoning_preserved,
+                        tool_choice_none_requested: tool_choice == ToolChoiceMode::None
+                            || spurious_detached_tool_call,
+                        ..TurnClassificationInput::default()
+                    });
+                let receipt = telemetry.record_turn(&TurnObservation {
+                    correlation_id: cfg.correlation_id.clone(),
+                    run_id: cfg.run_id.clone(),
+                    work_item_id: cfg.work_item_label.clone(),
+                    provider: cfg.provider_label.clone(),
+                    model: cfg.model_label.clone(),
+                    service_tier: cfg.service_tier_label.clone(),
+                    turn_index: turn_idx as u32,
+                    step_phase: format!("{:?}", state.phase),
+                    prefix_digest: z1_prefix.prefix_hash,
+                    prefix_digest_changed: false,
+                    tokens: turn_tokens,
+                    ttft_ns,
+                    stream_ns,
+                    sse_frames,
+                    capacity_retries,
+                    visible_output_chars: visible.len(),
+                    reasoning_chars: reasoning.len(),
+                    reasoning_preserved_in_payload: reasoning_preserved,
+                    tool_calls_emitted: 0,
+                    stop_reason: stop_reason_str,
+                    model_inefficiencies: model_ineff.clone(),
+                    harness_inefficiencies: harness_ineff.clone(),
+                });
+                if receipt.dropped_backpressure {
+                    harness_ineff.push(HarnessInefficiencyClass::ChannelBackpressure);
+                }
+                if !receipt.accepted && receipt.error.is_some() {
+                    harness_ineff.push(HarnessInefficiencyClass::SpindleCustodyError);
+                }
+                push_unique(&mut sess_model_ineff, &model_ineff);
+                push_unique(&mut sess_harness_ineff, &harness_ineff);
+                trajectory.push(TurnTrace {
+                    turn_index: turn_idx as u32,
+                    tokens: turn_tokens,
+                    ttft_ns,
+                    stream_ns,
+                    sse_frames,
+                    capacity_retries,
+                    cache_hit_bytes,
+                    model_fingerprint,
+                    reasoning_content: reasoning,
+                    visible_output: visible,
+                    tool_calls: Vec::new(),
+                    tool_executions: Vec::new(),
+                    model_inefficiencies: model_ineff,
+                    harness_inefficiencies: harness_ineff,
+                });
+                break;
+            }
+
+            let this_turn_had_reasoning = !reasoning.is_empty();
+            let mut repeated_sigs = 0u32;
+            let mut redundant_reads = 0u32;
+            let mut policy_denied_count = 0u32;
+            let mut schema_failed = false;
+            let mut turn_execs = Vec::with_capacity(calls.len());
+            let inject_notice_in_last_tool =
+                convergence == ConvergencePolicy::ToolResultNotice && turn_idx + 2 == max_turns;
+            let inject_budget_in_last_tool =
+                convergence == ConvergencePolicy::TwoStageEscalation && turn_idx + 1 < max_turns;
+
+            for (c_idx, ((tc_id, _, _), call)) in proposed.iter().zip(calls.iter()).enumerate() {
+                if !seen_tool_sigs.insert((call.name.clone(), call.arguments_json.clone())) {
+                    repeated_sigs += 1;
+                }
+                if matches!(call.name.as_str(), "read_slice" | "read_file_slice")
+                    && !seen_reads.insert(call.arguments_json.clone())
+                {
+                    redundant_reads += 1;
+                }
+
+                let tool_t0 = Instant::now();
+                let decision = gate.evaluate(ResolvedArgs {
+                    tool_name: call.name.clone(),
+                    call_id: format!("call_{}", tc_id.0),
+                    canonical_json: call.arguments_json.clone(),
+                });
+
+                let (result_json, tool_ok, policy_denied, err_code) = match decision {
+                    GateDecision::Denied { rule_id, reason } => {
+                        policy_denied_count += 1;
+                        let combined_reason = format!("{rule_id}: {reason}");
+                        match kernel_step(
+                            &mut state,
+                            CoreInput::InterventionResolved {
+                                tool_call_id: *tc_id,
+                                verdict: KernelVerdict::Deny {
+                                    reason: combined_reason.clone(),
+                                },
+                            },
+                        ) {
+                            Ok(out) if out.next_phase == StepPhase::Phase9VerifySealReclaim => {
+                                if let Err(err) = kernel_step(
+                                    &mut state,
+                                    CoreInput::InboxChecked {
+                                        steer: None,
+                                        completion_verified: false,
+                                    },
+                                ) {
+                                    last_err = Some(err);
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                last_err = Some(err);
+                                break;
+                            }
+                        }
+                        let mut preview =
+                            String::from("{\"ok\":false,\"error\":\"policy_denied\",\"reason\":");
+                        push_json_escaped(&mut preview, &combined_reason);
+                        preview.push('}');
+                        (preview, false, true, Some(rule_id))
+                    }
+                    GateDecision::Guided { notes } => {
+                        policy_denied_count += 1;
+                        let feedback: String = notes
+                            .iter()
+                            .map(|n| format!("{}: {}", n.handler_id, n.message))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        match kernel_step(
+                            &mut state,
+                            CoreInput::InterventionResolved {
+                                tool_call_id: *tc_id,
+                                verdict: KernelVerdict::Guide {
+                                    feedback: feedback.clone(),
+                                },
+                            },
+                        ) {
+                            Ok(out) if out.next_phase == StepPhase::Phase9VerifySealReclaim => {
+                                if let Err(err) = kernel_step(
+                                    &mut state,
+                                    CoreInput::InboxChecked {
+                                        steer: None,
+                                        completion_verified: false,
+                                    },
+                                ) {
+                                    last_err = Some(err);
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                last_err = Some(err);
+                                break;
+                            }
+                        }
+                        let mut preview = String::from(
+                            "{\"ok\":false,\"error\":\"intervention_guided\",\"feedback\":",
+                        );
+                        push_json_escaped(&mut preview, &feedback);
+                        preview.push('}');
+                        (
+                            preview,
+                            false,
+                            true,
+                            Some(String::from("intervention_guided")),
+                        )
+                    }
+                    GateDecision::ConfirmPending {
+                        rule_id,
+                        prompt: confirm_prompt,
+                        ..
+                    } => {
+                        policy_denied_count += 1;
+                        if let Err(err) = kernel_step(
+                            &mut state,
+                            CoreInput::InterventionResolved {
+                                tool_call_id: *tc_id,
+                                verdict: KernelVerdict::Confirm {
+                                    prompt_digest: [0u8; 32],
+                                },
+                            },
+                        ) {
+                            last_err = Some(err);
+                            break;
+                        }
+                        if let Err(err) = kernel_step(
+                            &mut state,
+                            CoreInput::PreExecClaimPersisted {
+                                tool_call_id: *tc_id,
+                            },
+                        ) {
+                            last_err = Some(err);
+                            break;
+                        }
+                        last_err = Some(format!("confirm_required ({rule_id}): {confirm_prompt}"));
+                        (
+                            json_error(&format!("confirm_required ({rule_id}): {confirm_prompt}")),
+                            false,
+                            true,
+                            Some(rule_id),
+                        )
+                    }
+                    GateDecision::Cleared { args, proof } => {
+                        if let Err(err) = kernel_step(
+                            &mut state,
+                            CoreInput::InterventionResolved {
+                                tool_call_id: *tc_id,
+                                verdict: KernelVerdict::Proceed,
+                            },
+                        ) {
+                            last_err = Some(err);
+                            break;
+                        }
+                        let claim_out = match kernel_step(
+                            &mut state,
+                            CoreInput::PreExecClaimPersisted {
+                                tool_call_id: *tc_id,
+                            },
+                        ) {
+                            Ok(o) => o,
+                            Err(err) => {
+                                last_err = Some(err);
+                                break;
+                            }
+                        };
+                        debug_assert!(
+                            claim_out
+                                .effects
+                                .iter()
+                                .any(|e| matches!(e, EffectCommand::DispatchSandboxedTool { .. }))
+                        );
+
+                        let lease_proof = match state.lease.validate_active_epoch(state.lease.epoch)
+                        {
+                            Ok(p) => p,
+                            Err(e) => {
+                                last_err = Some(format!("active lease proof unavailable: {e:?}"));
+                                break;
+                            }
+                        };
+
+                        let (mut res, ok, schema_err) = if let Some(extra) =
+                            extra_tools.as_deref_mut()
+                            && let Some(out) = extra.execute(&call.name, &args.canonical_json)
+                        {
+                            (out.result_json, out.ok, out.schema_error)
+                        } else {
+                            execute_workspace_tool(
+                                &call.name,
+                                &args.canonical_json,
+                                &cfg.repos,
+                                &step_arena,
+                                &mut spill_store,
+                                sandbox,
+                                &lease_proof,
+                                proof,
+                                &mut verified_read_paths,
+                            )
+                        };
+                        if let Err(err) = step_arena.reset() {
+                            last_err = Some(format!("step_arena reset failed: {err}"));
+                            break;
+                        }
+
+                        if schema_err {
+                            schema_failed = true;
+                        }
+                        if inject_notice_in_last_tool && c_idx + 1 == calls.len() {
+                            append_tool_result_notice(&mut res, &notice_text);
+                        } else if inject_budget_in_last_tool && c_idx + 1 == calls.len() {
+                            append_turn_budget_telemetry(&mut res, turn_idx + 1, max_turns);
+                        }
+                        if let Err(err) = kernel_step(
+                            &mut state,
+                            CoreInput::ToolResult {
+                                tool_call_id: *tc_id,
+                                inline_preview: res.clone(),
+                                handle_ref: None,
+                                requires_offload: false,
+                                is_error: !ok,
+                            },
+                        ) {
+                            last_err = Some(err);
+                            break;
+                        }
+                        if let Err(err) = kernel_step(&mut state, CoreInput::AfterHooksSettled) {
+                            last_err = Some(err);
+                            break;
+                        }
+                        if let Err(err) = kernel_step(
+                            &mut state,
+                            CoreInput::InboxChecked {
+                                steer: None,
+                                completion_verified: false,
+                            },
+                        ) {
+                            last_err = Some(err);
+                            break;
+                        }
+                        (res, ok, false, (!ok).then(|| String::from("tool_error")))
+                    }
+                };
+
+                let tool_ns = tool_t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                total_tool_calls += 1;
+                let _ = telemetry.record_tool(&ToolObservation {
+                    correlation_id: cfg.correlation_id.clone(),
+                    run_id: cfg.run_id.clone(),
+                    work_item_id: cfg.work_item_label.clone(),
+                    turn_index: turn_idx as u32,
+                    call_index: c_idx as u32,
+                    tool_name: call.name.clone(),
+                    arguments_json: call.arguments_json.clone(),
+                    ok: tool_ok,
+                    policy_denied,
+                    duration_ns: tool_ns,
+                    result_bytes: result_json.len(),
+                    error_code: err_code,
+                });
+                turn_execs.push(ToolExecTrace {
+                    tool_name: call.name.clone(),
+                    arguments_json: call.arguments_json.clone(),
+                    result_json,
+                    ok: tool_ok,
+                    policy_denied,
+                    duration_ns: tool_ns,
+                });
+                if last_err.is_some() {
+                    break;
+                }
+            }
+
+            let (model_ineff, mut harness_ineff) =
+                classify_turn_inefficiencies(&TurnClassificationInput {
+                    turn_index: turn_idx as u32,
+                    tokens: turn_tokens,
+                    prior_cached_read,
+                    visible_output_chars: visible.len(),
+                    tool_calls_emitted: calls.len() as u32,
+                    repeated_tool_signature_count: repeated_sigs,
+                    redundant_read_count: redundant_reads,
+                    citation_failure: false,
+                    prefix_digest_changed: false,
+                    prior_reasoning_present,
+                    reasoning_preserved_in_payload: reasoning_preserved,
+                    policy_denied_count,
+                    schema_validation_failed: schema_failed,
+                    tool_choice_none_requested: tool_choice == ToolChoiceMode::None
+                        || spurious_detached_tool_call,
+                    ..TurnClassificationInput::default()
+                });
+
+            let receipt = telemetry.record_turn(&TurnObservation {
+                correlation_id: cfg.correlation_id.clone(),
+                run_id: cfg.run_id.clone(),
+                work_item_id: cfg.work_item_label.clone(),
+                provider: cfg.provider_label.clone(),
+                model: cfg.model_label.clone(),
+                service_tier: cfg.service_tier_label.clone(),
+                turn_index: turn_idx as u32,
+                step_phase: format!("{:?}", state.phase),
+                prefix_digest: z1_prefix.prefix_hash,
+                prefix_digest_changed: false,
+                tokens: turn_tokens,
+                ttft_ns,
+                stream_ns,
+                sse_frames,
+                capacity_retries,
+                visible_output_chars: visible.len(),
+                reasoning_chars: reasoning.len(),
+                reasoning_preserved_in_payload: reasoning_preserved,
+                tool_calls_emitted: calls.len() as u32,
+                stop_reason: stop_reason_str,
+                model_inefficiencies: model_ineff.clone(),
+                harness_inefficiencies: harness_ineff.clone(),
+            });
+            if receipt.dropped_backpressure {
+                harness_ineff.push(HarnessInefficiencyClass::ChannelBackpressure);
+            }
+            push_unique(&mut sess_model_ineff, &model_ineff);
+            push_unique(&mut sess_harness_ineff, &harness_ineff);
+            trajectory.push(TurnTrace {
+                turn_index: turn_idx as u32,
+                tokens: turn_tokens,
+                ttft_ns,
+                stream_ns,
+                sse_frames,
+                capacity_retries,
+                cache_hit_bytes,
+                model_fingerprint,
+                reasoning_content: reasoning,
+                visible_output: visible,
+                tool_calls: calls,
+                tool_executions: turn_execs,
+                model_inefficiencies: model_ineff,
+                harness_inefficiencies: harness_ineff,
+            });
+            if last_err.is_some() {
+                break;
+            }
+            prior_cached_read = turn_tokens.cached_read;
+            prior_reasoning_present = this_turn_had_reasoning;
+        }
+
+        let elapsed = t_start.elapsed();
+        let status = if last_err.is_none() && !final_visible.trim().is_empty() {
+            "ok"
+        } else if last_err.is_none() {
+            "partial"
+        } else {
+            "error"
+        };
+        let duration_ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+        let cost_micro_usd = task_cost / 1_000;
+        let _ = telemetry.record_session(&SessionObservation {
+            correlation_id: cfg.correlation_id.clone(),
+            run_id: cfg.run_id.clone(),
+            work_item_id: cfg.work_item_label.clone(),
+            source_ref: cfg.source_ref.clone(),
+            domain: cfg.domain.clone(),
+            provider: cfg.provider_label.clone(),
+            model: cfg.model_label.clone(),
+            ok: status == "ok",
+            turns: turns as u32,
+            tool_calls: total_tool_calls as u32,
+            duration_ns,
+            tokens: session_tokens,
+            verified_citations,
+            invalid_citations,
+            cost_micro_usd,
+            model_inefficiencies: sess_model_ineff.clone(),
+            harness_inefficiencies: sess_harness_ineff.clone(),
+            error: last_err.clone(),
+        });
+
+        SessionOutcome {
+            status,
+            custody: custody_str,
+            fidelity: fidelity_str,
+            convergence_policy: conv_str,
+            turns,
+            tool_calls: total_tool_calls,
+            tokens: session_tokens,
+            verified_citations,
+            invalid_citations,
+            model_inefficiencies: sess_model_ineff,
+            harness_inefficiencies: sess_harness_ineff,
+            trajectory,
+            cost_nusd: task_cost,
+            wall_ms: elapsed.as_millis(),
+            final_visible,
+            verified_read_paths,
+            error: last_err,
+        }
+    }
+}
+
+fn format_stop_reason(reason: &StopReason) -> String {
+    match reason {
+        StopReason::EndTurn => String::from("EndTurn"),
+        StopReason::ToolUse => String::from("ToolUse"),
+        StopReason::MaxTokens => String::from("MaxTokens"),
+        StopReason::UserAborted => String::from("UserAborted"),
+        StopReason::Fault(s) => format!("Fault:{s}"),
+    }
+}
+
+fn kernel_step(state: &mut CoreState, input: CoreInput) -> Result<StepOutcome, String> {
+    step(state, input).map_err(|e| format!("kernel_step_error: {e:?}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_pre_inference_phases(
+    state: &mut CoreState,
+    router: &mut ModelRouter<'_>,
+    step_arena: &mut StepArena,
+    proj_cfg: &ProjectionConfig,
+    z1_prefix: &SessionPrefix,
+    epoch: u64,
+    usable_input_tokens: u64,
+    last_pressure: &mut u64,
+    turn_seq: u64,
+    verified_reads: &BTreeSet<String>,
+    cfg: &SessionConfig,
+    session_tokens: &mut TokenBreakdown,
+    task_cost: &mut u64,
+    spent_nusd: &AtomicU64,
+) -> Result<(), String> {
+    let mut lease_out = kernel_step(
+        state,
         CoreInput::LeaseReady {
-            epoch: 0,
+            epoch,
             budget: TokenBudgetSnapshot {
-                usable_input_tokens: 262_144,
-                pressure_tokens: 0,
+                usable_input_tokens,
+                pressure_tokens: *last_pressure,
                 shadow_delta_tokens: 0,
             },
         },
-    )
-    .map_err(|e| format!("kernel lease error: {e:?}"))?;
+    )?;
 
     if lease_out
         .effects
         .contains(&EffectCommand::RunSyncCompactionOrRollover)
     {
-        return Err(String::from("initial prompt exceeded hard token clamp"));
+        let summary_event = perform_sync_compaction_rollover(
+            state,
+            router,
+            step_arena,
+            proj_cfg,
+            z1_prefix,
+            *last_pressure,
+            verified_reads,
+            cfg,
+            session_tokens,
+            task_cost,
+            spent_nusd,
+        )?;
+        lease_out = kernel_step(
+            state,
+            CoreInput::CompactionSettled {
+                compacted_summary_event: Some(summary_event),
+            },
+        )?;
+        *last_pressure = (*last_pressure / 4).max(1);
     }
 
-    step(
-        &mut state,
+    if !lease_out
+        .effects
+        .contains(&EffectCommand::ProjectStratifiedContext)
+    {
+        return Err(String::from(
+            "kernel omitted ProjectStratifiedContext effect in Phase 2/3",
+        ));
+    }
+
+    let proj_out = kernel_step(
+        state,
         CoreInput::ContextProjected {
             zone1_prefix_hash: z1_prefix.prefix_hash,
-            zone2_tail_seq: 1,
+            zone2_tail_seq: turn_seq,
         },
-    )
-    .map_err(|e| format!("kernel projection error: {e:?}"))?;
+    )?;
+    if !proj_out
+        .effects
+        .contains(&EffectCommand::RunBeforeModelHooks)
+    {
+        return Err(String::from(
+            "kernel omitted RunBeforeModelHooks effect in Phase 3",
+        ));
+    }
 
-    let pre_out = step(&mut state, CoreInput::PreModelCleared)
-        .map_err(|e| format!("kernel pre-model error: {e:?}"))?;
-    debug_assert!(pre_out.effects.contains(&EffectCommand::StreamModel));
+    let pre_out = kernel_step(state, CoreInput::PreModelCleared)?;
+    if !pre_out.effects.contains(&EffectCommand::StreamModel) {
+        return Err(String::from("kernel omitted StreamModel effect in Phase 4"));
+    }
+    Ok(())
+}
 
-    let proj_cfg = ProjectionConfig {
-        target_family: dialect.provider_family,
-        origin_family: dialect.provider_family,
-        require_intra_turn_reasoning: false,
-        fold_sealed_reasoning: dialect.user_msg_folds_prior_reasoning,
-        inline_tool_token_cap: 16_384,
-        shadow_bytes_per_token: 3,
+#[allow(clippy::too_many_arguments)]
+fn perform_sync_compaction_rollover(
+    state: &mut CoreState,
+    router: &mut ModelRouter<'_>,
+    step_arena: &mut StepArena,
+    proj_cfg: &ProjectionConfig,
+    z1_prefix: &SessionPrefix,
+    pressure_tokens: u64,
+    verified_reads: &BTreeSet<String>,
+    cfg: &SessionConfig,
+    session_tokens: &mut TokenBreakdown,
+    task_cost: &mut u64,
+    spent_nusd: &AtomicU64,
+) -> Result<hexcore_kernel::ledger::EventId, String> {
+    let branch = state.ledger.active_branch();
+    let Some(last_rec) = branch.last() else {
+        return Err(String::from("cannot compact empty ledger branch"));
     };
+    let covered_id = last_rec.id;
+    let covered_seq = last_rec.seq;
 
-    let mut arena =
-        StepArena::new(256 * 1024, true).map_err(|e| format!("step arena init failed: {e}"))?;
-    let wire_prompt = {
-        let ctx = project_context_in(
-            &state.ledger,
-            &z1_prefix,
-            state.active_turn,
-            state.turn_status,
-            VolatileTail::default(),
-            &proj_cfg,
-            &arena,
-        )
-        .map_err(|e| format!("context projection failed: {e:?}"))?;
+    if let Some(compressor) = router.compressor.as_deref_mut() {
+        let (comp_epoch, prior_summary, events_to_fold) = {
+            let ctx = project_context_in(
+                &state.ledger,
+                z1_prefix,
+                state.active_turn,
+                state.turn_status,
+                VolatileTail::default(),
+                proj_cfg,
+                &*step_arena,
+            )
+            .map_err(|e| format!("compaction projection failed: {e:?}"))?;
 
-        to_structured_wire_prompt(
-            &ctx,
-            Vec::new(),
-            ToolChoiceMode::Auto,
-            dialect,
-            None,
-            req.max_output_tokens,
-            1,
-        )
-    };
-    arena
-        .reset()
-        .map_err(|e| format!("step arena reset failed: {e}"))?;
-
-    let stream = port
-        .stream(&wire_prompt)
-        .map_err(|e| format!("stream_start_error: {e:?}"))?;
-
-    let attempt_id = AttemptId(1);
-    for item in stream {
-        let delta = item.map_err(|e| format!("stream_delta_error: {e:?}"))?;
-        match &delta {
-            ModelStreamDelta::ReasoningDelta(r) if !r.is_empty() => {
-                step(
-                    &mut state,
-                    CoreInput::ModelDelta {
-                        attempt_id,
-                        reasoning_delta: Some(r.clone()),
-                        visible_delta: None,
-                    },
-                )
-                .map_err(|e| format!("kernel reasoning delta error: {e:?}"))?;
+            let mut prior = None;
+            let mut fold = Vec::new();
+            for entry in ctx.zone2_entries {
+                match entry {
+                    DerivedTurnEntry::CompactionSummary { summary_utf8, .. } => {
+                        prior = Some(summary_utf8);
+                    }
+                    other => fold.push(other),
+                }
             }
-            ModelStreamDelta::VisibleTextDelta(v) if !v.is_empty() => {
-                step(
-                    &mut state,
-                    CoreInput::ModelDelta {
-                        attempt_id,
-                        reasoning_delta: None,
-                        visible_delta: Some(v.clone()),
-                    },
+            (
+                ctx.cache_breakpoint.compaction_epoch.saturating_add(1),
+                prior,
+                fold,
+            )
+        };
+        step_arena
+            .reset()
+            .map_err(|e| format!("step_arena reset failed during compaction: {e}"))?;
+
+        let req = CompactionRequest {
+            epoch: comp_epoch,
+            covered_through_event: covered_id,
+            covered_through_seq: covered_seq,
+            prior_summary: prior_summary.as_deref(),
+            events_to_fold: &events_to_fold,
+            target_max_tokens: 2_048,
+            sampling: cfg.sampling,
+        };
+        if let Ok(receipt) = compressor.compress_span_dyn(req) {
+            session_tokens.accum_assign(&receipt.usage);
+            let comp_cost = cfg.pricing.cost_nusd(
+                receipt.usage.billed_input,
+                receipt.usage.cached_read,
+                receipt.usage.billed_output,
+            );
+            *task_cost = task_cost.saturating_add(comp_cost);
+            reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, 0, comp_cost);
+            return state
+                .append_compaction_rollover(
+                    receipt.output.covered_through_event,
+                    receipt.output.summary_utf8,
+                    pressure_tokens,
                 )
-                .map_err(|e| format!("kernel visible delta error: {e:?}"))?;
+                .map_err(|e| format!("compaction rollover failed: {e:?}"));
+        }
+    }
+
+    let mut objective = String::new();
+    let mut settled_count = 0usize;
+    for rec in &branch {
+        match &rec.kind {
+            SessionEvent::UserMessage { content } if objective.is_empty() => {
+                objective = content.chars().take(512).collect();
+            }
+            SessionEvent::ToolCallSettled { .. } => {
+                settled_count += 1;
             }
             _ => {}
         }
-        on_delta(delta)?;
     }
+    let reads: Vec<&str> = verified_reads.iter().map(String::as_str).take(64).collect();
+    let summary_text = format!(
+        "Objective: {objective}\nFolded tool settlements: {settled_count}\nVerified read paths: [{}]",
+        reads.join(", ")
+    );
+    state
+        .append_compaction_rollover(covered_id, summary_text, pressure_tokens)
+        .map_err(|e| format!("compaction rollover failed: {e:?}"))
+}
 
-    step(
-        &mut state,
-        CoreInput::ModelStreamFinished {
-            attempt_id,
-            proposed_tools: Vec::new(),
-        },
-    )
-    .map_err(|e| format!("kernel finish error: {e:?}"))?;
+fn append_tool_result_notice(result_json: &mut String, notice: &str) {
+    let trimmed = result_json.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix('}') {
+        let mut rebuilt = String::with_capacity(prefix.len() + notice.len() + 32);
+        rebuilt.push_str(prefix);
+        if !prefix.trim_end().ends_with('{') {
+            rebuilt.push(',');
+        }
+        rebuilt.push_str("\"harness_notice\":");
+        push_json_escaped(&mut rebuilt, notice);
+        rebuilt.push('}');
+        *result_json = rebuilt;
+    } else {
+        result_json.push_str("\n[Harness Notice: ");
+        result_json.push_str(notice);
+        result_json.push(']');
+    }
+}
 
-    let seal_out = step(
-        &mut state,
-        CoreInput::InboxChecked {
-            steer: None,
-            completion_verified: true,
-        },
+fn append_turn_budget_telemetry(result_json: &mut String, used_turns: usize, max_turns: usize) {
+    let remaining_tool_turns = max_turns.saturating_sub(used_turns).saturating_sub(1);
+    let snippet = format!(
+        "\"turn_budget\":{{\"used\":{used_turns},\"max\":{max_turns},\"remaining_tool_turns\":{remaining_tool_turns}}}"
+    );
+    let trimmed = result_json.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix('}') {
+        let mut rebuilt = String::with_capacity(prefix.len() + snippet.len() + 4);
+        rebuilt.push_str(prefix);
+        if !prefix.trim_end().ends_with('{') {
+            rebuilt.push(',');
+        }
+        rebuilt.push_str(&snippet);
+        rebuilt.push('}');
+        *result_json = rebuilt;
+    } else {
+        result_json.push_str(&format!(
+            "\n[Turn Budget: used={used_turns} max={max_turns} remaining_tool_turns={remaining_tool_turns}]"
+        ));
+    }
+}
+
+const FINAL_TURN_NOTICE: &str = "Final turn reached. Do NOT emit any tool_calls on this turn; synthesize your complete grounded report now citing observed `<alias>:<relative_path>` files.";
+
+fn build_final_turn_notice(verified_reads: &BTreeSet<String>) -> String {
+    if verified_reads.is_empty() {
+        return String::from(FINAL_TURN_NOTICE);
+    }
+    let list: Vec<&str> = verified_reads.iter().map(String::as_str).take(64).collect();
+    format!(
+        "{FINAL_TURN_NOTICE} Cite ONLY `<alias>:<relative_path>` files from your verified read set in this session: [{}]. Never cite unread or guessed paths.",
+        list.join(", ")
     )
-    .map_err(|e| format!("kernel seal error: {e:?}"))?;
-    debug_assert!(seal_out.effects.contains(&EffectCommand::ResetStepArena));
-    Ok(())
+}
+
+fn push_unique<T: Copy + PartialEq>(dst: &mut Vec<T>, src: &[T]) {
+    for &item in src {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
+
+fn failed_outcome(
+    custody: &'static str,
+    fidelity: &'static str,
+    convergence_policy: &'static str,
+    err: String,
+    wall_ms: u128,
+) -> SessionOutcome {
+    SessionOutcome {
+        status: "error",
+        custody,
+        fidelity,
+        convergence_policy,
+        turns: 0,
+        tool_calls: 0,
+        tokens: TokenBreakdown::default(),
+        verified_citations: 0,
+        invalid_citations: 0,
+        model_inefficiencies: Vec::new(),
+        harness_inefficiencies: Vec::new(),
+        trajectory: Vec::new(),
+        cost_nusd: 0,
+        wall_ms,
+        final_visible: String::new(),
+        verified_read_paths: BTreeSet::new(),
+        error: Some(err),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use hexcore_ports::model::{ModelStreamError, StopReason, StratifiedPrompt};
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    use hexcore_ports::containment::{
+        ConfinedCommand, ConfinedOutput, ConfinementAttestation, RuntimeGatedProof,
+        SandboxConfinedProof, SandboxError, SandboxPlatform,
+    };
+    use hexcore_ports::model::{
+        DeliberativeStreamPort, ModelDescriptor, ModelPortError, StochasticModelPort,
+        StochasticReceipt, StratifiedPrompt,
+    };
+    use hexcore_ports::telemetry::CustodyReceipt;
+    use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 
     use super::*;
 
-    struct OneShotPort {
-        captured: Option<StratifiedPrompt>,
+    #[derive(Default)]
+    struct TestTelemetry {
+        turns: Mutex<Vec<TurnObservation>>,
+        tools: Mutex<Vec<ToolObservation>>,
+        sessions: Mutex<Vec<SessionObservation>>,
     }
 
-    impl ModelStreamPort for OneShotPort {
-        type Err = ModelStreamError;
-        type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelStreamError>>;
+    impl TelemetryPort for TestTelemetry {
+        fn record_turn(&self, obs: &TurnObservation) -> CustodyReceipt {
+            self.turns.lock().unwrap().push(obs.clone());
+            CustodyReceipt {
+                accepted: true,
+                sequence_id: 1,
+                ..CustodyReceipt::default()
+            }
+        }
 
-        fn stream(&mut self, prompt: &StratifiedPrompt) -> Result<Self::Stream, Self::Err> {
-            self.captured = Some(prompt.clone());
-            Ok(vec![
-                Ok(ModelStreamDelta::ReasoningDelta(String::from("plan"))),
-                Ok(ModelStreamDelta::VisibleTextDelta(String::from("hello"))),
-                Ok(ModelStreamDelta::Terminal(StopReason::EndTurn)),
-            ]
-            .into_iter())
+        fn record_tool(&self, obs: &ToolObservation) -> CustodyReceipt {
+            self.tools.lock().unwrap().push(obs.clone());
+            CustodyReceipt {
+                accepted: true,
+                sequence_id: 1,
+                ..CustodyReceipt::default()
+            }
+        }
+
+        fn record_session(&self, obs: &SessionObservation) -> CustodyReceipt {
+            self.sessions.lock().unwrap().push(obs.clone());
+            CustodyReceipt {
+                accepted: true,
+                sequence_id: 1,
+                ..CustodyReceipt::default()
+            }
+        }
+
+        fn flush(&self) -> Result<u64, String> {
+            Ok(1)
+        }
+    }
+
+    struct FakeExecSandbox;
+
+    impl OsSandboxPort for FakeExecSandbox {
+        fn verify_confinement(&self) -> Result<ConfinementAttestation, SandboxError> {
+            Ok(ConfinementAttestation {
+                platform: SandboxPlatform::LinuxBwrapLandlockSeccomp,
+                filesystem_restricted: true,
+                network_isolated: true,
+                syscall_filtered: true,
+                ptrace_disabled: true,
+                core_dumps_disabled: true,
+                env_secrets_scrubbed: true,
+            })
+        }
+
+        fn spawn_confined(
+            &mut self,
+            _cmd: ConfinedCommand,
+            _lease: &hexcore_kernel::lease::ActiveLeaseProof,
+            _gate: RuntimeGatedProof,
+            _confined: &SandboxConfinedProof,
+        ) -> Result<ConfinedOutput, SandboxError> {
+            let mut bulk = String::new();
+            for i in 1..=200 {
+                bulk.push_str(&format!("line {i:03}: confined-output-payload\n"));
+            }
+            Ok(ConfinedOutput {
+                exit_code: 0,
+                stdout_preview: bulk,
+                stderr_preview: String::new(),
+                spilled_handle_id: None,
+            })
         }
     }
 
     #[test]
-    fn prompt_session_routes_single_turn_through_kernel_ledger_and_arena() {
-        let mut port = OneShotPort { captured: None };
+    fn session_driver_routes_single_turn_and_records_receipts() {
+        let mut fake = FakeLlmAdapter::new(16);
+        fake.push_script(FakeTurnScript {
+            reasoning: Some(String::from("plan")),
+            visible: Some(String::from("hello")),
+            tool_calls: Vec::new(),
+            pressure_tokens_override: None,
+            stop_reason: StopReason::EndTurn,
+            fault: None,
+        });
+
+        let mut router = ModelRouter::new(&mut fake);
+        let cfg = SessionConfig::new(
+            "single",
+            "You are HexCore.",
+            "Say hello.",
+            "fake",
+            "llm-fake",
+            4,
+            128,
+            BTreeMap::new(),
+            false,
+            true,
+        );
+        let spent = AtomicU64::new(0);
+        let telemetry = TestTelemetry::default();
         let mut visible = String::new();
-        run_prompt_session(
-            &mut port,
-            PromptSessionRequest {
-                system_prompt: "You are HexCore.",
-                user_prompt: "Verify single-brain run.",
-                provider_label: "https://api.fireworks.ai/inference/v1",
-                model_id: "nemotron-lightning-3p5",
-                max_output_tokens: 128,
-                llm_fake: false,
-            },
-            |delta| {
-                if let ModelStreamDelta::VisibleTextDelta(v) = delta {
-                    visible.push_str(&v);
+        let mut saw_turn_sealed = false;
+
+        let outcome = SessionDriver::run(
+            &mut router,
+            &cfg,
+            &spent,
+            &telemetry,
+            None,
+            Some(&mut |delta| {
+                match delta {
+                    ModelStreamDelta::VisibleTextDelta(v) => visible.push_str(v),
+                    ModelStreamDelta::TurnSealed(_) => saw_turn_sealed = true,
+                    _ => {}
                 }
                 Ok(())
-            },
-        )
-        .expect("prompt session succeeds");
+            }),
+        );
 
+        assert_eq!(outcome.status, "ok");
         assert_eq!(visible, "hello");
-        let prompt = port.captured.expect("captured structured prompt");
-        assert!(prompt.structured.is_some());
-        assert_eq!(prompt.max_output_tokens, 128);
+        assert!(saw_turn_sealed);
+        assert_eq!(outcome.turns, 1);
+        assert_eq!(telemetry.turns.lock().unwrap().len(), 1);
+        assert_eq!(telemetry.sessions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_driver_enforces_readonly_vs_allow_write_and_cross_step_spill_arena_slice() {
+        let base = std::env::temp_dir().join(format!("hexcore-rt-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo_dir = base.join("sample_repo");
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir");
+        fs::write(repo_dir.join("src/lib.rs"), "pub fn alpha() -> u32 { 1 }\n").expect("write");
+
+        let mut repos = BTreeMap::new();
+        repos.insert(
+            String::from("sample"),
+            fs::canonicalize(&repo_dir).expect("canon"),
+        );
+
+        // 1. ReadOnly posture denies `patch_apply` and `exec_command`, while allowing `read_outline` + `read_slice`.
+        let mut ro_fake = FakeLlmAdapter::new(32);
+        ro_fake.push_script(FakeTurnScript::reasoning_with_tools(
+            "Trying disallowed patch_apply and allowed read_outline.",
+            None,
+            vec![
+                FakeToolCall {
+                    call_id: String::from("c1"),
+                    tool_name: String::from("patch_apply"),
+                    args_json: String::from(
+                        "{\"repo\":\"sample\",\"rel_path\":\"src/lib.rs\",\"hunks\":[{\"search\":\"1\",\"replace\":\"2\"}]}",
+                    ),
+                },
+                FakeToolCall {
+                    call_id: String::from("c2"),
+                    tool_name: String::from("read_outline"),
+                    args_json: String::from("{\"repo\":\"sample\",\"rel_path\":\"src/lib.rs\"}"),
+                },
+            ],
+        ));
+        ro_fake.push_script(FakeTurnScript::text("Verified sample:src/lib.rs."));
+
+        let mut ro_router = ModelRouter::new(&mut ro_fake);
+        let ro_cfg = SessionConfig::new(
+            "ro-test",
+            "Inspect repo.",
+            "Outline src/lib.rs.",
+            "fake",
+            "llm-fake",
+            4,
+            0,
+            repos.clone(),
+            false,
+            true,
+        );
+        let spent = AtomicU64::new(0);
+        let telemetry = TestTelemetry::default();
+        let ro_outcome =
+            SessionDriver::run(&mut ro_router, &ro_cfg, &spent, &telemetry, None, None);
+        assert_eq!(ro_outcome.status, "ok");
+        assert_eq!(ro_outcome.verified_citations, 1);
+        assert!(ro_outcome.trajectory[0].tool_executions[0].policy_denied);
+        assert!(ro_outcome.trajectory[0].tool_executions[1].ok);
+        assert!(
+            ro_outcome.trajectory[0].tool_executions[1]
+                .result_json
+                .contains("\"alpha\"")
+        );
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("src/lib.rs")).unwrap(),
+            "pub fn alpha() -> u32 { 1 }\n"
+        );
+
+        // 2. `--allow-write` posture runs `patch_apply`, `exec_command` (spilling into SessionSpillStore),
+        // and cross-step `arena_slice` on the next turn after `StepArena::reset()`.
+        let mut rw_fake = FakeLlmAdapter::new(32);
+        rw_fake.push_script(FakeTurnScript::reasoning_with_tools(
+            "Applying patch and running confined command.",
+            None,
+            vec![
+                FakeToolCall {
+                    call_id: String::from("c1"),
+                    tool_name: String::from("patch_apply"),
+                    args_json: String::from(
+                        "{\"repo\":\"sample\",\"rel_path\":\"src/lib.rs\",\"hunks\":[{\"search\":\"pub fn alpha() -> u32 { 1 }\",\"replace\":\"pub fn alpha() -> u32 { 42 }\"}]}",
+                    ),
+                },
+                FakeToolCall {
+                    call_id: String::from("c2"),
+                    tool_name: String::from("exec_command"),
+                    args_json: String::from("{\"repo\":\"sample\",\"program\":\"echo\"}"),
+                },
+            ],
+        ));
+        rw_fake.push_script(FakeTurnScript::reasoning_with_tools(
+            "Paging spilled output across turns via arena_slice.",
+            None,
+            vec![FakeToolCall {
+                call_id: String::from("c3"),
+                tool_name: String::from("arena_slice"),
+                args_json: String::from("{\"handle\":1,\"start_line\":150,\"end_line\":152}"),
+            }],
+        ));
+        rw_fake.push_script(FakeTurnScript::text("Patched and paged handle 1."));
+
+        let mut rw_router = ModelRouter::new(&mut rw_fake);
+        let rw_cfg = SessionConfig::new(
+            "rw-test",
+            "Edit and run.",
+            "Update alpha and inspect output.",
+            "fake",
+            "llm-fake",
+            4,
+            0,
+            repos,
+            true,
+            true,
+        );
+        let mut fake_sbx = FakeExecSandbox;
+        let rw_outcome = SessionDriver::run_with_sandbox(
+            &mut rw_router,
+            &rw_cfg,
+            &spent,
+            &telemetry,
+            None,
+            None,
+            &mut fake_sbx,
+        );
+        assert_eq!(
+            rw_outcome.status, "ok",
+            "rw outcome failed: {:?}",
+            rw_outcome.error
+        );
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("src/lib.rs")).unwrap(),
+            "pub fn alpha() -> u32 { 42 }\n"
+        );
+        assert!(
+            rw_outcome.trajectory[0].tool_executions[1]
+                .result_json
+                .contains("\"handle\":1")
+        );
+        assert!(
+            rw_outcome.trajectory[1].tool_executions[0]
+                .result_json
+                .contains("150: line 150: confined-output-payload")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase2_compaction_invokes_router_compressor_and_reconciles_budget() {
+        struct CountingCompressor {
+            calls: usize,
+            desc: ModelDescriptor,
+        }
+        impl StochasticModelPort for CountingCompressor {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.desc
+            }
+            fn model_fingerprint(&self) -> &str {
+                "compressor-v1"
+            }
+        }
+        impl hexcore_ports::compaction::SpanCompressionPort for CountingCompressor {
+            type Err = ModelPortError;
+            fn compress_span(
+                &mut self,
+                req: CompactionRequest<'_>,
+            ) -> Result<StochasticReceipt<hexcore_ports::compaction::CompactionNode>, Self::Err>
+            {
+                self.calls += 1;
+                Ok(StochasticReceipt {
+                    output: hexcore_ports::compaction::CompactionNode {
+                        epoch: req.epoch,
+                        covered_through_event: req.covered_through_event,
+                        covered_through_seq: req.covered_through_seq,
+                        summary_utf8: String::from("Compressed prior history"),
+                        summary_tokens_estimate: 12,
+                    },
+                    usage: TokenBreakdown::from_provider_usage(100, 0, 12, 0),
+                    timing: hexcore_ports::model::DispatchTiming::default(),
+                    cache_hit_bytes: 0,
+                    model_fingerprint: Box::from("compressor-v1"),
+                })
+            }
+        }
+
+        struct ScriptedDeliberative {
+            steps: std::collections::VecDeque<Vec<ModelStreamDelta>>,
+            prompts: Arc<Mutex<Vec<StratifiedPrompt>>>,
+            desc: ModelDescriptor,
+        }
+        impl StochasticModelPort for ScriptedDeliberative {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.desc
+            }
+            fn model_fingerprint(&self) -> &str {
+                "scripted-delib"
+            }
+        }
+        impl DeliberativeStreamPort for ScriptedDeliberative {
+            type Err = ModelPortError;
+            type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelPortError>>;
+            fn stream_turn(
+                &mut self,
+                prompt: &StratifiedPrompt,
+                _tool_grammar: ToolGrammarMode<'_>,
+                _sampling: SamplingPolicy,
+            ) -> Result<Self::Stream, Self::Err> {
+                self.prompts.lock().unwrap().push(prompt.clone());
+                let items = self.steps.pop_front().unwrap_or_default();
+                Ok(items.into_iter().map(Ok).collect::<Vec<_>>().into_iter())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("hexcore-rt-comp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        fs::write(base.join("a.rs"), "pub fn a() {}\n").expect("write");
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("sample"), fs::canonicalize(&base).unwrap());
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut delib = ScriptedDeliberative {
+            steps: std::collections::VecDeque::from([
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("c1"),
+                        tool_name: String::from("read_slice"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"sample\",\"rel_path\":\"a.rs\"}",
+                        ),
+                    },
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 245_000,
+                        cached_input_tokens: 0,
+                        output_tokens: 5_000,
+                        reasoning_tokens: 0,
+                        pressure_tokens: 250_000,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from("Done sample:a.rs.")),
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ],
+            ]),
+            prompts: Arc::clone(&prompts),
+            desc: ModelDescriptor::default(),
+        };
+        let mut comp = CountingCompressor {
+            calls: 0,
+            desc: ModelDescriptor::default(),
+        };
+        let mut router = ModelRouter::new(&mut delib).with_compressor(&mut comp);
+        let mut cfg = SessionConfig::new(
+            "comp-test",
+            "Inspect.",
+            "Read a.rs.",
+            "https://api.fireworks.ai/inference/v1",
+            "accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b",
+            3,
+            0,
+            repos,
+            false,
+            false,
+        );
+        cfg.limit_nusd = 1_000_000_000;
+        let spent = AtomicU64::new(0);
+        let telemetry = TestTelemetry::default();
+
+        let outcome = SessionDriver::run(&mut router, &cfg, &spent, &telemetry, None, None);
+        assert_eq!(outcome.status, "ok", "outcome error: {:?}", outcome.error);
+        assert_eq!(comp.calls, 1);
+        assert_eq!(prompts.lock().unwrap()[1].cache_breakpoint_id, 1);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -118,6 +118,9 @@ dependencies = [
  "hexcore-kernel",
  "hexcore-ports",
  "hexcore-sandbox",
+ "hexcore-workspace",
+ "llm-fake",
+ "llm-openai-compat",
 ]
 
 [[package]]
