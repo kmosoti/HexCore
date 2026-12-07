@@ -18,9 +18,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use hexcore_arena::StepArena;
 use hexcore_kernel::context::{
     ConvergencePolicy, CoreToolDescriptor, ModelDialect, ProjectionConfig, RuleOverflowPolicy,
-    SessionPrefix, ToolCallPrior, VolatileTail, project_context,
+    SessionPrefix, ToolCallPrior, VolatileTail, project_context_in,
 };
 use hexcore_kernel::ledger::{AttemptId, RequestId, ToolCallId, TurnId, WorkItemId};
 use hexcore_kernel::step::{
@@ -1089,8 +1090,21 @@ fn read_bounded_slice(
     max_lines: usize,
     max_bytes: usize,
 ) -> Result<(usize, usize, usize, bool, String), String> {
-    let target = resolve_confined_path(root, rel)?;
-    let content = fs::read_to_string(&target).map_err(|e| format!("read failed: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let content = {
+        use std::io::Read;
+        let mut file = hexcore_sandbox::open_beneath_readonly(root, rel)
+            .map_err(|e| format!("confined open failed: {e:?}"))?;
+        let mut buf = String::new();
+        file.read_to_string(&mut buf)
+            .map_err(|e| format!("read failed: {e}"))?;
+        buf
+    };
+    #[cfg(not(target_os = "linux"))]
+    let content = {
+        let target = resolve_confined_path(root, rel)?;
+        fs::read_to_string(&target).map_err(|e| format!("read failed: {e}"))?
+    };
     let clamped_start = start_line.max(1);
     let clamped_end = req_end
         .max(clamped_start)
@@ -1783,6 +1797,21 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
     let mut invalid_citations = 0u32;
     let mut next_tool_num = 1u64;
 
+    let mut step_arena = match StepArena::new(4 * 1024 * 1024, false) {
+        Ok(arena) => arena,
+        Err(err) => {
+            return failed_outcome(
+                item,
+                correlation_id,
+                run_id,
+                dialect.vendor_tuning.as_str(),
+                convergence.as_str(),
+                format!("step arena init failed: {err}"),
+                t_start.elapsed().as_millis(),
+            );
+        }
+    };
+
     let desired_turn_reserve = pricing.cost_nusd(32_768, 0, 4_096).max(1);
     let min_turn_reserve = pricing.cost_nusd(4_096, 0, 512).max(1);
 
@@ -1851,42 +1880,50 @@ fn run_single_task<P: ModelStreamPort<Err = ModelStreamError>>(
                 .push(format!("[System Notice: {notice_text}]"));
         }
 
-        let ctx = match project_context(
-            &state.ledger,
-            &z1_prefix,
-            state.active_turn,
-            state.turn_status,
-            tail,
-            &proj_cfg,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                reconcile_budget_nusd(spent_nusd, limit_nusd, reserved_nusd, 0);
-                last_err = Some(format!("project_context failed: {e:?}"));
-                break;
-            }
-        };
-
-        let tool_choice = if use_vendor_tool_choice_none {
-            ToolChoiceMode::None
-        } else {
-            ToolChoiceMode::Auto
-        };
         let turn_tools = if detach_tools_for_synthesis {
             Vec::new()
         } else {
             tools.clone()
         };
+        let tool_choice = if use_vendor_tool_choice_none {
+            ToolChoiceMode::None
+        } else {
+            ToolChoiceMode::Auto
+        };
 
-        let prompt = to_structured_wire_prompt(
-            &ctx,
-            turn_tools,
-            tool_choice,
-            dialect,
-            Some(run_id.to_owned()),
-            max_output_tokens,
-            (turn_idx + 1) as u64,
-        );
+        let prompt = {
+            let ctx = match project_context_in(
+                &state.ledger,
+                &z1_prefix,
+                state.active_turn,
+                state.turn_status,
+                tail,
+                &proj_cfg,
+                &step_arena,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    reconcile_budget_nusd(spent_nusd, limit_nusd, reserved_nusd, 0);
+                    last_err = Some(format!("project_context_in failed: {e:?}"));
+                    break;
+                }
+            };
+
+            to_structured_wire_prompt(
+                &ctx,
+                turn_tools,
+                tool_choice,
+                dialect,
+                Some(run_id.to_owned()),
+                max_output_tokens,
+                (turn_idx + 1) as u64,
+            )
+        };
+        if let Err(err) = step_arena.reset() {
+            reconcile_budget_nusd(spent_nusd, limit_nusd, reserved_nusd, 0);
+            last_err = Some(format!("step_arena reset failed: {err}"));
+            break;
+        }
 
         let reasoning_preserved = !prior_reasoning_present
             || prompt.structured.as_ref().is_some_and(|v| {

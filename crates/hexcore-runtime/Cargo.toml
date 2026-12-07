@@ -7,8 +7,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
+hexcore-arena.workspace = true
 hexcore-kernel.workspace = true
 hexcore-ports.workspace = true
+hexcore-sandbox.workspace = true
 
 [lints]
 workspace = true

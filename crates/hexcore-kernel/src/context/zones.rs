@@ -77,6 +77,7 @@ pub enum ContextError {
         usable_budget: u64,
     },
     LedgerAppendFailed,
+    ArenaExhausted,
 }
 
 /// Compact Zone 1 descriptor for deferred MCP servers (zero upfront full tool schemas).

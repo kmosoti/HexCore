@@ -4,13 +4,13 @@ Every diagram in this suite follows the agent-agnostic [human-architecture-diagr
 
 ## 1. Hexagonal Layers and Boundaries
 
-Dependencies point strictly downward from the thin CLI shell through runtime/adapters and ports into the pure `#![no_std]` kernel. Solid green dots mark built and passing subsystems; dashed amber marks planned OS and WASM sandboxes.
+Dependencies point strictly downward from the thin CLI shell through runtime, ports, and outer adapters (`hexcore-arena` and `hexcore-sandbox`) into the pure `#![no_std]` kernel. Solid green dots mark built and passing subsystems; the WASM script bridge remains planned for the next milestone.
 
 ![HexCore Hexagonal Layers and Boundaries](../../assets/diagrams/01-hexagonal-layers.svg)
 
 ## 2. Single-Brain Execution Loop
 
-Every session executes inside `hexcore-runtime` over a single authoritative `SessionLedger`, projecting stratified context and vendor-aware dialects through `ModelStreamPort` and `PolicyGate`, with conserved token custody streamed to FabricO11y.
+Every session executes inside `hexcore-runtime` over a single authoritative `SessionLedger`, projecting `StepArena`-backed stratified context and vendor-aware dialects through `ModelStreamPort`, `PolicyGate`, and Linux `openat2`/`bwrap` confinement, with conserved token custody streamed to FabricO11y.
 
 ![HexCore Single-Brain Execution Loop](../../assets/diagrams/02-single-brain-loop.svg)
 

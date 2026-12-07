@@ -1,0 +1,624 @@
+//! Quota-bounded per-step bump arena implementing `core::alloc::Allocator`.
+//!
+//! Backs `hexcore_kernel::context::project_context_in` so per-turn Zone 2 projections
+//! draw from a pre-allocated cache-line-aligned slab with zero unbounded heap
+//! fragmentation and static borrow-checker enforcement of reset safety (`&mut self`).
+//!
+//! Time complexity: `O(1)` worst-case and amortized per allocation and deallocation;
+//! `O(1)` reset without scrubbing or `O(B_used)` when `scrub_on_reset` is enabled.
+//! Space complexity: `O(Q)` fixed resident slab capped at `quota_bytes`.
+
+use core::alloc::{AllocError, Allocator, Layout};
+use core::cell::Cell;
+use core::ptr::NonNull;
+use std::alloc::{alloc_zeroed, dealloc};
+use std::fmt;
+
+/// Required base alignment (`64 B`, cache-line boundary) for the backing slab.
+pub const SLAB_ALIGNMENT: usize = 64;
+
+/// Statistics returned after resetting a [`StepArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArenaResetStats {
+    pub reclaimed_bytes: usize,
+    pub peak_bytes: usize,
+}
+
+/// Errors emitted when constructing or resetting a [`StepArena`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArenaError {
+    ZeroQuota,
+    BackingAllocationFailed { quota_bytes: usize },
+    LiveAllocationsRemaining(usize),
+}
+
+impl fmt::Display for ArenaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroQuota => f.write_str("step arena quota must be non-zero"),
+            Self::BackingAllocationFailed { quota_bytes } => {
+                write!(f, "failed to allocate {quota_bytes}-byte step arena slab")
+            }
+            Self::LiveAllocationsRemaining(n) => {
+                write!(f, "cannot reset step arena with {n} live allocation(s)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArenaError {}
+
+/// Single-threaded, quota-bounded bump arena implementing [`core::alloc::Allocator`].
+///
+/// Pass `&arena` to `project_context_in` (`&T` implements `Allocator` for every `T: Allocator`).
+/// Dropping the projected `StratifiedContext<&StepArena>` releases the shared borrow so
+/// [`StepArena::reset`] can be invoked cleanly before the next turn.
+pub struct StepArena {
+    base: NonNull<u8>,
+    quota_bytes: usize,
+    cursor: Cell<usize>,
+    peak_bytes: Cell<usize>,
+    live_allocations: Cell<usize>,
+    last_alloc_start: Cell<usize>,
+    last_alloc_end: Cell<usize>,
+    scrub_on_reset: bool,
+}
+
+impl StepArena {
+    /// Allocates a cache-line-aligned backing slab rounded up to a multiple of `64` bytes.
+    #[allow(unsafe_code)]
+    pub fn new(quota_bytes: usize, scrub_on_reset: bool) -> Result<Self, ArenaError> {
+        if quota_bytes == 0 {
+            return Err(ArenaError::ZeroQuota);
+        }
+        let rounded = quota_bytes
+            .checked_next_multiple_of(SLAB_ALIGNMENT)
+            .ok_or(ArenaError::BackingAllocationFailed { quota_bytes })?
+            .max(SLAB_ALIGNMENT);
+        let layout = Layout::from_size_align(rounded, SLAB_ALIGNMENT)
+            .map_err(|_| ArenaError::BackingAllocationFailed { quota_bytes })?;
+        // SAFETY: `layout` has non-zero size `rounded` aligned to power-of-two `64`.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let base = NonNull::new(raw).ok_or(ArenaError::BackingAllocationFailed {
+            quota_bytes: rounded,
+        })?;
+        Ok(Self {
+            base,
+            quota_bytes: rounded,
+            cursor: Cell::new(0),
+            peak_bytes: Cell::new(0),
+            live_allocations: Cell::new(0),
+            last_alloc_start: Cell::new(0),
+            last_alloc_end: Cell::new(0),
+            scrub_on_reset,
+        })
+    }
+
+    /// Configured capacity of the arena in bytes.
+    #[must_use]
+    pub const fn quota_bytes(&self) -> usize {
+        self.quota_bytes
+    }
+
+    /// Current bump cursor offset in bytes.
+    #[must_use]
+    pub fn used_bytes(&self) -> usize {
+        self.cursor.get()
+    }
+
+    /// Peak watermark reached across all turns executed in this arena.
+    #[must_use]
+    pub fn peak_bytes(&self) -> usize {
+        self.peak_bytes.get()
+    }
+
+    /// Number of non-zero-sized allocations not yet deallocated.
+    #[must_use]
+    pub fn live_allocations(&self) -> usize {
+        self.live_allocations.get()
+    }
+
+    /// Resets the bump cursor to zero once all arena-backed containers have been dropped.
+    #[allow(unsafe_code)]
+    pub fn reset(&mut self) -> Result<ArenaResetStats, ArenaError> {
+        let live = self.live_allocations.get();
+        if live != 0 {
+            return Err(ArenaError::LiveAllocationsRemaining(live));
+        }
+        let reclaimed_bytes = self.cursor.get();
+        if self.scrub_on_reset && reclaimed_bytes > 0 {
+            // SAFETY: `&mut self` guarantees exclusive access; `reclaimed_bytes <= self.quota_bytes`.
+            unsafe {
+                core::ptr::write_bytes(self.base.as_ptr(), 0, reclaimed_bytes);
+            }
+        }
+        self.cursor.set(0);
+        self.last_alloc_start.set(0);
+        self.last_alloc_end.set(0);
+        Ok(ArenaResetStats {
+            reclaimed_bytes,
+            peak_bytes: self.peak_bytes.get(),
+        })
+    }
+
+    fn ptr_offset(&self, ptr: NonNull<u8>) -> Option<usize> {
+        let base_addr = self.base.as_ptr() as usize;
+        let ptr_addr = ptr.as_ptr() as usize;
+        let offset = ptr_addr.checked_sub(base_addr)?;
+        (offset <= self.quota_bytes).then_some(offset)
+    }
+
+    fn clear_tail_marker(&self) {
+        self.last_alloc_start.set(0);
+        self.last_alloc_end.set(0);
+    }
+}
+
+impl Drop for StepArena {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(self.quota_bytes, SLAB_ALIGNMENT)
+            .expect("quota_bytes was validated on construction");
+        // SAFETY: `self.base` was allocated with `alloc_zeroed(layout)` and `&mut self` is exclusive.
+        unsafe {
+            dealloc(self.base.as_ptr(), layout);
+        }
+    }
+}
+
+impl fmt::Debug for StepArena {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepArena")
+            .field("quota_bytes", &self.quota_bytes)
+            .field("used_bytes", &self.cursor.get())
+            .field("peak_bytes", &self.peak_bytes.get())
+            .field("live_allocations", &self.live_allocations.get())
+            .finish()
+    }
+}
+
+// SAFETY: `StepArena` uses `Cell<usize>` counters (so it is `!Sync`) and serves every
+// non-zero block inside `[base, base + quota_bytes)` aligned up to `SLAB_ALIGNMENT = 64`.
+// Quota overflow returns `Err(AllocError)` without touching memory out of bounds.
+#[allow(unsafe_code)]
+unsafe impl Allocator for StepArena {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            let dangling = NonNull::new(core::ptr::without_provenance_mut(layout.align()))
+                .ok_or(AllocError)?;
+            return Ok(NonNull::slice_from_raw_parts(dangling, 0));
+        }
+        let align = layout.align();
+        if align > SLAB_ALIGNMENT || !align.is_power_of_two() {
+            return Err(AllocError);
+        }
+        let cur = self.cursor.get();
+        let mask = align - 1;
+        let aligned = cur.checked_add(mask).ok_or(AllocError)? & !mask;
+        let end = aligned.checked_add(layout.size()).ok_or(AllocError)?;
+        if end > self.quota_bytes {
+            return Err(AllocError);
+        }
+        self.cursor.set(end);
+        self.last_alloc_start.set(aligned);
+        self.last_alloc_end.set(end);
+        self.live_allocations
+            .set(self.live_allocations.get().saturating_add(1));
+        if end > self.peak_bytes.get() {
+            self.peak_bytes.set(end);
+        }
+        // SAFETY: `aligned + layout.size() <= self.quota_bytes`, and `self.base` is valid for
+        // `self.quota_bytes` bytes at `SLAB_ALIGNMENT >= align`.
+        let ptr = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(aligned)) };
+        Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() == 0 {
+            return;
+        }
+        let live = self.live_allocations.get();
+        debug_assert!(live > 0, "deallocate called with zero live allocations");
+        self.live_allocations.set(live.saturating_sub(1));
+
+        if let Some(offset) = self.ptr_offset(ptr)
+            && offset == self.last_alloc_start.get()
+            && offset.saturating_add(layout.size()) == self.cursor.get()
+        {
+            self.cursor.set(offset);
+            self.clear_tail_marker();
+        }
+    }
+
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new_layout.size() >= old_layout.size());
+        if old_layout.size() > 0
+            && new_layout.align() <= SLAB_ALIGNMENT
+            && let Some(offset) = self.ptr_offset(ptr)
+            && offset == self.last_alloc_start.get()
+            && self.last_alloc_end.get() == self.cursor.get()
+            && (offset & (new_layout.align() - 1)) == 0
+        {
+            let new_end = offset.checked_add(new_layout.size()).ok_or(AllocError)?;
+            if new_end > self.quota_bytes {
+                return Err(AllocError);
+            }
+            self.cursor.set(new_end);
+            self.last_alloc_end.set(new_end);
+            if new_end > self.peak_bytes.get() {
+                self.peak_bytes.set(new_end);
+            }
+            return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+        }
+
+        let new_ptr = self.allocate(new_layout)?;
+        if old_layout.size() > 0 {
+            // SAFETY: Caller guarantees `ptr` is valid for `old_layout.size()`; `new_ptr` is
+            // freshly allocated with size `new_layout.size() >= old_layout.size()` and disjoint.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    ptr.as_ptr(),
+                    new_ptr.as_ptr().cast::<u8>(),
+                    old_layout.size(),
+                );
+                self.deallocate(ptr, old_layout);
+            }
+        }
+        Ok(new_ptr)
+    }
+
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        debug_assert!(new_layout.size() <= old_layout.size());
+        if new_layout.size() == 0 {
+            if old_layout.size() > 0 {
+                // SAFETY: Caller guarantees `ptr` was allocated with `old_layout`.
+                unsafe {
+                    self.deallocate(ptr, old_layout);
+                }
+            }
+            let dangling = NonNull::new(core::ptr::without_provenance_mut(new_layout.align()))
+                .ok_or(AllocError)?;
+            return Ok(NonNull::slice_from_raw_parts(dangling, 0));
+        }
+        if let Some(offset) = self.ptr_offset(ptr)
+            && offset == self.last_alloc_start.get()
+            && self.last_alloc_end.get() == self.cursor.get()
+            && (offset & (new_layout.align() - 1)) == 0
+        {
+            let new_end = offset.saturating_add(new_layout.size());
+            self.cursor.set(new_end);
+            self.last_alloc_end.set(new_end);
+            return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+        }
+        if new_layout.align() <= old_layout.align() {
+            return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+        }
+        let new_ptr = self.allocate(new_layout)?;
+        // SAFETY: Disjoint valid blocks, `new_layout.size() <= old_layout.size()`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ptr.as_ptr(),
+                new_ptr.as_ptr().cast::<u8>(),
+                new_layout.size(),
+            );
+            self.deallocate(ptr, old_layout);
+        }
+        Ok(new_ptr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+
+    use alloc::alloc::Global;
+    use core::alloc::{AllocError, Allocator, Layout};
+
+    use hexcore_kernel::context::{
+        ContextError, DerivedTurnEntry, ProjectionConfig, RuleOverflowPolicy, SessionPrefix,
+        VolatileTail, encode_zone1_bytes, encode_zone2_bytes, project_context_in,
+    };
+    use hexcore_kernel::lease::{ActiveLeaseProof, LeaseState};
+    use hexcore_kernel::ledger::{
+        RequestId, SessionEvent, SessionEventRecord, SessionLedger, StepId, ToolCallId, TurnId,
+        TurnStatus, WorkItemId, WorkerId,
+    };
+
+    use super::{ArenaError, StepArena};
+
+    fn push_event(
+        ledger: &mut SessionLedger,
+        lease: &ActiveLeaseProof,
+        turn_id: Option<TurnId>,
+        step_id: Option<StepId>,
+        kind: SessionEvent,
+    ) {
+        let seq = ledger.len() as u64;
+        let rec = SessionEventRecord {
+            id: ledger.next_event_id(),
+            parent_id: ledger.active_head,
+            seq,
+            turn_id,
+            step_id,
+            composite_id: None,
+            visibility: kind.expected_visibility(),
+            kind,
+        };
+        ledger.append_with_proof(rec, lease).unwrap();
+    }
+
+    fn sample_ledger() -> (SessionLedger, SessionPrefix, TurnId) {
+        let work_item = WorkItemId(1);
+        let mut lease_state = LeaseState::new(work_item);
+        let guard = lease_state.claim_lease(WorkerId(1), 0).unwrap();
+        let mut ledger = SessionLedger::new(work_item);
+        let t1 = TurnId(1);
+
+        push_event(
+            &mut ledger,
+            guard.proof(),
+            None,
+            None,
+            SessionEvent::SessionHeader {
+                work_item_id: work_item,
+                schema_version: 1,
+            },
+        );
+        push_event(
+            &mut ledger,
+            guard.proof(),
+            Some(t1),
+            None,
+            SessionEvent::UserMessage {
+                content: String::from("Inspect workspace kernel bounds."),
+            },
+        );
+        push_event(
+            &mut ledger,
+            guard.proof(),
+            Some(t1),
+            Some(StepId(1)),
+            SessionEvent::AssistantMessage {
+                visible_text: String::new(),
+                reasoning_content: Some(String::from("Thinking about kernel bounds")),
+                interrupted: false,
+            },
+        );
+        push_event(
+            &mut ledger,
+            guard.proof(),
+            Some(t1),
+            Some(StepId(1)),
+            SessionEvent::ToolCallProposed {
+                tool_call_id: ToolCallId(1),
+                tool_name: String::from("read_file_slice"),
+                concrete_args_json: String::from("{\"rel_path\":\"Cargo.toml\"}"),
+            },
+        );
+        push_event(
+            &mut ledger,
+            guard.proof(),
+            Some(t1),
+            Some(StepId(1)),
+            SessionEvent::ToolCallSettled {
+                tool_call_id: ToolCallId(1),
+                inline_preview: String::from("1: [workspace]"),
+                handle_ref: None,
+                is_error: false,
+            },
+        );
+        push_event(
+            &mut ledger,
+            guard.proof(),
+            Some(t1),
+            None,
+            SessionEvent::TurnSealed { turn_id: t1 },
+        );
+        let t2 = TurnId(2);
+        push_event(
+            &mut ledger,
+            guard.proof(),
+            Some(t2),
+            None,
+            SessionEvent::SubmissionAccepted {
+                request_id: RequestId(2),
+                turn_id: t2,
+            },
+        );
+        push_event(
+            &mut ledger,
+            guard.proof(),
+            Some(t2),
+            None,
+            SessionEvent::UserMessage {
+                content: String::from("Summarize verified bounds."),
+            },
+        );
+        let _ = guard.commit(&mut lease_state);
+        let z1 = SessionPrefix::new(
+            String::from("You are a concise verifier."),
+            String::from("read-only"),
+            &[],
+            RuleOverflowPolicy::Reject,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        (ledger, z1, t2)
+    }
+
+    #[test]
+    fn project_context_in_step_arena_matches_global_allocator_byte_for_byte() {
+        let (ledger, z1, t2) = sample_ledger();
+        let cfg = ProjectionConfig::default();
+
+        let ctx_global = project_context_in(
+            &ledger,
+            &z1,
+            Some(t2),
+            TurnStatus::Active,
+            VolatileTail::default(),
+            &cfg,
+            Global,
+        )
+        .expect("global projection succeeds");
+
+        let mut arena = StepArena::new(64 * 1024, true).expect("arena initializes");
+        {
+            let ctx_arena = project_context_in(
+                &ledger,
+                &z1,
+                Some(t2),
+                TurnStatus::Active,
+                VolatileTail::default(),
+                &cfg,
+                &arena,
+            )
+            .expect("arena projection succeeds");
+
+            assert_eq!(ctx_arena.cache_breakpoint, ctx_global.cache_breakpoint);
+            assert_eq!(ctx_arena.active_open_turn, ctx_global.active_open_turn);
+            assert_eq!(
+                encode_zone1_bytes(&ctx_arena.zone1),
+                encode_zone1_bytes(&ctx_global.zone1)
+            );
+            assert_eq!(
+                encode_zone2_bytes(&ctx_arena.zone2_entries),
+                encode_zone2_bytes(&ctx_global.zone2_entries)
+            );
+            assert!(arena.used_bytes() > 0 || ctx_arena.zone2_entries.is_empty());
+        }
+        let stats = arena.reset().expect("all arena allocations dropped");
+        assert_eq!(arena.used_bytes(), 0);
+        assert_eq!(arena.live_allocations(), 0);
+        assert!(stats.peak_bytes <= arena.quota_bytes());
+    }
+
+    #[test]
+    fn repeated_turn_resets_bound_peak_memory_with_zero_drift() {
+        let (ledger, z1, t2) = sample_ledger();
+        let cfg = ProjectionConfig::default();
+        let mut arena = StepArena::new(64 * 1024, false).unwrap();
+
+        let first_peak = {
+            let ctx = project_context_in(
+                &ledger,
+                &z1,
+                Some(t2),
+                TurnStatus::Active,
+                VolatileTail::default(),
+                &cfg,
+                &arena,
+            )
+            .unwrap();
+            let used = arena.used_bytes();
+            drop(ctx);
+            used
+        };
+        arena.reset().unwrap();
+
+        for _ in 0..100 {
+            let ctx = project_context_in(
+                &ledger,
+                &z1,
+                Some(t2),
+                TurnStatus::Active,
+                VolatileTail::default(),
+                &cfg,
+                &arena,
+            )
+            .unwrap();
+            assert_eq!(arena.used_bytes(), first_peak);
+            drop(ctx);
+            arena.reset().unwrap();
+        }
+        assert_eq!(arena.peak_bytes(), first_peak);
+        assert_eq!(arena.live_allocations(), 0);
+    }
+
+    #[test]
+    fn tight_quota_returns_deterministic_alloc_error_without_panicking() {
+        let (ledger, z1, t2) = sample_ledger();
+        let cfg = ProjectionConfig::default();
+        let mut tiny = StepArena::new(256, false).unwrap();
+        {
+            let layout = Layout::from_size_align(512, 8).unwrap();
+            assert_eq!(tiny.allocate(layout).unwrap_err(), AllocError);
+
+            let mut entries: alloc::vec::Vec<DerivedTurnEntry, &StepArena> =
+                alloc::vec::Vec::new_in(&tiny);
+            assert!(entries.try_reserve(16).is_err());
+
+            let overflow = project_context_in(
+                &ledger,
+                &z1,
+                Some(t2),
+                TurnStatus::Active,
+                VolatileTail::default(),
+                &cfg,
+                &tiny,
+            );
+            assert_eq!(overflow.unwrap_err(), ContextError::ArenaExhausted);
+        }
+        tiny.reset()
+            .expect("failed allocations leave zero live blocks");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn enforces_alignments_zsts_lifo_rewind_and_live_reset_guard() {
+        assert_eq!(StepArena::new(0, false).unwrap_err(), ArenaError::ZeroQuota);
+
+        let mut arena = StepArena::new(256, true).unwrap();
+        for align in [1usize, 2, 4, 8, 16, 32, 64] {
+            let layout = Layout::from_size_align(17, align).unwrap();
+            let block = arena.allocate(layout).expect("aligned alloc fits");
+            assert_eq!((block.as_ptr() as *const u8 as usize) % align, 0);
+            // SAFETY: `block` was just allocated with `layout` in `arena`.
+            unsafe {
+                arena.deallocate(block.cast(), layout);
+            }
+            assert_eq!(arena.used_bytes(), 0);
+        }
+
+        let over_align = Layout::from_size_align(8, 128).unwrap();
+        assert_eq!(arena.allocate(over_align).unwrap_err(), AllocError);
+
+        let zst_layout = Layout::from_size_align(0, 8).unwrap();
+        let zst = arena.allocate(zst_layout).expect("ZST succeeds");
+        assert_eq!(arena.live_allocations(), 0);
+        // SAFETY: `zst` was allocated with `zst_layout`.
+        unsafe {
+            arena.deallocate(zst.cast(), zst_layout);
+        }
+
+        let mut v: alloc::vec::Vec<u64, &StepArena> = alloc::vec::Vec::new_in(&arena);
+        v.push(1);
+        v.push(2);
+        v.push(3);
+        drop(v);
+        arena.reset().unwrap();
+
+        let layout = Layout::from_size_align(32, 8).unwrap();
+        let leaked = arena.allocate(layout).unwrap();
+        assert_eq!(
+            arena.reset().unwrap_err(),
+            ArenaError::LiveAllocationsRemaining(1)
+        );
+        // SAFETY: cleaning up explicit allocation before drop.
+        unsafe {
+            arena.deallocate(leaked.cast(), layout);
+        }
+        arena.reset().unwrap();
+    }
+}

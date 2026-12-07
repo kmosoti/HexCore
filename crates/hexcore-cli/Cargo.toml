@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 hexcore-ports.workspace = true
 hexcore-runtime.workspace = true
+hexcore-sandbox.workspace = true
 llm-fake.workspace = true
 llm-openai-compat.workspace = true
 telemetry-fabrico11y.workspace = true

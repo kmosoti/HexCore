@@ -60,6 +60,17 @@ impl Default for ProjectionConfig {
     }
 }
 
+fn push_zone2<A: Allocator>(
+    entries: &mut Vec<DerivedTurnEntry, A>,
+    entry: DerivedTurnEntry,
+) -> Result<(), ContextError> {
+    entries
+        .try_reserve(1)
+        .map_err(|_| ContextError::ArenaExhausted)?;
+    entries.push(entry);
+    Ok(())
+}
+
 /// Projects `ledger.active_branch()` into a Three-Zone [`StratifiedContext`] inside allocator `A`.
 ///
 /// Time complexity: `O(D + N_e + U_active + G + B)` where `D` is active branch depth,
@@ -111,12 +122,15 @@ pub fn project_context_in<A: Allocator>(
         } = &comp_rec.kind
         {
             anchored_event_seq = comp_rec.seq;
-            zone2_entries.push(DerivedTurnEntry::CompactionSummary {
-                epoch: compaction_epoch,
-                covered_through_event: *covered_through_event,
-                covered_through_seq: covered_seq,
-                summary_utf8: summary_text.clone(),
-            });
+            push_zone2(
+                &mut zone2_entries,
+                DerivedTurnEntry::CompactionSummary {
+                    epoch: compaction_epoch,
+                    covered_through_event: *covered_through_event,
+                    covered_through_seq: covered_seq,
+                    summary_utf8: summary_text.clone(),
+                },
+            )?;
         }
         Some(covered_seq)
     } else {
@@ -140,16 +154,22 @@ pub fn project_context_in<A: Allocator>(
 
         match &rec.kind {
             SessionEvent::UserMessage { content } => {
-                zone2_entries.push(DerivedTurnEntry::UserMessage {
-                    turn_id: rec_turn_id,
-                    text: content.clone(),
-                });
+                push_zone2(
+                    &mut zone2_entries,
+                    DerivedTurnEntry::UserMessage {
+                        turn_id: rec_turn_id,
+                        text: content.clone(),
+                    },
+                )?;
             }
             SessionEvent::SteerInjected { content, .. } => {
-                zone2_entries.push(DerivedTurnEntry::UserMessage {
-                    turn_id: rec_turn_id,
-                    text: content.clone(),
-                });
+                push_zone2(
+                    &mut zone2_entries,
+                    DerivedTurnEntry::UserMessage {
+                        turn_id: rec_turn_id,
+                        text: content.clone(),
+                    },
+                )?;
             }
             SessionEvent::AssistantMessage {
                 visible_text,
@@ -172,14 +192,17 @@ pub fn project_context_in<A: Allocator>(
                     rec_turn_id,
                     step_id,
                 )?;
-                zone2_entries.push(DerivedTurnEntry::AssistantStep {
-                    turn_id: rec_turn_id,
-                    step_id,
-                    reasoning,
-                    visible_text: visible_text.clone(),
-                    tool_call_ids: Vec::new(),
-                    tool_calls: Vec::new(),
-                });
+                push_zone2(
+                    &mut zone2_entries,
+                    DerivedTurnEntry::AssistantStep {
+                        turn_id: rec_turn_id,
+                        step_id,
+                        reasoning,
+                        visible_text: visible_text.clone(),
+                        tool_call_ids: Vec::new(),
+                        tool_calls: Vec::new(),
+                    },
+                )?;
             }
             SessionEvent::ToolCallProposed {
                 tool_call_id,
@@ -251,15 +274,18 @@ pub fn project_context_in<A: Allocator>(
                         }
                     }
                 };
-                zone2_entries.push(DerivedTurnEntry::ToolResult {
-                    turn_id: rec_turn_id,
-                    call_id: *tool_call_id,
-                    tool_name: proposed_names
-                        .get(tool_call_id)
-                        .cloned()
-                        .unwrap_or_default(),
-                    view,
-                });
+                push_zone2(
+                    &mut zone2_entries,
+                    DerivedTurnEntry::ToolResult {
+                        turn_id: rec_turn_id,
+                        call_id: *tool_call_id,
+                        tool_name: proposed_names
+                            .get(tool_call_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                        view,
+                    },
+                )?;
             }
             _ => {}
         }

@@ -80,11 +80,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexcore-arena"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+]
+
+[[package]]
 name = "hexcore-cli"
 version = "0.1.0"
 dependencies = [
  "hexcore-ports",
  "hexcore-runtime",
+ "hexcore-sandbox",
  "libc",
  "llm-fake",
  "llm-openai-compat",
@@ -104,6 +112,16 @@ dependencies = [
 
 [[package]]
 name = "hexcore-runtime"
+version = "0.1.0"
+dependencies = [
+ "hexcore-arena",
+ "hexcore-kernel",
+ "hexcore-ports",
+ "hexcore-sandbox",
+]
+
+[[package]]
+name = "hexcore-sandbox"
 version = "0.1.0"
 dependencies = [
  "hexcore-kernel",
