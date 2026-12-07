@@ -596,6 +596,7 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
                                 tool_calls: 0,
                                 tokens: TokenBreakdown::default(),
                                 verified_citations: 0,
+                                ungrounded_citations: 0,
                                 invalid_citations: 0,
                                 model_inefficiencies: Vec::new(),
                                 harness_inefficiencies: Vec::new(),

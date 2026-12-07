@@ -7,15 +7,18 @@ license.workspace = true
 publish = false
 
 [dependencies]
+hexcore-arena.workspace = true
 hexcore-kernel.workspace = true
 hexcore-ports.workspace = true
 hexcore-runtime.workspace = true
 llm-fake.workspace = true
 llm-openai-compat.workspace = true
 telemetry-fabrico11y.workspace = true
-hexcore-verification = { path = "../adapters/verification" }
+hexcore-verification.workspace = true
 hexcore-sandbox.workspace = true
 hexcore-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

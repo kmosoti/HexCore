@@ -9,6 +9,8 @@
 //! - `cargo xtask preflight-tag <tag>`: Validate SemVer release tag channel (`alpha`/`beta`/`rc`/`stable`) and version parity.
 //! - `cargo xtask package <tag> [--out <dir>]`: Build stripped release binary, scan for host-path leaks, emit `SHA256SUMS` and `RELEASE-MANIFEST.json`.
 //! - `cargo xtask bench [iters]`: Run release-profile offline 7-scenario state-machine profiler & benchmark (`$0` spend).
+//! - `cargo xtask prove [--skip-kani]`: Run `proptest` suites and `Kani` bounded model-checking proofs.
+//! - `cargo xtask profile [--iters <n>] [--out <dir>] [--cpu]`: Run profiling benchmarks, DHAT heap audit, and optional `perf` sampling.
 //! - `cargo xtask eval <suite|soak|verify-cohort>`: Run evaluation suites, 50-task A/B soak harness, and verification cohort sweeps.
 //!
 //! Time complexity: O(F + B + C_ws), where F is repository files scanned,
@@ -17,6 +19,8 @@
 
 mod arch;
 mod eval;
+mod profile;
+mod prove;
 mod release;
 
 use std::env;
@@ -26,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     Passed,
     Failed,
     NotRun,
@@ -36,7 +40,7 @@ enum Status {
 }
 
 impl Status {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Passed => "passed",
             Self::Failed => "failed",
@@ -47,10 +51,10 @@ impl Status {
     }
 }
 
-struct CheckResult {
-    name: &'static str,
-    status: Status,
-    scope: String,
+pub(crate) struct CheckResult {
+    pub(crate) name: &'static str,
+    pub(crate) status: Status,
+    pub(crate) scope: String,
 }
 
 const REQUIRED_DOCS: &[&str] = &[
@@ -64,6 +68,7 @@ const REQUIRED_DOCS: &[&str] = &[
     ".agents/skills/boundary-review/SKILL.md",
     "assets/logo/README.md",
     "docs/philosophy.md",
+    "docs/emergence/README.md",
     "docs/research/00-rust-native-agentic-harness-synthesis.md",
     "docs/architecture/01-sans-io-hexagonal-architecture.md",
     "docs/architecture/02-delivery-sequence.md",
@@ -80,10 +85,12 @@ fn main() -> ExitCode {
         Some("preflight-tag") => run_preflight_tag_cmd(&mut args),
         Some("package") => run_package_cmd(&mut args),
         Some("bench") => run_bench_cmd(&mut args),
+        Some("prove") => run_prove_cmd(&mut args),
+        Some("profile") => run_profile_cmd(&mut args),
         Some("eval") => run_eval_cmd(&mut args),
         other => {
             eprintln!(
-                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, bench, eval, preflight-tag, package"
+                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, prove, profile, bench, eval, preflight-tag, package"
             );
             return ExitCode::FAILURE;
         }
@@ -143,6 +150,16 @@ fn run_package_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String
 fn run_eval_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     let root = repo_root()?;
     eval::run_eval_cmd(&root, args)
+}
+
+fn run_prove_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let root = repo_root()?;
+    prove::run_prove(&root, args)
+}
+
+fn run_profile_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let root = repo_root()?;
+    profile::run_profile(&root, args)
 }
 
 fn run_bench_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
@@ -454,7 +471,7 @@ fn run_rustdoc_check(root: &Path, locked: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run_cargo(root: &Path, args: &[&str]) -> Result<(), String> {
+pub(crate) fn run_cargo(root: &Path, args: &[&str]) -> Result<(), String> {
     let status = Command::new("cargo")
         .current_dir(root)
         .args(args)
@@ -466,7 +483,7 @@ fn run_cargo(root: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn tool_available(name: &str) -> bool {
+pub(crate) fn tool_available(name: &str) -> bool {
     Command::new(name)
         .arg("--version")
         .stdin(Stdio::null())
@@ -577,7 +594,7 @@ fn check_pr_complexity(pr_body: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn report_results(title: &str, results: &[CheckResult]) -> Result<(), String> {
+pub(crate) fn report_results(title: &str, results: &[CheckResult]) -> Result<(), String> {
     write_step_summary(title, results)?;
     for r in results {
         println!("[{}] {}: {}", r.status.as_str(), r.name, r.scope);

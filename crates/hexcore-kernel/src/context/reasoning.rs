@@ -6,7 +6,6 @@
 //! Time complexity: `O(U_active)` for active-turn verbatim passback; `O(1)` for sealed folds.
 //! Space complexity: `O(U_active)` in projected view; original deltas remain untouched in `SessionLedger`.
 
-use alloc::format;
 use alloc::string::{String, ToString};
 
 use crate::context::zones::ContextError;
@@ -81,7 +80,11 @@ pub fn project_reasoning(
     let portable_text = if block.text.is_empty() || block.text.starts_with("<thinking>") {
         block.text.clone()
     } else {
-        format!("<thinking>\n{}\n</thinking>", block.text)
+        let mut s = String::with_capacity(23 + block.text.len());
+        s.push_str("<thinking>\n");
+        s.push_str(&block.text);
+        s.push_str("\n</thinking>");
+        s
     };
 
     Ok(ProjectedReasoning::Verbatim {
@@ -122,4 +125,57 @@ pub fn normalize_inline_think_tags(
         redacted: false,
     };
     (Some(thinking), visible)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_domain() -> SignatureDomain {
+        match kani::any::<u8>() % 3 {
+            0 => SignatureDomain::None,
+            1 => SignatureDomain::AnthropicSigned,
+            _ => SignatureDomain::GeminiThought,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_sealed_fold_and_cross_domain_signature_hygiene() {
+        let target = any_domain();
+        let turn_is_open: bool = kani::any();
+        let fold_sealed: bool = kani::any();
+        let require_intra: bool = kani::any();
+
+        let res = project_reasoning(
+            None,
+            turn_is_open,
+            fold_sealed,
+            target,
+            require_intra,
+            TurnId(1),
+            StepId(1),
+        );
+        if !turn_is_open && fold_sealed {
+            assert!(matches!(
+                res,
+                Ok(ProjectedReasoning::Folded {
+                    folded_char_count: 0
+                })
+            ));
+        } else if require_intra {
+            assert!(matches!(
+                res,
+                Err(ContextError::MissingIntraTurnReasoning { .. })
+            ));
+        } else {
+            assert!(matches!(
+                res,
+                Ok(ProjectedReasoning::Verbatim {
+                    opaque_signature: None,
+                    ..
+                })
+            ));
+        }
+    }
 }

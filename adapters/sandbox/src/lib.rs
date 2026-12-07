@@ -738,8 +738,45 @@ mod imp {
             "--chdir",
             "/workspace",
         ]);
+        for raw_mask in &cmd_spec.masked_rel_paths {
+            let clean = raw_mask
+                .trim()
+                .trim_start_matches("./")
+                .trim_end_matches('/');
+            if clean.is_empty() || clean == "." {
+                continue;
+            }
+            if clean.starts_with('/')
+                || clean.starts_with('\\')
+                || clean.contains('\0')
+                || Path::new(clean).components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(SandboxError::PolicyViolation(format!(
+                    "unsafe masked relative path `{raw_mask}`"
+                )));
+            }
+            let target = canon_ws.join(clean);
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                let mount_dst = format!("/workspace/{clean}");
+                if meta.is_dir() {
+                    cmd.args(["--tmpfs", &mount_dst]);
+                } else {
+                    cmd.args(["--ro-bind", "/dev/null", &mount_dst]);
+                }
+            }
+        }
         if Path::new("/etc/ld.so.cache").is_file() {
             cmd.args(["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"]);
+        }
+        if Path::new("/etc/alternatives").is_dir() {
+            cmd.args(["--ro-bind", "/etc/alternatives", "/etc/alternatives"]);
         }
         attach_bwrap_seccomp_fd(&mut cmd, &seccomp_rx);
         cmd.arg("--").arg(&cmd_spec.program).args(&cmd_spec.args);
@@ -1175,6 +1212,7 @@ mod tests {
                     args: vec![],
                     workspace_root: dir.path.to_string_lossy().into_owned(),
                     is_mcp_server: false,
+                    masked_rel_paths: Vec::new(),
                 },
                 lease_guard.proof(),
                 proof_env,
@@ -1204,6 +1242,7 @@ mod tests {
                 ],
                 workspace_root: dir.path.to_string_lossy().into_owned(),
                 is_mcp_server: false,
+                masked_rel_paths: Vec::new(),
             },
             lease_guard.proof(),
             proof_cap,
@@ -1216,6 +1255,34 @@ mod tests {
                 ..
             })
         ));
+
+        fs::create_dir_all(dir.path.join("secrets")).expect("mkdir secrets");
+        fs::write(dir.path.join("secrets/api_token.txt"), "top-secret-token\n")
+            .expect("write secret");
+        let proof_mask = match gate.evaluate(ResolvedArgs {
+            tool_name: String::from("spawn"),
+            call_id: String::from("c3"),
+            canonical_json: String::from("{\"cmd\":\"cat\"}"),
+        }) {
+            GateDecision::Cleared { proof, .. } => proof,
+            other => panic!("unexpected gate decision: {other:?}"),
+        };
+        let masked_out = sbx
+            .spawn_confined(
+                ConfinedCommand {
+                    program: String::from("/usr/bin/cat"),
+                    args: vec![String::from("/workspace/secrets/api_token.txt")],
+                    workspace_root: dir.path.to_string_lossy().into_owned(),
+                    is_mcp_server: false,
+                    masked_rel_paths: vec![String::from("secrets")],
+                },
+                lease_guard.proof(),
+                proof_mask,
+                &confined_proof,
+            )
+            .expect("bwrap masked spawn runs");
+        assert_ne!(masked_out.exit_code, 0);
+        assert!(!masked_out.stdout_preview.contains("top-secret-token"));
 
         let _ = lease_guard.commit(&mut lease_state);
     }

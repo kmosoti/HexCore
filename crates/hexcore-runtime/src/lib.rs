@@ -9,6 +9,7 @@ pub mod config;
 pub mod credentials;
 pub mod hierarchy;
 pub mod pricing;
+pub mod probes;
 pub mod session;
 pub mod workspace_tools;
 
@@ -24,11 +25,12 @@ pub use hierarchy::{
     verify_milestone_tool_spec, write_handoff_atomic,
 };
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
+pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use session::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, SessionConfig, SessionDriver, SessionOutcome,
     ToolExecTrace, TurnTrace,
 };
 pub use workspace_tools::{
     ArenaSpillBridge, build_workspace_policy_gate, canonicalize_repos, is_safe_rel_path,
-    resolve_confined_path, verify_citations, workspace_tool_specs,
+    resolve_confined_path, verify_citations, verify_grounded_citations, workspace_tool_specs,
 };

@@ -9,6 +9,7 @@ HexCore is a Rust `1.100.1` Sans-I/O, hexagonal agentic runtime workspace. Keep 
 - Milestone DAG (`M0: Initiate`): [docs/architecture/02-delivery-sequence.md](docs/architecture/02-delivery-sequence.md)
 - Branching and contribution rules: [CONTRIBUTING.md](CONTRIBUTING.md)
 - On-demand agent-agnostic skills: [.agents/README.md](.agents/README.md)
+- Emergence observation log: [docs/emergence/README.md](docs/emergence/README.md)
 
 ## Non-Negotiable Repository Invariants
 

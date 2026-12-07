@@ -1,0 +1,656 @@
+//! Emergence-amplifying confined verification and profiling probes (`verify_probe`, `profile_probe`).
+//!
+//! `verify_probe` stages optional in-memory `patch_validate` hunks inside an ephemeral
+//! `DropGuard`-cleaned copy so compiler/test/Kani checks never mutate the caller's repository.
+//!
+//! Time complexity: `O(B_staged + B_hunks)` staging + bounded subprocess execution.
+//! Space complexity: `O(B_staged + Q_spill)` capped at `32 MiB` staging bytes.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::mem::DropGuard;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use hexcore_arena::{SessionSpillStore, StepArena};
+use hexcore_kernel::json::Json;
+use hexcore_kernel::lease::ActiveLeaseProof;
+use hexcore_ports::containment::{
+    ConfinedCommand, OsSandboxPort, RuntimeGatedProof, attest_sandbox_confined,
+};
+use hexcore_ports::model::ToolSpec;
+use hexcore_sandbox::LinuxConfinedFs;
+use hexcore_workspace::WorkspaceTools;
+use hexcore_workspace::exec::{self, MAX_INLINE_SUMMARY_BYTES};
+use hexcore_workspace::patch::{self, PatchHunk};
+use serde::Serialize;
+
+use crate::hierarchy::ContextHierarchy;
+use crate::workspace_tools::{ArenaSpillBridge, is_safe_rel_path, json_error, resolve_repo_entry};
+
+const MAX_STAGED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STAGED_FILES: usize = 2_048;
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Tool declaration for read-only ephemeral compiler/test/Kani verification (`verify_probe`).
+#[must_use]
+pub fn verify_probe_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: String::from("verify_probe"),
+        description: String::from(
+            "Validates optional in-memory `hunks_by_file` inside an ephemeral sandboxed copy (zero repo mutation) and runs `compile`, `test`, or `kani` checks (`repo` optional if single repo).",
+        ),
+        parameters_json: String::from(
+            "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"compile\",\"test\",\"kani\"]},\"target\":{\"type\":\"string\"},\"hunks_by_file\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"rel_path\":{\"type\":\"string\"},\"allow_create\":{\"type\":\"boolean\"},\"hunks\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"replace\":{\"type\":\"string\"}},\"required\":[\"search\",\"replace\"]}}},\"required\":[\"rel_path\",\"hunks\"]}}},\"required\":[\"mode\"]}",
+        ),
+    }
+}
+
+/// Tool declaration for bounded sandboxed timing runs (`profile_probe`, `--allow-write` posture).
+#[must_use]
+pub fn profile_probe_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: String::from("profile_probe"),
+        description: String::from(
+            "Executes a binary 1..=7 times inside OS kernel confinement (`bwrap` + Landlock + seccomp), reporting min/median/max wall-clock microseconds and spilling full output.",
+        ),
+        parameters_json: String::from(
+            "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"program\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"runs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":7}},\"required\":[\"program\"]}",
+        ),
+    }
+}
+
+#[derive(Serialize)]
+struct VerifyProbeReport {
+    ok: bool,
+    repo: String,
+    mode: String,
+    program: String,
+    args: Vec<String>,
+    exit_code: i32,
+    staged_ephemerally: bool,
+    staged_file_count: usize,
+    spilled_handle: Option<u64>,
+    truncated: bool,
+    diagnostics_preview: String,
+}
+
+#[derive(Serialize)]
+struct ProfileProbeReport {
+    ok: bool,
+    repo: String,
+    program: String,
+    runs: usize,
+    min_us: u128,
+    median_us: u128,
+    max_us: u128,
+    last_exit_code: i32,
+    total_bytes: usize,
+    spilled_handle: Option<u64>,
+    truncated: bool,
+    output_preview: String,
+}
+
+struct FilePatchSpec {
+    rel_path: String,
+    allow_create: bool,
+    hunks: Vec<PatchHunk>,
+}
+
+/// Executes `verify_probe` in an ephemeral staged workspace or read-only repo mount.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_verify_probe<S: OsSandboxPort>(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    hierarchy: Option<&ContextHierarchy>,
+    step_arena: &StepArena,
+    spill: &mut SessionSpillStore,
+    sandbox: &mut S,
+    lease_proof: &ActiveLeaseProof,
+    gate_proof: RuntimeGatedProof,
+) -> (String, bool, bool) {
+    let Ok(parsed) = Json::parse(args_json) else {
+        return (json_error("invalid arguments JSON"), false, true);
+    };
+    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let Some(mode) = parsed.field("mode").and_then(Json::as_str) else {
+        return (
+            json_error("missing `mode` (`compile`, `test`, or `kani`)"),
+            false,
+            true,
+        );
+    };
+    if !matches!(mode, "compile" | "test" | "kani") {
+        return (
+            json_error("`mode` must be `compile`, `test`, or `kani`"),
+            false,
+            true,
+        );
+    }
+    let target = parsed
+        .field("target")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(t) = target
+        && !is_safe_rel_path(t)
+    {
+        return (json_error("unsafe relative path in `target`"), false, true);
+    }
+
+    let file_specs = match parse_hunks_by_file(&parsed) {
+        Ok(specs) => specs,
+        Err(err) => return err,
+    };
+
+    let masked_rel_paths: &[String] = hierarchy
+        .map(|h| h.out_of_scope_prefixes.as_slice())
+        .unwrap_or(&[]);
+
+    // Validate every candidate hunk in `StepArena` before touching any temp directory.
+    let tools = match LinuxConfinedFs::new(root) {
+        Ok(fs_port) => WorkspaceTools::new(fs_port),
+        Err(e) => {
+            return (
+                json_error(&format!("confined fs init failed: {e:?}")),
+                false,
+                false,
+            );
+        }
+    };
+    let mut staged_candidates: Vec<(String, Vec<u8>)> = Vec::with_capacity(file_specs.len());
+    for spec in &file_specs {
+        match patch::validate(
+            &tools,
+            &spec.rel_path,
+            &spec.hunks,
+            spec.allow_create,
+            step_arena,
+        ) {
+            Ok(v) => staged_candidates.push((spec.rel_path.clone(), v.candidate_bytes.to_vec())),
+            Err(e) => return (json_error(&e.to_string()), false, false),
+        }
+    }
+
+    let _stage_guard: Option<DropGuard<PathBuf, fn(PathBuf)>> = None;
+    let (exec_root, staged_ephemerally, staged_file_count, guard_holder) =
+        if staged_candidates.is_empty() {
+            (root.clone(), false, 0usize, None)
+        } else {
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stage_dir = std::env::temp_dir()
+                .join(format!("hexcore-verify-probe-{}-{seq}", std::process::id()));
+            if stage_dir.exists() {
+                let _ = fs::remove_dir_all(&stage_dir);
+            }
+            if let Err(e) = fs::create_dir_all(&stage_dir) {
+                return (
+                    json_error(&format!("failed to create staging dir: {e}")),
+                    false,
+                    false,
+                );
+            }
+            let guard = DropGuard::new(stage_dir.clone(), cleanup_dir as fn(PathBuf));
+            let file_count = match copy_repo_subset(root, &stage_dir, masked_rel_paths) {
+                Ok(n) => n,
+                Err(e) => return (json_error(&e), false, false),
+            };
+            for (rel, bytes) in &staged_candidates {
+                let dst = stage_dir.join(rel);
+                if let Some(parent) = dst.parent()
+                    && let Err(e) = fs::create_dir_all(parent)
+                {
+                    return (
+                        json_error(&format!("failed to create parent dir for `{rel}`: {e}")),
+                        false,
+                        false,
+                    );
+                }
+                if let Err(e) = fs::write(&dst, bytes) {
+                    return (
+                        json_error(&format!("failed to write staged `{rel}`: {e}")),
+                        false,
+                        false,
+                    );
+                }
+            }
+            (stage_dir, true, file_count, Some(guard))
+        };
+    let _keep_stage_alive = guard_holder;
+
+    let (program, cmd_args) = match select_checker_command(&exec_root, mode, target) {
+        Ok(pair) => pair,
+        Err(e) => return (json_error(&e), false, false),
+    };
+
+    let att = match sandbox.verify_confinement() {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                json_error(&format!("sandbox verify failed: {e:?}")),
+                false,
+                false,
+            );
+        }
+    };
+    let confined_proof = match attest_sandbox_confined(&att) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                json_error(&format!("sandbox attestation failed: {e:?}")),
+                false,
+                false,
+            );
+        }
+    };
+
+    let cmd = ConfinedCommand {
+        program: program.clone(),
+        args: cmd_args.clone(),
+        workspace_root: exec_root.to_string_lossy().into_owned(),
+        is_mcp_server: false,
+        masked_rel_paths: if staged_ephemerally {
+            Vec::new()
+        } else {
+            masked_rel_paths.to_vec()
+        },
+    };
+    let mut bridge = ArenaSpillBridge(spill);
+    match exec::command(
+        sandbox,
+        &mut bridge,
+        cmd,
+        false,
+        lease_proof,
+        gate_proof,
+        &confined_proof,
+    ) {
+        Ok(outcome) => {
+            let preview = clamp_preview(&outcome.summary, MAX_INLINE_SUMMARY_BYTES);
+            let report = VerifyProbeReport {
+                ok: outcome.exit_code == 0,
+                repo: alias.to_owned(),
+                mode: mode.to_owned(),
+                program,
+                args: cmd_args,
+                exit_code: outcome.exit_code,
+                staged_ephemerally,
+                staged_file_count,
+                spilled_handle: outcome.spilled_handle.map(|h| h.0),
+                truncated: outcome.truncated,
+                diagnostics_preview: preview,
+            };
+            match serde_json::to_string(&report) {
+                Ok(json) => (json, outcome.exit_code == 0, false),
+                Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
+            }
+        }
+        Err(err) => (json_error(&err.to_string()), false, false),
+    }
+}
+
+/// Executes `profile_probe` (`1..=7` iterations) inside `OsSandboxPort`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_profile_probe<S, G>(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    masked_rel_paths: &[String],
+    spill: &mut SessionSpillStore,
+    sandbox: &mut S,
+    lease_proof: &ActiveLeaseProof,
+    gate_proof: RuntimeGatedProof,
+    mut mint_extra_gate: G,
+) -> (String, bool, bool)
+where
+    S: OsSandboxPort,
+    G: FnMut() -> Result<RuntimeGatedProof, String>,
+{
+    let Ok(parsed) = Json::parse(args_json) else {
+        return (json_error("invalid arguments JSON"), false, true);
+    };
+    let (alias, root) = match resolve_repo_entry(&parsed, repos) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let Some(program) = parsed.field("program").and_then(Json::as_str) else {
+        return (json_error("missing `program`"), false, true);
+    };
+    if program.trim().is_empty() {
+        return (json_error("`program` must be non-empty"), false, true);
+    }
+    let cmd_args = parsed
+        .field("args")
+        .map(Json::as_str_array)
+        .unwrap_or_default();
+    let runs = parsed
+        .field("runs")
+        .and_then(Json::as_u64_lenient)
+        .unwrap_or(3)
+        .clamp(1, 7) as usize;
+
+    let att = match sandbox.verify_confinement() {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                json_error(&format!("sandbox verify failed: {e:?}")),
+                false,
+                false,
+            );
+        }
+    };
+    let confined_proof = match attest_sandbox_confined(&att) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                json_error(&format!("sandbox attestation failed: {e:?}")),
+                false,
+                false,
+            );
+        }
+    };
+
+    let mut timings_us = Vec::with_capacity(runs);
+    let mut gate_opt = Some(gate_proof);
+    let mut last_outcome = None;
+
+    for idx in 0..runs {
+        let iter_proof = if idx == 0 {
+            match gate_opt.take() {
+                Some(p) => p,
+                None => {
+                    return (
+                        json_error("missing initial RuntimeGatedProof"),
+                        false,
+                        false,
+                    );
+                }
+            }
+        } else {
+            match mint_extra_gate() {
+                Ok(p) => p,
+                Err(e) => return (json_error(&e), false, false),
+            }
+        };
+        let cmd = ConfinedCommand {
+            program: program.to_owned(),
+            args: cmd_args.clone(),
+            workspace_root: root.to_string_lossy().into_owned(),
+            is_mcp_server: false,
+            masked_rel_paths: masked_rel_paths.to_vec(),
+        };
+        let mut bridge = ArenaSpillBridge(spill);
+        let t0 = Instant::now();
+        let res = exec::command(
+            sandbox,
+            &mut bridge,
+            cmd,
+            false,
+            lease_proof,
+            iter_proof,
+            &confined_proof,
+        );
+        let elapsed_us = t0.elapsed().as_micros();
+        match res {
+            Ok(o) => {
+                timings_us.push(elapsed_us);
+                last_outcome = Some((
+                    o.exit_code,
+                    o.total_bytes,
+                    o.truncated,
+                    o.spilled_handle.map(|h| h.0),
+                    o.summary,
+                ));
+            }
+            Err(err) => return (json_error(&err.to_string()), false, false),
+        }
+    }
+
+    let Some((exit_code, total_bytes, truncated, spilled_handle, summary)) = last_outcome else {
+        return (json_error("profile_probe executed zero runs"), false, false);
+    };
+    timings_us.sort_unstable();
+    let min_us = timings_us[0];
+    let median_us = timings_us[timings_us.len() / 2];
+    let max_us = *timings_us.last().unwrap_or(&min_us);
+
+    let report = ProfileProbeReport {
+        ok: exit_code == 0,
+        repo: alias.to_owned(),
+        program: program.to_owned(),
+        runs: timings_us.len(),
+        min_us,
+        median_us,
+        max_us,
+        last_exit_code: exit_code,
+        total_bytes,
+        spilled_handle,
+        truncated,
+        output_preview: clamp_preview(&summary, MAX_INLINE_SUMMARY_BYTES),
+    };
+    match serde_json::to_string(&report) {
+        Ok(json) => (json, exit_code == 0, false),
+        Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
+    }
+}
+
+fn cleanup_dir(path: PathBuf) {
+    let _ = fs::remove_dir_all(path);
+}
+
+fn clamp_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let cut = text.floor_char_boundary(max_bytes);
+    format!("{}...[truncated]", &text[..cut])
+}
+
+fn parse_hunks_by_file(parsed: &Json) -> Result<Vec<FilePatchSpec>, (String, bool, bool)> {
+    let Some(arr_val) = parsed.field("hunks_by_file") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = arr_val.as_array() else {
+        return Err((json_error("`hunks_by_file` must be an array"), false, true));
+    };
+    let mut specs = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(rel_path) = item.field("rel_path").and_then(Json::as_str) else {
+            return Err((
+                json_error("each `hunks_by_file` item requires `rel_path`"),
+                false,
+                true,
+            ));
+        };
+        if !is_safe_rel_path(rel_path) {
+            return Err((
+                json_error(&format!(
+                    "unsafe relative path `{rel_path}` in `hunks_by_file`"
+                )),
+                false,
+                true,
+            ));
+        }
+        let allow_create = item
+            .field("allow_create")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let Some(raw_hunks) = item.field("hunks").and_then(Json::as_array) else {
+            return Err((
+                json_error("each `hunks_by_file` item requires `hunks` array"),
+                false,
+                true,
+            ));
+        };
+        let mut hunks = Vec::with_capacity(raw_hunks.len());
+        for h in raw_hunks {
+            let Some(search) = h.field("search").and_then(Json::as_str) else {
+                return Err((json_error("hunk missing `search`"), false, true));
+            };
+            let Some(replace) = h.field("replace").and_then(Json::as_str) else {
+                return Err((json_error("hunk missing `replace`"), false, true));
+            };
+            hunks.push(PatchHunk {
+                search: search.to_owned(),
+                replace: replace.to_owned(),
+            });
+        }
+        specs.push(FilePatchSpec {
+            rel_path: rel_path.to_owned(),
+            allow_create,
+            hunks,
+        });
+    }
+    Ok(specs)
+}
+
+fn copy_repo_subset(
+    src_root: &Path,
+    dst_root: &Path,
+    masked_rel_paths: &[String],
+) -> Result<usize, String> {
+    let mut copied_files = 0usize;
+    let mut copied_bytes = 0usize;
+    let mut stack = vec![PathBuf::new()];
+
+    while let Some(rel_dir) = stack.pop() {
+        let src_dir = src_root.join(&rel_dir);
+        let dst_dir = dst_root.join(&rel_dir);
+        fs::create_dir_all(&dst_dir)
+            .map_err(|e| format!("failed to create {}: {e}", dst_dir.display()))?;
+        let entries = fs::read_dir(&src_dir)
+            .map_err(|e| format!("failed to read {}: {e}", src_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                ".git" | ".jj" | "target" | "node_modules"
+            ) {
+                continue;
+            }
+            let child_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            let child_rel_str = child_rel.to_string_lossy();
+            if masked_rel_paths.iter().any(|prefix| {
+                let p = prefix.trim().trim_start_matches("./").trim_end_matches('/');
+                !p.is_empty() && (child_rel_str == p || child_rel_str.starts_with(&format!("{p}/")))
+            }) {
+                continue;
+            }
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(child_rel);
+            } else if ft.is_file() {
+                copied_files += 1;
+                if copied_files > MAX_STAGED_FILES {
+                    return Err(format!(
+                        "repository exceeds staging cap ({MAX_STAGED_FILES} files); narrow scope"
+                    ));
+                }
+                let meta = entry.metadata().map_err(|e| e.to_string())?;
+                copied_bytes = copied_bytes.saturating_add(meta.len() as usize);
+                if copied_bytes > MAX_STAGED_BYTES {
+                    return Err(format!(
+                        "repository exceeds {MAX_STAGED_BYTES}-byte staging cap"
+                    ));
+                }
+                fs::copy(entry.path(), dst_root.join(&child_rel))
+                    .map_err(|e| format!("failed to copy `{child_rel_str}`: {e}"))?;
+            }
+        }
+    }
+    Ok(copied_files)
+}
+
+fn select_checker_command(
+    workspace_root: &Path,
+    mode: &str,
+    target: Option<&str>,
+) -> Result<(String, Vec<String>), String> {
+    if let Some(t) = target {
+        if t.ends_with(".c") {
+            return match mode {
+                "compile" => Ok((
+                    String::from("/usr/bin/cc"),
+                    vec![
+                        String::from("-std=c11"),
+                        String::from("-Wall"),
+                        String::from("-Wextra"),
+                        String::from("-Werror"),
+                        String::from("-fsyntax-only"),
+                        String::from("-Iinclude"),
+                        t.to_owned(),
+                    ],
+                )),
+                "test" => Ok((
+                    String::from("/usr/bin/sh"),
+                    vec![
+                        String::from("-c"),
+                        format!(
+                            "/usr/bin/cc -std=c11 -Wall -Wextra -Werror -Iinclude {t} -o /tmp/probe_bin && /tmp/probe_bin"
+                        ),
+                    ],
+                )),
+                _ => Err(String::from(
+                    "`kani` mode is supported only for Rust crates",
+                )),
+            };
+        }
+        if t.ends_with(".py") {
+            return match mode {
+                "compile" => Ok((
+                    String::from("/usr/bin/python3"),
+                    vec![String::from("-m"), String::from("py_compile"), t.to_owned()],
+                )),
+                "test" => Ok((String::from("/usr/bin/python3"), vec![t.to_owned()])),
+                _ => Err(String::from(
+                    "`kani` mode is supported only for Rust crates",
+                )),
+            };
+        }
+    }
+
+    if workspace_root.join("Cargo.toml").is_file() {
+        return match mode {
+            "compile" => Ok((
+                String::from("cargo"),
+                vec![
+                    String::from("check"),
+                    String::from("--offline"),
+                    String::from("--message-format=short"),
+                    String::from("--target-dir"),
+                    String::from("/tmp/probe-target"),
+                ],
+            )),
+            "test" => {
+                let mut args = vec![
+                    String::from("test"),
+                    String::from("--offline"),
+                    String::from("--target-dir"),
+                    String::from("/tmp/probe-target"),
+                ];
+                if let Some(t) = target {
+                    args.push(t.to_owned());
+                }
+                Ok((String::from("cargo"), args))
+            }
+            "kani" => Ok((String::from("cargo"), vec![String::from("kani")])),
+            _ => Err(format!("unsupported mode `{mode}`")),
+        };
+    }
+
+    Err(String::from(
+        "no supported checker target found (pass `target` ending in `.c`/`.py`, or target a Cargo workspace)",
+    ))
+}

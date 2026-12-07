@@ -376,6 +376,7 @@ mod tests {
                 args: vec![String::from("test")],
                 workspace_root: String::from("."),
                 is_mcp_server: false,
+                masked_rel_paths: Vec::new(),
             },
             false,
             lease_guard.proof(),

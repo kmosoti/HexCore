@@ -175,6 +175,158 @@ pub struct OutlineItem {
     pub end_line: usize,
 }
 
+/// Extracted declaration body plus preceding doc/attribute lines returned by [`read_symbol`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolSliceResult {
+    pub path: String,
+    pub name: String,
+    pub kind: OutlineKind,
+    pub decl_start_line: usize,
+    pub decl_end_line: usize,
+    pub window: SliceWindow,
+}
+
+/// Extracts numbered implementation bodies for declarations matching `symbol` (`O(B_file)` or `O(B_scanned)`).
+pub fn read_symbol<F: ConfinedFsPort>(
+    tools: &WorkspaceTools<F>,
+    symbol: &str,
+    kind_filter: Option<&str>,
+    rel_path: Option<&str>,
+    subpath: Option<&str>,
+    max_matches: usize,
+) -> Result<Vec<SymbolSliceResult>, WorkspaceError> {
+    let needle = symbol.trim();
+    if needle.is_empty() {
+        return Err(WorkspaceError::InvalidArgument(String::from(
+            "`symbol` must be non-empty",
+        )));
+    }
+    let kind_target = match kind_filter.map(str::trim).filter(|k| !k.is_empty()) {
+        Some("fn") => Some(OutlineKind::Fn),
+        Some("struct") => Some(OutlineKind::Struct),
+        Some("enum") => Some(OutlineKind::Enum),
+        Some("trait") => Some(OutlineKind::Trait),
+        Some("impl") => Some(OutlineKind::Impl),
+        Some("mod") => Some(OutlineKind::Mod),
+        Some(other) => {
+            return Err(WorkspaceError::InvalidArgument(format!(
+                "unsupported `kind` filter `{other}`; expected fn, struct, enum, trait, impl, or mod"
+            )));
+        }
+        None => None,
+    };
+
+    let cap_matches = max_matches.clamp(1, 4);
+    let candidates: Vec<String> = match rel_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => vec![p.to_owned()],
+        None => crate::search::files(
+            tools,
+            "**/*",
+            &crate::search::SearchOptions {
+                subpath: subpath
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(".")
+                    .to_owned(),
+                max_hits: 512,
+                max_file_bytes: DEFAULT_SLICE_MAX_BYTES * 64,
+                respect_gitignore: true,
+            },
+        )?
+        .into_iter()
+        .filter(|p| {
+            p.ends_with(".rs")
+                || p.ends_with(".c")
+                || p.ends_with(".h")
+                || p.ends_with(".py")
+                || p.ends_with(".ts")
+                || p.ends_with(".js")
+        })
+        .collect(),
+    };
+
+    let mut remaining_bytes = DEFAULT_SLICE_MAX_BYTES;
+    let mut matches = Vec::new();
+    for path in candidates {
+        if matches.len() >= cap_matches || remaining_bytes < 64 {
+            break;
+        }
+        let Ok(bytes) = read_confined_bytes(tools.fs(), &path, DEFAULT_READ_MAX_FILE_BYTES) else {
+            continue;
+        };
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(text) = core::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let items = outline_source(text);
+        let matching_items: Vec<&OutlineItem> = items
+            .iter()
+            .filter(|item| {
+                kind_target.is_none_or(|k| item.kind == k) && symbol_matches(&item.name, needle)
+            })
+            .collect();
+        if matching_items.is_empty() {
+            continue;
+        }
+        let index = LineIndex::build(&bytes)?;
+        let lines_vec: Vec<&str> = text.lines().collect();
+        for item in matching_items {
+            if matches.len() >= cap_matches || remaining_bytes < 64 {
+                break;
+            }
+            let start_with_attrs = expand_doc_and_attr_start(&lines_vec, item.start_line);
+            let window = index.extract(
+                text,
+                start_with_attrs,
+                item.end_line,
+                DEFAULT_SLICE_MAX_LINES,
+                remaining_bytes,
+            );
+            remaining_bytes = remaining_bytes.saturating_sub(window.content.len());
+            matches.push(SymbolSliceResult {
+                path: path.clone(),
+                name: item.name.clone(),
+                kind: item.kind,
+                decl_start_line: item.start_line,
+                decl_end_line: item.end_line,
+                window,
+            });
+        }
+    }
+    Ok(matches)
+}
+
+fn symbol_matches(decl_name: &str, needle: &str) -> bool {
+    if decl_name == needle {
+        return true;
+    }
+    if decl_name
+        .rsplit("::")
+        .next()
+        .is_some_and(|tail| tail == needle)
+    {
+        return true;
+    }
+    decl_name
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
+        .any(|tok| tok == needle || tok.rsplit("::").next() == Some(needle))
+}
+
+fn expand_doc_and_attr_start(lines: &[&str], decl_start_line: usize) -> usize {
+    let mut cur = decl_start_line;
+    while cur > 1 {
+        let prev = lines.get(cur - 2).copied().unwrap_or("").trim_start();
+        if prev.starts_with("///") || prev.starts_with("//!") || prev.starts_with("#[") {
+            cur -= 1;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
 /// Reads and formats a bounded 1-based line slice from `rel_path` (`O(B_file)` index, `O(B_slice)` extract).
 pub fn slice<F: ConfinedFsPort>(
     tools: &WorkspaceTools<F>,
@@ -796,5 +948,23 @@ pub async fn execute(x: u32) -> u32 {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn read_symbol_extracts_doc_comments_and_declaration_body() {
+        let mut fs = crate::fs_port::FakeConfinedFs::new();
+        fs.insert_file(
+            "src/lib.rs",
+            b"/// Doc line.\n#[must_use]\npub fn alpha(x: u32) -> u32 {\n    x + 1\n}\n\npub struct Beta {\n    pub n: u32,\n}\n",
+        );
+
+        let tools = WorkspaceTools::new(fs);
+        let syms = read_symbol(&tools, "alpha", Some("fn"), None, Some("src"), 2).expect("sym");
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].path, "src/lib.rs");
+        assert_eq!(syms[0].decl_start_line, 3);
+        assert_eq!(syms[0].decl_end_line, 5);
+        assert!(syms[0].window.content.contains("1: /// Doc line."));
+        assert!(syms[0].window.content.contains("x + 1"));
     }
 }
