@@ -137,9 +137,15 @@ pub(crate) fn exec_verify_probe<S: OsSandboxPort>(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(t) = target
-        && !is_safe_rel_path(t)
+        && !is_safe_probe_target(t)
     {
-        return (json_error("unsafe relative path in `target`"), false, true);
+        return (
+            json_error(
+                "unsafe relative path in `target` (flags and shell metacharacters are forbidden)",
+            ),
+            false,
+            true,
+        );
     }
 
     let file_specs = match parse_hunks_by_file(&parsed) {
@@ -573,13 +579,31 @@ fn copy_repo_subset(
     Ok(copied_files)
 }
 
+/// Validates `verify_probe` `target` paths/filters against traversal, leading `-`
+/// flag injection, whitespace, and shell metacharacters (`O(|target|)`).
+#[must_use]
+pub(crate) fn is_safe_probe_target(target: &str) -> bool {
+    if target.is_empty() || target.starts_with('-') || !is_safe_rel_path(target) {
+        return false;
+    }
+    target
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
+}
+
 fn select_checker_command(
     workspace_root: &Path,
     mode: &str,
     target: Option<&str>,
 ) -> Result<(String, Vec<String>), String> {
     if let Some(t) = target {
+        if !is_safe_probe_target(t) {
+            return Err(format!("unsafe probe target `{t}`"));
+        }
         if t.ends_with(".c") {
+            if !workspace_root.join(t).is_file() {
+                return Err(format!("C probe target `{t}` does not exist in workspace"));
+            }
             return match mode {
                 "compile" => Ok((
                     String::from("/usr/bin/cc"),
@@ -597,9 +621,11 @@ fn select_checker_command(
                     String::from("/usr/bin/sh"),
                     vec![
                         String::from("-c"),
-                        format!(
-                            "/usr/bin/cc -std=c11 -Wall -Wextra -Werror -Iinclude {t} -o /tmp/probe_bin && /tmp/probe_bin"
+                        String::from(
+                            "/usr/bin/cc -std=c11 -Wall -Wextra -Werror -Iinclude \"$1\" -o /tmp/probe_bin && /tmp/probe_bin",
                         ),
+                        String::from("--"),
+                        t.to_owned(),
                     ],
                 )),
                 _ => Err(String::from(
@@ -608,12 +634,25 @@ fn select_checker_command(
             };
         }
         if t.ends_with(".py") {
+            if !workspace_root.join(t).is_file() {
+                return Err(format!(
+                    "Python probe target `{t}` does not exist in workspace"
+                ));
+            }
             return match mode {
                 "compile" => Ok((
                     String::from("/usr/bin/python3"),
-                    vec![String::from("-m"), String::from("py_compile"), t.to_owned()],
+                    vec![
+                        String::from("-m"),
+                        String::from("py_compile"),
+                        String::from("--"),
+                        t.to_owned(),
+                    ],
                 )),
-                "test" => Ok((String::from("/usr/bin/python3"), vec![t.to_owned()])),
+                "test" => Ok((
+                    String::from("/usr/bin/python3"),
+                    vec![String::from("--"), t.to_owned()],
+                )),
                 _ => Err(String::from(
                     "`kani` mode is supported only for Rust crates",
                 )),
@@ -653,4 +692,31 @@ fn select_checker_command(
     Err(String::from(
         "no supported checker target found (pass `target` ending in `.c`/`.py`, or target a Cargo workspace)",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_target_rejects_shell_metacharacters_and_flag_injection() {
+        assert!(is_safe_probe_target("src/wal.c"));
+        assert!(is_safe_probe_target("tests/verify.py"));
+        assert!(is_safe_probe_target("lease::tests::epoch"));
+
+        for bad in [
+            "",
+            "src/wal.c; id #.c",
+            "src/wal.c && echo pwned #.c",
+            "$(whoami).c",
+            "`id`.c",
+            "-cprint(1)#.py",
+            "--manifest-path=/etc/passwd",
+            "../escape.c",
+            "/etc/passwd",
+            "src/a b.c",
+        ] {
+            assert!(!is_safe_probe_target(bad), "should reject `{bad}`");
+        }
+    }
 }

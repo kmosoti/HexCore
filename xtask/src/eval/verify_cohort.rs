@@ -36,20 +36,31 @@ fn valid_preconditions() -> AuditPreconditions {
     }
 }
 
+fn make_receipt_with_streams(
+    cmd: &str,
+    status: CheckStatus,
+    exit_code: i32,
+    sandbox_confined: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> TerminalReceipt {
+    TerminalReceipt {
+        command: String::from(cmd),
+        exit_code,
+        stdout_digest: hexcore_ports::verification::sha256_bytes(stdout),
+        stderr_digest: hexcore_ports::verification::sha256_bytes(stderr),
+        sandbox_confined,
+        status,
+    }
+}
+
 fn make_receipt(
     cmd: &str,
     status: CheckStatus,
     exit_code: i32,
     sandbox_confined: bool,
 ) -> TerminalReceipt {
-    TerminalReceipt {
-        command: String::from(cmd),
-        exit_code,
-        stdout_digest: [1u8; 32],
-        stderr_digest: [0u8; 32],
-        sandbox_confined,
-        status,
-    }
+    make_receipt_with_streams(cmd, status, exit_code, sandbox_confined, b"", b"")
 }
 
 fn run_case(id: &'static str, f: impl FnOnce() -> Result<String, String>) -> CohortOutcome {
@@ -298,14 +309,27 @@ fn case_success_auditor() -> Result<String, String> {
         return Err(format!("expected SuccessAuditor rejection, got {dec:?}"));
     }
 
-    adapter.attach_captured_stream(
-        "cargo xtask arch",
-        b"[passed] arch: 5/5 edge rules verified\n".to_vec(),
-        Vec::new(),
-    );
+    let arch_stdout = b"[passed] arch: 5/5 edge rules verified\n";
+    let test_stdout = b"test result: ok. 12 passed; 0 failed; 0 ignored\n";
+    adapter.attach_captured_stream("cargo test --workspace", test_stdout.to_vec(), Vec::new());
+    adapter.attach_captured_stream("cargo xtask arch", arch_stdout.to_vec(), Vec::new());
     let complete = vec![
-        make_receipt("cargo test --workspace", CheckStatus::Passed, 0, true),
-        make_receipt("cargo xtask arch", CheckStatus::Passed, 0, true),
+        make_receipt_with_streams(
+            "cargo test --workspace",
+            CheckStatus::Passed,
+            0,
+            true,
+            test_stdout,
+            b"",
+        ),
+        make_receipt_with_streams(
+            "cargo xtask arch",
+            CheckStatus::Passed,
+            0,
+            true,
+            arch_stdout,
+            b"",
+        ),
     ];
     let accepted = evaluate_goal_stop(
         &mut adapter,
@@ -349,16 +373,16 @@ fn case_llm_fake_recovery() -> Result<String, String> {
         return Err(format!("expected first rejection with rem=4, got {r1:?}"));
     }
 
-    adapter.attach_captured_stream(
-        "cargo test --workspace",
-        b"test result: ok. 24 passed; 0 failed; 0 ignored; adapters/llm-fake offline\n".to_vec(),
-        Vec::new(),
-    );
-    let recovered = vec![make_receipt(
+    let rec_stdout =
+        b"test result: ok. 24 passed; 0 failed; 0 ignored; adapters/llm-fake offline\n";
+    adapter.attach_captured_stream("cargo test --workspace", rec_stdout.to_vec(), Vec::new());
+    let recovered = vec![make_receipt_with_streams(
         "cargo test --workspace",
         CheckStatus::Passed,
         0,
         true,
+        rec_stdout,
+        b"",
     )];
     let r2 = evaluate_goal_stop(
         &mut adapter,
@@ -388,16 +412,15 @@ fn case_live_workspace_arch(root: &Path) -> Result<String, String> {
         required_commands: vec![String::from("cargo xtask arch")],
     };
     let mut adapter = HexVerificationAdapter::new(pre);
-    adapter.attach_captured_stream(
-        "cargo xtask arch",
-        format!("[passed] arch: {arch_scope}\n").into_bytes(),
-        Vec::new(),
-    );
-    let rcpts = vec![make_receipt(
+    let live_stdout = format!("[passed] arch: {arch_scope}\n").into_bytes();
+    adapter.attach_captured_stream("cargo xtask arch", live_stdout.clone(), Vec::new());
+    let rcpts = vec![make_receipt_with_streams(
         "cargo xtask arch",
         CheckStatus::Passed,
         0,
         true,
+        &live_stdout,
+        b"",
     )];
     let mut budget = HalvingBudget::new(4);
     let dec = evaluate_goal_stop(

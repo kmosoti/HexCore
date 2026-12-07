@@ -137,6 +137,7 @@ pub struct SessionConfig {
     pub max_turns: usize,
     pub max_output_tokens: u32,
     pub usable_input_tokens: u64,
+    pub integrity_mode: hexcore_ports::topology::IntegrityMode,
     pub pricing: PricingSchedule,
     pub limit_nusd: u64,
     pub repos: BTreeMap<String, PathBuf>,
@@ -177,6 +178,7 @@ impl SessionConfig {
         } else {
             String::from("workspace-readonly")
         };
+        let usable_input_tokens = ModelDialect::default_usable_input_tokens(&model_str);
         let label = work_item_label.into();
         Self {
             work_item_id: 1,
@@ -195,7 +197,8 @@ impl SessionConfig {
             convergence_override: None,
             max_turns: max_turns.max(1),
             max_output_tokens,
-            usable_input_tokens: 262_144,
+            usable_input_tokens,
+            integrity_mode: hexcore_ports::topology::IntegrityMode::Development,
             pricing: PricingSchedule::nemotron_3_5_lightning(),
             limit_nusd: 0,
             repos,
@@ -1069,6 +1072,7 @@ impl SessionDriver {
                                         &mut h_fs,
                                         sandbox,
                                         h,
+                                        cfg.integrity_mode,
                                         &args.canonical_json,
                                         &lease_proof,
                                         proof,

@@ -58,12 +58,12 @@ impl HexVerificationAdapter {
         self.captured_streams.push((command.into(), stdout, stderr));
     }
 
-    fn find_streams(&self, command: &str) -> (&[u8], &[u8]) {
+    fn find_streams(&self, command: &str) -> Option<(&[u8], &[u8])> {
         self.captured_streams
             .iter()
             .rev()
             .find(|(cmd, _, _)| cmd == command)
-            .map_or((&[], &[]), |(_, out, err)| (out.as_slice(), err.as_slice()))
+            .map(|(_, out, err)| (out.as_slice(), err.as_slice()))
     }
 }
 
@@ -151,7 +151,16 @@ impl VerificationGatePort for HexVerificationAdapter {
         let mut audited_outputs = Vec::with_capacity(receipts.len());
         let mut first_reason = None;
         for r in receipts {
-            let (stdout, stderr) = self.find_streams(&r.command);
+            let Some((stdout, stderr)) = self.find_streams(&r.command) else {
+                if first_reason.is_none() {
+                    first_reason = Some(format!(
+                        "command '{}' has no captured stdout/stderr stream attached",
+                        r.command
+                    ));
+                }
+                anti_mock_failures.push(r.clone());
+                continue;
+            };
             match audit_captured_output(
                 integrity_mode,
                 CapturedOutput {
@@ -259,15 +268,26 @@ mod tests {
         }
     }
 
-    fn receipt(cmd: &str, status: CheckStatus, exit_code: i32, confined: bool) -> TerminalReceipt {
+    fn receipt_with_streams(
+        cmd: &str,
+        status: CheckStatus,
+        exit_code: i32,
+        confined: bool,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> TerminalReceipt {
         TerminalReceipt {
             command: cmd.into(),
             exit_code,
-            stdout_digest: [2u8; 32],
-            stderr_digest: [0u8; 32],
+            stdout_digest: hexcore_ports::verification::sha256_bytes(stdout),
+            stderr_digest: hexcore_ports::verification::sha256_bytes(stderr),
             sandbox_confined: confined,
             status,
         }
+    }
+
+    fn receipt(cmd: &str, status: CheckStatus, exit_code: i32, confined: bool) -> TerminalReceipt {
+        receipt_with_streams(cmd, status, exit_code, confined, b"", b"")
     }
 
     #[test]
@@ -343,17 +363,17 @@ mod tests {
                 ..
             }
         ));
-        let good = vec![receipt(
+        let good_stdout =
+            b"test result: ok. 12 passed; 0 failed; 0 ignored; using adapters/llm-fake\n";
+        let good = vec![receipt_with_streams(
             "cargo test --workspace",
             CheckStatus::Passed,
             0,
             true,
+            good_stdout,
+            b"",
         )];
-        adapter.attach_captured_stream(
-            "cargo test --workspace",
-            b"test result: ok. 12 passed; 0 failed; 0 ignored; using adapters/llm-fake\n".to_vec(),
-            Vec::new(),
-        );
+        adapter.attach_captured_stream("cargo test --workspace", good_stdout.to_vec(), Vec::new());
         assert!(matches!(
             evaluate_goal_stop(
                 &mut adapter,
@@ -499,18 +519,27 @@ mod tests {
 
         // Benign compiler prose mentioning "ignored" without a numeric count must pass.
         let mut prose_adapter = HexVerificationAdapter::new(valid_preconditions());
+        let prose_stdout =
+            b"warning: ignored return value\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured\n";
         prose_adapter.attach_captured_stream(
             "cargo test --workspace",
-            b"warning: ignored return value\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured\n"
-                .to_vec(),
+            prose_stdout.to_vec(),
             Vec::new(),
         );
+        let prose_receipt = vec![receipt_with_streams(
+            "cargo test --workspace",
+            CheckStatus::Passed,
+            0,
+            true,
+            prose_stdout,
+            b"",
+        )];
         let mut prose_budget = HalvingBudget::new(4);
         assert!(matches!(
             evaluate_goal_stop(
                 &mut prose_adapter,
                 IntegrityMode::StrictFromScratchBenchmark,
-                &good_receipt,
+                &prose_receipt,
                 &mut prose_budget
             ),
             GateDecision::Accepted(_)
@@ -569,6 +598,7 @@ mod tests {
             .required_commands
             .push("cargo xtask arch".into());
         let mut success_adapter = HexVerificationAdapter::new(missing_cmd_pre);
+        success_adapter.attach_captured_stream("cargo test --workspace", Vec::new(), Vec::new());
         let mut fresh_budget = HalvingBudget::new(4);
         assert!(matches!(
             evaluate_goal_stop(

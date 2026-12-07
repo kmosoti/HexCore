@@ -370,10 +370,12 @@ pub fn verify_milestone_tool_spec() -> ToolSpec {
 
 /// Runs `verify_milestone` through `OsSandboxPort`, `audit_captured_output`, `seal_verification`,
 /// and `CompletionProof`-gated `ConfinedFsPort::atomic_swap_beneath`.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_verify_milestone<F, S, G>(
     fs: &mut F,
     sandbox: &mut S,
     hierarchy: &mut ContextHierarchy,
+    integrity_mode: IntegrityMode,
     args_json: &str,
     lease_proof: &ActiveLeaseProof,
     gate_spawn: RuntimeGatedProof,
@@ -466,7 +468,7 @@ where
         },
     };
     let audit_res = audit_captured_output(
-        IntegrityMode::Development,
+        integrity_mode,
         CapturedOutput {
             receipt: &receipt,
             stdout: spawn_out.stdout_preview.as_bytes(),
@@ -541,7 +543,7 @@ where
     };
 
     let mut budget = HalvingBudget::new(1);
-    match seal_verification(IntegrityMode::Development, report, &mut budget) {
+    match seal_verification(integrity_mode, report, &mut budget) {
         GateDecision::Accepted(completion_proof) => {
             let gate_commit = match mint_gate("verify_milestone_commit") {
                 Ok(g) => g,
@@ -1340,6 +1342,7 @@ mod tests {
             &mut fake_fs,
             &mut fail_sbx,
             &mut h,
+            IntegrityMode::Development,
             "{}",
             guard.proof(),
             p_fail,
@@ -1365,6 +1368,7 @@ mod tests {
             &mut fake_fs,
             &mut ok_sbx,
             &mut h,
+            IntegrityMode::Development,
             "{}",
             guard.proof(),
             p_pass,
@@ -1419,6 +1423,7 @@ mod tests {
             &mut fake_fs,
             &mut zero_sbx,
             &mut h,
+            IntegrityMode::Development,
             "{}",
             guard.proof(),
             p_zero,
@@ -1444,6 +1449,7 @@ mod tests {
             &mut fake_fs,
             &mut ok_sbx,
             &mut h,
+            IntegrityMode::Development,
             "{\"negative_probe\":{\"program\":\"/usr/bin/false\"}}",
             guard.proof(),
             p_neg,
