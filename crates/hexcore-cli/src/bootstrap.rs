@@ -10,6 +10,7 @@ use hexcore_ports::containment::{
     ConfinementAttestation, SandboxBootstrapPort, SandboxConfinedProof, SandboxError,
     attest_sandbox_confined,
 };
+use hexcore_ports::json::{Json, json_quote};
 
 use crate::cli::FORBIDDEN_LOADER_VARS;
 
@@ -37,7 +38,7 @@ impl CliSandboxBootstrap {
 
 impl SandboxBootstrapPort for CliSandboxBootstrap {
     fn harden_pre_main(&mut self) -> Result<(), SandboxError> {
-        let status = harden_pre_main().map_err(SandboxError::ConfinementUnavailable)?;
+        let status = harden_pre_main()?;
         self.status = Some(status);
         Ok(())
     }
@@ -70,7 +71,7 @@ where
 }
 
 /// Executes pre-thread binary hardening prior to runtime or executor initialization.
-pub fn harden_pre_main() -> Result<HardeningStatus, String> {
+pub fn harden_pre_main() -> Result<HardeningStatus, SandboxError> {
     let os_vars: Vec<(String, String)> = env::vars_os()
         .map(|(k, v)| {
             (
@@ -79,12 +80,18 @@ pub fn harden_pre_main() -> Result<HardeningStatus, String> {
             )
         })
         .collect();
-    verify_loader_env(os_vars.iter().map(|(k, _)| k.as_str()))?;
-    let mut status = os_hardening::apply_and_verify()?;
-    status.child_env = crate::cli::scrub_child_env_allowlist(
+    verify_loader_env(os_vars.iter().map(|(k, _)| k.as_str()))
+        .map_err(SandboxError::ConfinementUnavailable)?;
+    hexcore_sandbox::harden_process_pre_main()?;
+    let child_env = crate::cli::scrub_child_env_allowlist(
         os_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
     );
-    Ok(status)
+    Ok(HardeningStatus {
+        core_dumps_disabled: true,
+        ptrace_disabled: true,
+        loader_env_clean: true,
+        child_env,
+    })
 }
 
 /// Fails closed when kernel confinement or hardening cannot initialize (`-> !`).
@@ -102,7 +109,9 @@ pub fn execute_sandbox_reexec(pipe_fd: i32, bootstrap: &mut CliSandboxBootstrap)
             "refusing --internal-sandbox-reexec without valid open pipe descriptor >= 3",
         )));
     }
-    if let Err(err) = bootstrap.harden_pre_main() {
+    if bootstrap.status.is_none()
+        && let Err(err) = bootstrap.harden_pre_main()
+    {
         bootstrap.fail_closed(err);
     }
 
@@ -110,7 +119,8 @@ pub fn execute_sandbox_reexec(pipe_fd: i32, bootstrap: &mut CliSandboxBootstrap)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Scrub every environment variable outside CHILD_ENV_ALLOWLIST while still pre-thread.
+    // Scrub every environment variable outside CHILD_ENV_ALLOWLIST while still pre-thread
+    // so `confine_current_process` verifies a secret-free environment before minting proof.
     let keep: BTreeSet<String> = bootstrap
         .status
         .as_ref()
@@ -195,16 +205,25 @@ fn serve_confined_reexec_request(
 }
 
 fn handle_confined_request(req: &str, sandbox_root: &std::path::Path) -> String {
-    let Some(op) = extract_json_string_field(req, "op") else {
+    let parsed = match Json::parse(req) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return format!(
+                "{{\"ok\":false,\"error\":{}}}\n",
+                json_quote(&format!("invalid JSON request: {err}"))
+            );
+        }
+    };
+    let Some(op) = parsed.field("op").and_then(Json::as_str) else {
         return String::from("{\"ok\":false,\"error\":\"missing op\"}\n");
     };
-    match op.as_str() {
+    match op {
         "ping" => String::from("{\"ok\":true,\"platform\":\"linux-landlock-seccomp\"}\n"),
         "read_beneath" => {
-            let Some(rel_path) = extract_json_string_field(req, "rel_path") else {
+            let Some(rel_path) = parsed.field("rel_path").and_then(Json::as_str) else {
                 return String::from("{\"ok\":false,\"error\":\"missing rel_path\"}\n");
             };
-            match hexcore_sandbox::open_beneath_readonly(sandbox_root, &rel_path) {
+            match hexcore_sandbox::open_beneath_readonly(sandbox_root, rel_path) {
                 Ok(file) => {
                     let mut buf = String::new();
                     match file.take(64 * 1024).read_to_string(&mut buf) {
@@ -239,183 +258,24 @@ fn handle_confined_request(req: &str, sandbox_root: &std::path::Path) -> String 
     }
 }
 
-fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = json[start..].trim_start().strip_prefix(':')?.trim_start();
-    let inner = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => out.push(other),
-            },
-            ch => out.push(ch),
-        }
-    }
-    None
-}
-
-fn json_quote(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-mod os_hardening {
-    use super::HardeningStatus;
-
-    const RLIMIT_CORE: i32 = 4;
-    const PR_GET_DUMPABLE: i32 = 3;
-    const PR_SET_DUMPABLE: i32 = 4;
-
-    #[repr(C)]
-    struct Rlimit {
-        rlim_cur: u64,
-        rlim_max: u64,
-    }
-
-    unsafe extern "C" {
-        fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
-        fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
-        fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
-    }
-
-    pub fn apply_and_verify() -> Result<HardeningStatus, String> {
-        let zero = Rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `zero` is an initialized stack `Rlimit` valid for the `setrlimit` call.
-        if unsafe { setrlimit(RLIMIT_CORE, &raw const zero) } != 0 {
-            return Err(String::from("setrlimit(RLIMIT_CORE, 0) failed"));
-        }
-
-        let mut observed = Rlimit {
-            rlim_cur: u64::MAX,
-            rlim_max: u64::MAX,
-        };
-        // SAFETY: `observed` is valid writable stack storage for `getrlimit`.
-        if unsafe { getrlimit(RLIMIT_CORE, &raw mut observed) } != 0
-            || observed.rlim_cur != 0
-            || observed.rlim_max != 0
-        {
-            return Err(String::from("RLIMIT_CORE failed post-set verification"));
-        }
-
-        // SAFETY: `PR_SET_DUMPABLE` takes scalar integer arguments with no pointers.
-        if unsafe { prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-            return Err(String::from("prctl(PR_SET_DUMPABLE, 0) failed"));
-        }
-        // SAFETY: `PR_GET_DUMPABLE` queries scalar dumpable flag with no pointers.
-        if unsafe { prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-            return Err(String::from("PR_GET_DUMPABLE failed post-set verification"));
-        }
-
-        Ok(HardeningStatus {
-            core_dumps_disabled: true,
-            ptrace_disabled: true,
-            loader_env_clean: true,
-            child_env: Vec::new(),
-        })
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-mod os_hardening {
-    use super::HardeningStatus;
-
-    const RLIMIT_CORE: i32 = 4;
-    const PT_DENY_ATTACH: i32 = 31;
-
-    #[repr(C)]
-    struct Rlimit {
-        rlim_cur: u64,
-        rlim_max: u64,
-    }
-
-    unsafe extern "C" {
-        fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
-        fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
-        fn ptrace(request: i32, pid: i32, addr: *mut u8, data: i32) -> i32;
-    }
-
-    pub fn apply_and_verify() -> Result<HardeningStatus, String> {
-        let zero = Rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `zero` is an initialized stack `Rlimit` valid for `setrlimit`.
-        if unsafe { setrlimit(RLIMIT_CORE, &raw const zero) } != 0 {
-            return Err(String::from("setrlimit(RLIMIT_CORE, 0) failed"));
-        }
-        let mut observed = Rlimit {
-            rlim_cur: u64::MAX,
-            rlim_max: u64::MAX,
-        };
-        // SAFETY: `observed` is valid writable stack storage for `getrlimit`.
-        if unsafe { getrlimit(RLIMIT_CORE, &raw mut observed) } != 0 || observed.rlim_cur != 0 {
-            return Err(String::from("RLIMIT_CORE failed post-set verification"));
-        }
-        // SAFETY: `PT_DENY_ATTACH` ignores `addr` (`null`) on macOS.
-        if unsafe { ptrace(PT_DENY_ATTACH, 0, core::ptr::null_mut(), 0) } != 0 {
-            return Err(String::from("ptrace(PT_DENY_ATTACH) failed"));
-        }
-        Ok(HardeningStatus {
-            core_dumps_disabled: true,
-            ptrace_disabled: true,
-            loader_env_clean: true,
-            child_env: Vec::new(),
-        })
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-mod os_hardening {
-    use super::HardeningStatus;
-
-    pub fn apply_and_verify() -> Result<HardeningStatus, String> {
-        Err(String::from(
-            "pre-main kernel hardening is unimplemented for this target OS",
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use hexcore_ports::containment::{
         ConfinementAttestation, SandboxBootstrapPort, SandboxError, SandboxPlatform,
     };
 
-    use super::{CliSandboxBootstrap, harden_pre_main, verify_loader_env};
+    use super::{CliSandboxBootstrap, handle_confined_request, harden_pre_main, verify_loader_env};
 
     #[test]
-    fn rejects_forbidden_loader_injection_vars() {
+    fn rejects_forbidden_loader_injection_vars_and_parses_escaped_json_requests() {
         assert!(verify_loader_env(["PATH", "HOME"]).is_ok());
         assert!(verify_loader_env(["PATH", "LD_PRELOAD"]).is_err());
         assert!(verify_loader_env(["DYLD_INSERT_LIBRARIES"]).is_err());
+
+        // Substring spoofing inside an unrelated field must not hijack `op`.
+        let spoofed = r#"{"note":"\"op\":\"probe_net\"","op":"ping"}"#;
+        let resp = handle_confined_request(spoofed, std::path::Path::new("."));
+        assert!(resp.contains("\"platform\":\"linux-landlock-seccomp\""));
     }
 
     #[cfg(target_os = "linux")]

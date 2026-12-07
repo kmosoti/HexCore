@@ -5,12 +5,14 @@
 //! fragmentation and static borrow-checker enforcement of reset safety (`&mut self`).
 //!
 //! Time complexity: `O(1)` worst-case and amortized per allocation and deallocation;
-//! `O(1)` reset without scrubbing or `O(B_used)` when `scrub_on_reset` is enabled.
+//! `O(1)` reset without scrubbing or `O(B_dirty)` volatile zeroization when
+//! `scrub_on_reset` is enabled.
 //! Space complexity: `O(Q)` fixed resident slab capped at `quota_bytes`.
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::cell::Cell;
 use core::ptr::NonNull;
+use core::sync::atomic::{Ordering, compiler_fence};
 use std::alloc::{alloc_zeroed, dealloc};
 use std::fmt;
 
@@ -57,6 +59,7 @@ pub struct StepArena {
     base: NonNull<u8>,
     quota_bytes: usize,
     cursor: Cell<usize>,
+    dirty_high_water: Cell<usize>,
     peak_bytes: Cell<usize>,
     live_allocations: Cell<usize>,
     last_alloc_start: Cell<usize>,
@@ -86,6 +89,7 @@ impl StepArena {
             base,
             quota_bytes: rounded,
             cursor: Cell::new(0),
+            dirty_high_water: Cell::new(0),
             peak_bytes: Cell::new(0),
             live_allocations: Cell::new(0),
             last_alloc_start: Cell::new(0),
@@ -106,6 +110,12 @@ impl StepArena {
         self.cursor.get()
     }
 
+    /// High-water byte offset dirtied during the current turn epoch (preserved across LIFO rewinds).
+    #[must_use]
+    pub fn dirty_bytes(&self) -> usize {
+        self.dirty_high_water.get()
+    }
+
     /// Peak watermark reached across all turns executed in this arena.
     #[must_use]
     pub fn peak_bytes(&self) -> usize {
@@ -118,27 +128,43 @@ impl StepArena {
         self.live_allocations.get()
     }
 
-    /// Resets the bump cursor to zero once all arena-backed containers have been dropped.
+    /// Resets the bump cursor to zero once all arena-backed containers have been dropped,
+    /// scrubbing all bytes dirtied during the epoch even if LIFO drops rewound `cursor` to `0`.
     #[allow(unsafe_code)]
     pub fn reset(&mut self) -> Result<ArenaResetStats, ArenaError> {
         let live = self.live_allocations.get();
         if live != 0 {
             return Err(ArenaError::LiveAllocationsRemaining(live));
         }
-        let reclaimed_bytes = self.cursor.get();
+        let reclaimed_bytes = self.dirty_high_water.get().max(self.cursor.get());
         if self.scrub_on_reset && reclaimed_bytes > 0 {
-            // SAFETY: `&mut self` guarantees exclusive access; `reclaimed_bytes <= self.quota_bytes`.
-            unsafe {
-                core::ptr::write_bytes(self.base.as_ptr(), 0, reclaimed_bytes);
+            let base_ptr = self.base.as_ptr();
+            for offset in 0..reclaimed_bytes {
+                // SAFETY: `&mut self` guarantees exclusive access; `offset < reclaimed_bytes <= self.quota_bytes`.
+                // `write_volatile` prevents LLVM from eliding zeroization prior to reuse or drop.
+                unsafe {
+                    base_ptr.add(offset).write_volatile(0);
+                }
             }
+            compiler_fence(Ordering::SeqCst);
         }
         self.cursor.set(0);
+        self.dirty_high_water.set(0);
         self.last_alloc_start.set(0);
         self.last_alloc_end.set(0);
         Ok(ArenaResetStats {
             reclaimed_bytes,
             peak_bytes: self.peak_bytes.get(),
         })
+    }
+
+    fn record_high_water(&self, end: usize) {
+        if end > self.dirty_high_water.get() {
+            self.dirty_high_water.set(end);
+        }
+        if end > self.peak_bytes.get() {
+            self.peak_bytes.set(end);
+        }
     }
 
     fn ptr_offset(&self, ptr: NonNull<u8>) -> Option<usize> {
@@ -157,6 +183,17 @@ impl StepArena {
 impl Drop for StepArena {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
+        let dirty = self.dirty_high_water.get().max(self.cursor.get());
+        if self.scrub_on_reset && dirty > 0 {
+            let base_ptr = self.base.as_ptr();
+            for offset in 0..dirty {
+                // SAFETY: `offset < dirty <= self.quota_bytes` within owned slab.
+                unsafe {
+                    base_ptr.add(offset).write_volatile(0);
+                }
+            }
+            compiler_fence(Ordering::SeqCst);
+        }
         let layout = Layout::from_size_align(self.quota_bytes, SLAB_ALIGNMENT)
             .expect("quota_bytes was validated on construction");
         // SAFETY: `self.base` was allocated with `alloc_zeroed(layout)` and `&mut self` is exclusive.
@@ -171,6 +208,7 @@ impl fmt::Debug for StepArena {
         f.debug_struct("StepArena")
             .field("quota_bytes", &self.quota_bytes)
             .field("used_bytes", &self.cursor.get())
+            .field("dirty_bytes", &self.dirty_high_water.get())
             .field("peak_bytes", &self.peak_bytes.get())
             .field("live_allocations", &self.live_allocations.get())
             .finish()
@@ -204,9 +242,7 @@ unsafe impl Allocator for StepArena {
         self.last_alloc_end.set(end);
         self.live_allocations
             .set(self.live_allocations.get().saturating_add(1));
-        if end > self.peak_bytes.get() {
-            self.peak_bytes.set(end);
-        }
+        self.record_high_water(end);
         // SAFETY: `aligned + layout.size() <= self.quota_bytes`, and `self.base` is valid for
         // `self.quota_bytes` bytes at `SLAB_ALIGNMENT >= align`.
         let ptr = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(aligned)) };
@@ -250,9 +286,7 @@ unsafe impl Allocator for StepArena {
             }
             self.cursor.set(new_end);
             self.last_alloc_end.set(new_end);
-            if new_end > self.peak_bytes.get() {
-                self.peak_bytes.set(new_end);
-            }
+            self.record_high_water(new_end);
             return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
         }
 
@@ -499,9 +533,41 @@ mod tests {
             assert!(arena.used_bytes() > 0 || ctx_arena.zone2_entries.is_empty());
         }
         let stats = arena.reset().expect("all arena allocations dropped");
+        assert!(
+            stats.reclaimed_bytes > 0,
+            "LIFO rewind must still report and scrub dirtied bytes"
+        );
         assert_eq!(arena.used_bytes(), 0);
+        assert_eq!(arena.dirty_bytes(), 0);
         assert_eq!(arena.live_allocations(), 0);
         assert!(stats.peak_bytes <= arena.quota_bytes());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn lifo_drop_before_reset_still_scrubs_dirty_arena_bytes_and_reports_reclaimed() {
+        let mut arena = StepArena::new(256, true).unwrap();
+        {
+            let mut secret_buf: alloc::vec::Vec<u8, &StepArena> =
+                alloc::vec::Vec::with_capacity_in(64, &arena);
+            secret_buf.extend_from_slice(&[0xA5; 64]);
+            assert_eq!(arena.used_bytes(), 64);
+            assert_eq!(arena.dirty_bytes(), 64);
+        }
+        // LIFO deallocation rewinds `cursor` to 0, while `dirty_bytes` preserves 64.
+        assert_eq!(arena.used_bytes(), 0);
+        assert_eq!(arena.dirty_bytes(), 64);
+
+        let stats = arena.reset().expect("reset succeeds");
+        assert_eq!(stats.reclaimed_bytes, 64);
+        assert_eq!(arena.dirty_bytes(), 0);
+
+        // SAFETY: `arena.base` owns `arena.quota_bytes() >= 64` initialized bytes.
+        let slab = unsafe { core::slice::from_raw_parts(arena.base.as_ptr(), 64) };
+        assert!(
+            slab.iter().all(|&b| b == 0),
+            "scrub_on_reset must zero LIFO-rewound arena bytes"
+        );
     }
 
     #[test]

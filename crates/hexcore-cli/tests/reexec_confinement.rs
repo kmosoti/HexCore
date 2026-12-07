@@ -1,14 +1,14 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 #[allow(unsafe_code)]
-fn run_reexec_request(sandbox_root: &std::path::Path, request_line: &str) -> (i32, String) {
+fn run_reexec_request(sandbox_root: &std::path::Path, request_line: &str) -> (i32, String, String) {
     let (mut parent_sock, child_sock) = UnixStream::pair().expect("UnixStream::pair succeeds");
     let raw_child = child_sock.as_raw_fd();
 
@@ -35,15 +35,17 @@ fn run_reexec_request(sandbox_root: &std::path::Path, request_line: &str) -> (i3
     let mut child = cmd.spawn().expect("spawn hexcore reexec");
     drop(child_sock);
 
-    parent_sock
-        .write_all(request_line.as_bytes())
-        .expect("write reexec request");
-    parent_sock.flush().expect("flush reexec request");
+    let _ = parent_sock.write_all(request_line.as_bytes());
+    let _ = parent_sock.flush();
 
     let mut response = String::new();
     let _ = BufReader::new(&parent_sock).read_line(&mut response);
+    let mut stderr_text = String::new();
+    if let Some(mut err_pipe) = child.stderr.take() {
+        let _ = err_pipe.read_to_string(&mut stderr_text);
+    }
     let status = child.wait().expect("wait child");
-    (status.code().unwrap_or(-1), response)
+    (status.code().unwrap_or(-1), response, stderr_text)
 }
 
 #[test]
@@ -59,35 +61,53 @@ fn closed_pipe_fd_fails_closed_with_exit_78() {
 }
 
 #[test]
-fn reexec_confines_process_and_enforces_openat2_and_seccomp() {
+fn reexec_confines_process_or_fails_closed_when_landlock_unavailable() {
     let tmp = std::env::temp_dir().join(format!("hexcore-reexec-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("src")).unwrap();
     fs::write(tmp.join("src/sample.txt"), "confined-ok").unwrap();
 
-    let (code_ping, resp_ping) = run_reexec_request(&tmp, "{\"op\":\"ping\"}\n");
-    assert_eq!(code_ping, 0, "ping failed: {resp_ping}");
+    if hexcore_sandbox::probe_in_process_confinement_support().is_err() {
+        // Containerized or microVM kernel without Landlock LSM enabled: must fail closed (exit 78).
+        let (code, _resp, stderr_text) = run_reexec_request(&tmp, "{\"op\":\"ping\"}\n");
+        assert_eq!(
+            code, 78,
+            "missing Landlock LSM must fail closed with exit 78, got {code}: {stderr_text}"
+        );
+        assert!(
+            stderr_text.contains("fail-closed"),
+            "expected fail-closed diagnostic on stderr: {stderr_text}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+
+    let (code_ping, resp_ping, err_ping) = run_reexec_request(&tmp, "{\"op\":\"ping\"}\n");
+    assert_eq!(code_ping, 0, "ping failed ({err_ping}): {resp_ping}");
     assert!(resp_ping.contains("\"ok\":true"));
     assert!(resp_ping.contains("linux-landlock-seccomp"));
 
-    let (code_read, resp_read) = run_reexec_request(
+    let (code_read, resp_read, err_read) = run_reexec_request(
         &tmp,
-        "{\"op\":\"read_beneath\",\"rel_path\":\"src/sample.txt\"}\n",
+        "{\"op\":\"read_beneath\",\"rel_path\":\"src\\u002fsample.txt\"}\n",
     );
-    assert_eq!(code_read, 0, "read_beneath failed: {resp_read}");
+    assert_eq!(
+        code_read, 0,
+        "read_beneath failed ({err_read}): {resp_read}"
+    );
     assert!(resp_read.contains("\"ok\":true"));
     assert!(resp_read.contains("confined-ok"));
 
-    let (code_esc, resp_esc) = run_reexec_request(
+    let (code_esc, resp_esc, err_esc) = run_reexec_request(
         &tmp,
         "{\"op\":\"read_beneath\",\"rel_path\":\"../Cargo.toml\"}\n",
     );
-    assert_eq!(code_esc, 0, "escape probe failed: {resp_esc}");
+    assert_eq!(code_esc, 0, "escape probe failed ({err_esc}): {resp_esc}");
     assert!(resp_esc.contains("\"ok\":false"));
     assert!(resp_esc.contains("PolicyViolation"));
 
-    let (code_net, resp_net) = run_reexec_request(&tmp, "{\"op\":\"probe_net\"}\n");
-    assert_eq!(code_net, 0, "net probe failed: {resp_net}");
+    let (code_net, resp_net, err_net) = run_reexec_request(&tmp, "{\"op\":\"probe_net\"}\n");
+    assert_eq!(code_net, 0, "net probe failed ({err_net}): {resp_net}");
     assert!(
         resp_net.contains("\"blocked\":true"),
         "network must be blocked: {resp_net}"

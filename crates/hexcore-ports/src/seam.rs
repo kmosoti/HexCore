@@ -13,7 +13,7 @@
 //! monomorphization (`fn call<S: CapabilitySeam<Req, Err = !>>(seam: &mut S, req: Req)`).
 //! By contrast, [`SeamDirectory`] stores heterogeneous entries as `Arc<dyn ServiceBase>`
 //! (`Send + Sync + Any`), so retrieving a typed interface at runtime requires calling
-//! [`SeamDirectory::get_by_type`] (or [`as_any`]) with knowledge of the concrete type.
+//! [`SeamDirectory::get_typed`] (or [`as_any`]) with knowledge of the concrete type.
 //! Do not attempt to box heterogeneous `dyn CapabilitySeam` trait objects across distinct
 //! `Ok`/`Err` associated types.
 

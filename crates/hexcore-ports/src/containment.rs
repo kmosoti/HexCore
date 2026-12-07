@@ -171,7 +171,11 @@ pub struct SecretLeaseMaterial {
 
 impl Drop for SecretLeaseMaterial {
     fn drop(&mut self) {
-        self.raw_value.fill(0);
+        for byte in &mut self.raw_value {
+            *byte = core::hint::black_box(0);
+        }
+        core::hint::black_box(self.raw_value.as_mut_slice());
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
 

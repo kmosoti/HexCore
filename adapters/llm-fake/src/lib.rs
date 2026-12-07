@@ -13,7 +13,6 @@
 
 use std::collections::VecDeque;
 
-use hexcore_kernel::KernelBoundary;
 use hexcore_ports::model::{
     ModelStreamDelta, ModelStreamError, ModelStreamPort, StopReason, StratifiedPrompt,
 };
@@ -105,7 +104,6 @@ pub struct FakeSessionStats {
 pub struct DeterministicFakeSeam {
     scripts: VecDeque<FakeTurnScript>,
     chunk_size_bytes: usize,
-    _kernel: KernelBoundary,
 }
 
 impl DeterministicFakeSeam {
@@ -115,7 +113,6 @@ impl DeterministicFakeSeam {
         Self {
             scripts: scripts.into_iter().collect(),
             chunk_size_bytes: chunk_size_bytes.max(1),
-            _kernel: KernelBoundary::new(),
         }
     }
 }
@@ -147,7 +144,6 @@ pub struct FakeLlmAdapter {
     committed_zone2: Vec<u8>,
     compaction_rollover_armed: bool,
     stats: FakeSessionStats,
-    _kernel: KernelBoundary,
 }
 
 impl FakeLlmAdapter {
@@ -161,7 +157,6 @@ impl FakeLlmAdapter {
             committed_zone2: Vec::new(),
             compaction_rollover_armed: false,
             stats: FakeSessionStats::default(),
-            _kernel: KernelBoundary::new(),
         }
     }
 
