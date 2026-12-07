@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -16,7 +17,10 @@ use std::sync::atomic::AtomicU64;
 use hexcore_ports::containment::SandboxBootstrapPort;
 use hexcore_ports::model::{ModelStreamDelta, StopReason};
 use hexcore_ports::telemetry::{NoopTelemetryPort, TelemetryPort};
-use hexcore_runtime::{ModelRouter, SessionConfig, SessionDriver, canonicalize_repos};
+use hexcore_runtime::{
+    ContextHierarchy, ModelRouter, SessionConfig, SessionDriver, canonicalize_repos,
+    scaffold_context_dir,
+};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
@@ -25,7 +29,9 @@ use llm_openai_compat::{
 use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 
 use crate::bootstrap::CliSandboxBootstrap;
-use crate::cli::{AuthCommand, CliAction, CliMode, ConfigCommand, ModelsOptions, RunOptions};
+use crate::cli::{
+    AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, ModelsOptions, RunOptions,
+};
 
 const DEFAULT_SYSTEM_PROMPT: &str =
     "You are HexCore, a concise, accurate Sans-I/O engineering assistant.";
@@ -75,6 +81,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        CliAction::Execute(CliMode::Context(cmd)) => match dispatch_context(cmd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hexcore context error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         CliAction::Execute(CliMode::Models(opts)) => match dispatch_models(opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -82,7 +95,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(opts) {
+        CliAction::Execute(CliMode::Run(opts)) => match dispatch_run(*opts) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore run error: {err}");
@@ -224,6 +237,86 @@ fn dispatch_config(cmd: ConfigCommand) -> Result<(), String> {
     }
 }
 
+fn dispatch_context(cmd: ContextCommand) -> Result<(), String> {
+    match cmd {
+        ContextCommand::Init { dir, initiative } => {
+            let root = Path::new(dir.as_deref().unwrap_or("."));
+            let created = scaffold_context_dir(root, initiative.as_deref())?;
+            if created.is_empty() {
+                println!(
+                    "Context hierarchy already initialized under {}.",
+                    root.join(".hexcore").display()
+                );
+            } else {
+                println!(
+                    "Initialized .hexcore hierarchy under {}:",
+                    root.join(".hexcore").display()
+                );
+                for path in created {
+                    println!("  {}", path.display());
+                }
+            }
+            Ok(())
+        }
+        ContextCommand::Status { dir } => {
+            let root = Path::new(dir.as_deref().unwrap_or("."));
+            let Some(h) = ContextHierarchy::load_from_dir(root)? else {
+                println!(
+                    "No .hexcore/ hierarchy found under {} (run `hexcore context init`).",
+                    root.display()
+                );
+                return Ok(());
+            };
+            println!("Context root: {}", h.context_root.display());
+            println!(
+                "  initiative     = {}",
+                h.active_initiative.as_deref().unwrap_or("(default)")
+            );
+            println!(
+                "  out_of_scope   = {}",
+                if h.out_of_scope_prefixes.is_empty() {
+                    String::from("(none)")
+                } else {
+                    h.out_of_scope_prefixes.join(", ")
+                }
+            );
+            println!(
+                "  allowed_paths  = {}",
+                if h.allowed_paths.is_empty() {
+                    String::from("(unrestricted)")
+                } else {
+                    h.allowed_paths.join(", ")
+                }
+            );
+            if h.milestones.is_empty() {
+                println!("  milestones     = (none)");
+            } else {
+                println!("  milestones:");
+                for m in &h.milestones {
+                    let mark = if m.completed { 'x' } else { ' ' };
+                    println!("    [{mark}] {}: {} (`{}`)", m.id, m.description, m.command);
+                }
+                if let Some(next) = h.active_milestone() {
+                    println!("  next_gate      = {} (`{}`)", next.id, next.command);
+                } else {
+                    println!("  next_gate      = (all complete)");
+                }
+            }
+            match &h.handoff_markdown {
+                Some(md) => {
+                    let words = md.split_whitespace().count();
+                    println!("  handoff        = {} ({words} words)", h.handoff_rel_path);
+                    for line in md.lines().take(6) {
+                        println!("    {line}");
+                    }
+                }
+                None => println!("  handoff        = (none)"),
+            }
+            Ok(())
+        }
+    }
+}
+
 fn dispatch_models(opts: ModelsOptions) -> Result<(), String> {
     let saved = config::default_config_path()
         .and_then(|p| config::load_config(&p))
@@ -295,6 +388,12 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
     };
 
     let repos = canonicalize_repos(&opts.repos)?;
+    let hierarchy = if opts.no_hierarchy {
+        None
+    } else {
+        let cwd = env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
+        ContextHierarchy::discover(opts.context_dir.as_deref().map(Path::new), &repos, &cwd)?
+    };
     let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(0);
     let show_reasoning = opts
         .show_reasoning
@@ -326,6 +425,7 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
             true,
         );
         cfg.limit_nusd = limit_nusd;
+        cfg.hierarchy = hierarchy;
         let mut router = ModelRouter::new(&mut fake);
         let res = drive_and_render(&mut router, &cfg, &*telemetry, show_reasoning);
         let _ = telemetry.flush();
@@ -380,6 +480,7 @@ fn dispatch_run(opts: RunOptions) -> Result<(), String> {
     );
     session_cfg.service_tier_label = tier_label;
     session_cfg.limit_nusd = limit_nusd;
+    session_cfg.hierarchy = hierarchy;
 
     let mut router = ModelRouter::new(&mut adapter);
     let res = drive_and_render(&mut router, &session_cfg, &*telemetry, show_reasoning);
@@ -561,6 +662,8 @@ mod tests {
             budget_usd: 1.00,
             fabric_socket: None,
             no_fabric: true,
+            context_dir: None,
+            no_hierarchy: true,
         })
         .expect("llm-fake run succeeds via hexcore-runtime");
 
@@ -588,8 +691,45 @@ mod tests {
             budget_usd: 1.00,
             fabric_socket: None,
             no_fabric: true,
+            context_dir: None,
+            no_hierarchy: true,
         })
         .expect("llm-fake grounded run succeeds via hexcore-runtime");
+
+        dispatch_context(ContextCommand::Init {
+            dir: Some(tmp.to_string_lossy().into_owned()),
+            initiative: Some(String::from("demo")),
+        })
+        .expect("context init");
+        dispatch_context(ContextCommand::Status {
+            dir: Some(tmp.to_string_lossy().into_owned()),
+        })
+        .expect("context status");
+        dispatch_run(RunOptions {
+            prompt: String::from("run with hierarchy"),
+            llm_fake: true,
+            provider: None,
+            base_url: None,
+            model: None,
+            service_tier: None,
+            spot_fallback: None,
+            max_retries: None,
+            system: None,
+            max_tokens: Some(64),
+            ask_key: false,
+            save_key: false,
+            show_reasoning: Some(false),
+            repos: Vec::new(),
+            max_turns: 2,
+            allow_write: false,
+            budget_usd: 1.00,
+            fabric_socket: None,
+            no_fabric: true,
+            context_dir: Some(tmp.to_string_lossy().into_owned()),
+            no_hierarchy: false,
+        })
+        .expect("llm-fake hierarchy run succeeds");
+        assert!(tmp.join(".hexcore/state/session_handoff.md").is_file());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -38,12 +38,16 @@ use hexcore_ports::model::{
 use hexcore_ports::telemetry::{
     SessionObservation, TelemetryPort, ToolObservation, TurnObservation,
 };
-use hexcore_sandbox::LinuxOsSandbox;
+use hexcore_sandbox::{LinuxConfinedFs, LinuxOsSandbox};
 
+use crate::hierarchy::{
+    ContextHierarchy, build_deterministic_handoff, execute_verify_milestone,
+    verify_milestone_tool_spec, write_handoff_atomic,
+};
 use crate::pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 use crate::workspace_tools::{
-    build_workspace_policy_gate, execute_workspace_tool, json_error, verify_citations,
-    workspace_tool_specs,
+    build_workspace_policy_gate_with_hierarchy, execute_workspace_tool, json_error,
+    verify_citations, workspace_tool_specs,
 };
 
 /// Default per-step bump arena capacity (`4 MiB`).
@@ -140,6 +144,7 @@ pub struct SessionConfig {
     pub sampling: SamplingPolicy,
     pub step_arena_bytes: usize,
     pub spill_quota_bytes: usize,
+    pub hierarchy: Option<ContextHierarchy>,
 }
 
 impl SessionConfig {
@@ -198,6 +203,7 @@ impl SessionConfig {
             sampling: SamplingPolicy::default(),
             step_arena_bytes: DEFAULT_STEP_ARENA_BYTES,
             spill_quota_bytes: DEFAULT_SPILL_QUOTA_BYTES,
+            hierarchy: None,
         }
     }
 }
@@ -304,11 +310,18 @@ impl SessionDriver {
         let fidelity_str = dialect.fidelity.as_str();
         let conv_str = convergence.as_str();
 
+        let mut hierarchy = cfg.hierarchy.clone();
         let mut tools = if cfg.repos.is_empty() {
             Vec::new()
         } else {
             workspace_tool_specs(cfg.allow_write)
         };
+        if hierarchy
+            .as_ref()
+            .is_some_and(|h| !h.milestones.is_empty() && h.milestones_rel_path.is_some())
+        {
+            tools.push(verify_milestone_tool_spec());
+        }
         if let Some(ref extra) = extra_tools {
             tools.extend(extra.tool_specs());
         }
@@ -328,10 +341,18 @@ impl SessionDriver {
                 canonical_schema_json: t.parameters_json.clone(),
             })
             .collect();
+        let rule_layers: Vec<&str> = match &hierarchy {
+            Some(h) => h
+                .zone1_rule_layers()
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect(),
+            None => Vec::new(),
+        };
         let z1_prefix = match SessionPrefix::new(
             sys_prompt,
             cfg.posture_label.clone(),
-            &[],
+            &rule_layers,
             RuleOverflowPolicy::ClampUtf8Boundary,
             core_tools,
             Vec::new(),
@@ -348,6 +369,19 @@ impl SessionDriver {
             }
         };
 
+        let initial_user_text = match hierarchy
+            .as_ref()
+            .and_then(|h| h.handoff_markdown.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(handoff) => format!(
+                "[Prior Session Handoff]\n{}\n\n{}",
+                handoff.trim(),
+                cfg.user_prompt
+            ),
+            None => cfg.user_prompt.clone(),
+        };
+
         let mut state = CoreState::new(WorkItemId(cfg.work_item_id), 8);
         let mut active_epoch = 0u64;
         if let Err(err) = kernel_step(
@@ -355,7 +389,7 @@ impl SessionDriver {
             CoreInput::Submit {
                 request_id: RequestId(1),
                 turn_id: TurnId(1),
-                text: cfg.user_prompt.clone(),
+                text: initial_user_text,
             },
         ) {
             return failed_outcome(
@@ -376,7 +410,11 @@ impl SessionDriver {
             shadow_bytes_per_token: 3,
         };
 
-        let mut gate = build_workspace_policy_gate(&cfg.repos, cfg.allow_write);
+        let mut gate = build_workspace_policy_gate_with_hierarchy(
+            &cfg.repos,
+            cfg.allow_write,
+            hierarchy.as_ref(),
+        );
         let mut step_arena = match StepArena::new(cfg.step_arena_bytes.max(64 * 1024), true) {
             Ok(a) => a,
             Err(e) => {
@@ -462,7 +500,12 @@ impl SessionDriver {
                 active_epoch += 1;
             }
 
-            let mut tail = VolatileTail::default();
+            let mut tail = VolatileTail {
+                active_checklist: hierarchy
+                    .as_ref()
+                    .and_then(ContextHierarchy::render_active_checklist),
+                ..VolatileTail::default()
+            };
             let is_terminal_turn = turn_idx + 1 == max_turns && turn_idx > 0;
             let use_vendor_tool_choice_none = is_terminal_turn
                 && match convergence {
@@ -999,16 +1042,51 @@ impl SessionDriver {
                             }
                         };
 
-                        let (mut res, ok, schema_err) = if let Some(extra) =
-                            extra_tools.as_deref_mut()
+                        let (mut res, ok, schema_err) = if call.name == "verify_milestone"
+                            && let Some(ref mut h) = hierarchy
+                        {
+                            match LinuxConfinedFs::new(&h.context_root) {
+                                Ok(mut h_fs) => {
+                                    let (out_json, ok) = execute_verify_milestone(
+                                        &mut h_fs,
+                                        sandbox,
+                                        h,
+                                        &args.canonical_json,
+                                        &lease_proof,
+                                        proof,
+                                        || match gate.evaluate(ResolvedArgs {
+                                            tool_name: String::from("verify_milestone_commit"),
+                                            call_id: format!("commit_{}", tc_id.0),
+                                            canonical_json: String::from("{}"),
+                                        }) {
+                                            GateDecision::Cleared { proof: cp, .. } => Ok(cp),
+                                            other => Err(format!(
+                                                "verify_milestone commit denied by PolicyGate: {other:?}"
+                                            )),
+                                        },
+                                    );
+                                    (out_json, ok, false)
+                                }
+                                Err(e) => (
+                                    json_error(&format!("hierarchy confined fs failed: {e:?}")),
+                                    false,
+                                    false,
+                                ),
+                            }
+                        } else if let Some(extra) = extra_tools.as_deref_mut()
                             && let Some(out) = extra.execute(&call.name, &args.canonical_json)
                         {
                             (out.result_json, out.ok, out.schema_error)
                         } else {
+                            let default_roots = hierarchy
+                                .as_ref()
+                                .map(|h| h.allowed_paths.as_slice())
+                                .unwrap_or(&[]);
                             execute_workspace_tool(
                                 &call.name,
                                 &args.canonical_json,
                                 &cfg.repos,
+                                default_roots,
                                 &step_arena,
                                 &mut spill_store,
                                 sandbox,
@@ -1193,7 +1271,7 @@ impl SessionDriver {
             error: last_err.clone(),
         });
 
-        SessionOutcome {
+        let mut outcome = SessionOutcome {
             status,
             custody: custody_str,
             fidelity: fidelity_str,
@@ -1211,8 +1289,95 @@ impl SessionDriver {
             final_visible,
             verified_read_paths,
             error: last_err,
+        };
+
+        if let Some(ref h) = hierarchy {
+            let comp_summary = compress_handoff_summary(
+                router,
+                &state,
+                &mut step_arena,
+                &proj_cfg,
+                &z1_prefix,
+                cfg,
+                &mut outcome.tokens,
+                &mut outcome.cost_nusd,
+                spent_nusd,
+            );
+            let handoff_md = build_deterministic_handoff(
+                Some(h),
+                &cfg.user_prompt,
+                &outcome,
+                comp_summary.as_deref(),
+            );
+            if let Err(err) =
+                write_handoff_atomic(&h.context_root, &h.handoff_rel_path, &handoff_md)
+            {
+                eprintln!("hexcore hierarchy warning: failed to write handoff: {err}");
+            }
         }
+
+        outcome
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compress_handoff_summary(
+    router: &mut ModelRouter<'_>,
+    state: &CoreState,
+    step_arena: &mut StepArena,
+    proj_cfg: &ProjectionConfig,
+    z1_prefix: &SessionPrefix,
+    cfg: &SessionConfig,
+    session_tokens: &mut TokenBreakdown,
+    task_cost: &mut u64,
+    spent_nusd: &AtomicU64,
+) -> Option<String> {
+    let compressor = router.compressor.as_deref_mut()?;
+    let branch = state.ledger.active_branch();
+    let last_rec = branch.last()?;
+    let (epoch, prior_summary, events_to_fold) = {
+        let ctx = project_context_in(
+            &state.ledger,
+            z1_prefix,
+            state.active_turn,
+            state.turn_status,
+            VolatileTail::default(),
+            proj_cfg,
+            &*step_arena,
+        )
+        .ok()?;
+        let mut prior = None;
+        let mut fold = Vec::new();
+        for entry in ctx.zone2_entries {
+            match entry {
+                DerivedTurnEntry::CompactionSummary { summary_utf8, .. } => {
+                    prior = Some(summary_utf8);
+                }
+                other => fold.push(other),
+            }
+        }
+        (ctx.cache_breakpoint.compaction_epoch, prior, fold)
+    };
+    let _ = step_arena.reset();
+    let req = CompactionRequest {
+        epoch,
+        covered_through_event: last_rec.id,
+        covered_through_seq: last_rec.seq,
+        prior_summary: prior_summary.as_deref(),
+        events_to_fold: &events_to_fold,
+        target_max_tokens: 200,
+        sampling: cfg.sampling,
+    };
+    let receipt = compressor.compress_span_dyn(req).ok()?;
+    session_tokens.accum_assign(&receipt.usage);
+    let comp_cost = cfg.pricing.cost_nusd(
+        receipt.usage.billed_input,
+        receipt.usage.cached_read,
+        receipt.usage.billed_output,
+    );
+    *task_cost = task_cost.saturating_add(comp_cost);
+    reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, 0, comp_cost);
+    Some(receipt.output.summary_utf8)
 }
 
 fn format_stop_reason(reason: &StopReason) -> String {
@@ -1930,6 +2095,270 @@ mod tests {
         assert_eq!(outcome.status, "ok", "outcome error: {:?}", outcome.error);
         assert_eq!(comp.calls, 1);
         assert_eq!(prompts.lock().unwrap()[1].cache_breakpoint_id, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn four_tier_hierarchy_preserves_z12_prefix_on_milestone_flip_and_handoffs_cold_boot() {
+        struct ToggleGateSandbox {
+            pass: bool,
+        }
+        impl OsSandboxPort for ToggleGateSandbox {
+            fn verify_confinement(&self) -> Result<ConfinementAttestation, SandboxError> {
+                Ok(ConfinementAttestation {
+                    platform: SandboxPlatform::LinuxBwrapLandlockSeccomp,
+                    filesystem_restricted: true,
+                    network_isolated: true,
+                    syscall_filtered: true,
+                    ptrace_disabled: true,
+                    core_dumps_disabled: true,
+                    env_secrets_scrubbed: true,
+                })
+            }
+            fn spawn_confined(
+                &mut self,
+                _cmd: ConfinedCommand,
+                _lease: &hexcore_kernel::lease::ActiveLeaseProof,
+                _gate: RuntimeGatedProof,
+                _confined: &SandboxConfinedProof,
+            ) -> Result<ConfinedOutput, SandboxError> {
+                Ok(ConfinedOutput {
+                    exit_code: if self.pass { 0 } else { 1 },
+                    stdout_preview: String::from("ok"),
+                    stderr_preview: if self.pass {
+                        String::new()
+                    } else {
+                        String::from("gate failed")
+                    },
+                    spilled_handle_id: None,
+                })
+            }
+        }
+
+        struct CapturingDeliberative {
+            steps: std::collections::VecDeque<Vec<ModelStreamDelta>>,
+            prompts: Arc<Mutex<Vec<StratifiedPrompt>>>,
+            desc: ModelDescriptor,
+        }
+        impl StochasticModelPort for CapturingDeliberative {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.desc
+            }
+            fn model_fingerprint(&self) -> &str {
+                "capturing-delib"
+            }
+        }
+        impl DeliberativeStreamPort for CapturingDeliberative {
+            type Err = ModelPortError;
+            type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelPortError>>;
+            fn stream_turn(
+                &mut self,
+                prompt: &StratifiedPrompt,
+                _tool_grammar: ToolGrammarMode<'_>,
+                _sampling: SamplingPolicy,
+            ) -> Result<Self::Stream, Self::Err> {
+                self.prompts.lock().unwrap().push(prompt.clone());
+                let items = self.steps.pop_front().unwrap_or_default();
+                Ok(items.into_iter().map(Ok).collect::<Vec<_>>().into_iter())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("hexcore-rt-hier-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".hexcore/state")).expect("mkdir .hexcore");
+        fs::create_dir_all(base.join("allowed")).expect("mkdir allowed");
+        fs::create_dir_all(base.join("other")).expect("mkdir other");
+        fs::create_dir_all(base.join("secrets")).expect("mkdir secrets");
+        fs::write(base.join("allowed/code.rs"), "pub fn ok() {}\n").expect("write allowed");
+        fs::write(base.join("other/outside.rs"), "pub fn out() {}\n").expect("write other");
+        fs::write(base.join("secrets/key.txt"), "secret\n").expect("write secret");
+        fs::write(
+            base.join(".hexcore/MISSION.md"),
+            "# Mission\nKeep invariants intact.\n\nOut of Scope:\n- secrets/\n",
+        )
+        .expect("write mission");
+        fs::write(
+            base.join(".hexcore/INITIATIVE.md"),
+            "# Initiative\n\nAllowed Paths:\n- allowed/\n",
+        )
+        .expect("write init");
+        fs::write(
+            base.join(".hexcore/MILESTONES.md"),
+            "- [ ] M1: Check allowed (`cargo test`)\n",
+        )
+        .expect("write milestones");
+
+        let canon_base = fs::canonicalize(&base).expect("canon");
+        let h1 = ContextHierarchy::load_from_dir(&canon_base)
+            .expect("load")
+            .expect("present");
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), canon_base.clone());
+
+        // Session 1:
+        // - Turn 0 tries out-of-scope read, outside-Allowed-Paths patch_apply, direct MILESTONES.md edit,
+        //   scoped search_files (subpath omitted -> scans only `allowed/`), and passing verify_milestone.
+        // - Turn 1 verifies Zone 1 is identical and Zone 2 is monotonic even after MILESTONES.md flipped [ ] -> [x] in Zone 3!
+        let prompts_s1 = Arc::new(Mutex::new(Vec::new()));
+        let mut delib_s1 = CapturingDeliberative {
+            steps: std::collections::VecDeque::from([
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("c1"),
+                        tool_name: String::from("read_slice"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"app\",\"rel_path\":\"secrets/key.txt\"}",
+                        ),
+                    },
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 1,
+                        call_id: String::from("c2"),
+                        tool_name: String::from("patch_apply"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"app\",\"rel_path\":\"other/outside.rs\",\"hunks\":[{\"search\":\"out\",\"replace\":\"x\"}]}",
+                        ),
+                    },
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 2,
+                        call_id: String::from("c3"),
+                        tool_name: String::from("patch_apply"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"app\",\"rel_path\":\".hexcore/MILESTONES.md\",\"hunks\":[{\"search\":\"[ ]\",\"replace\":\"[x]\"}]}",
+                        ),
+                    },
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 3,
+                        call_id: String::from("c4"),
+                        tool_name: String::from("search_files"),
+                        json_args_fragment: String::from("{\"repo\":\"app\",\"glob\":\"**/*.rs\"}"),
+                    },
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 4,
+                        call_id: String::from("c5"),
+                        tool_name: String::from("verify_milestone"),
+                        json_args_fragment: String::from("{}"),
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from("Milestone M1 verified.")),
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ],
+            ]),
+            prompts: Arc::clone(&prompts_s1),
+            desc: ModelDescriptor::default(),
+        };
+
+        let mut router_s1 = ModelRouter::new(&mut delib_s1);
+        let mut cfg_s1 = SessionConfig::new(
+            "hier-1",
+            "You are HexCore.",
+            "Run milestone M1.",
+            "fake",
+            "llm-fake",
+            3,
+            0,
+            repos.clone(),
+            true,
+            true,
+        );
+        cfg_s1.hierarchy = Some(h1);
+        let spent = AtomicU64::new(0);
+        let telemetry = TestTelemetry::default();
+        let mut sbx_ok = ToggleGateSandbox { pass: true };
+
+        let out_s1 = SessionDriver::run_with_sandbox(
+            &mut router_s1,
+            &cfg_s1,
+            &spent,
+            &telemetry,
+            None,
+            None,
+            &mut sbx_ok,
+        );
+        assert_eq!(out_s1.status, "ok", "err={:?}", out_s1.error);
+        assert!(out_s1.trajectory[0].tool_executions[0].policy_denied);
+        assert!(out_s1.trajectory[0].tool_executions[1].policy_denied);
+        assert!(out_s1.trajectory[0].tool_executions[2].policy_denied);
+        assert!(out_s1.trajectory[0].tool_executions[3].ok);
+        assert!(
+            out_s1.trajectory[0].tool_executions[3]
+                .result_json
+                .contains("allowed/code.rs")
+        );
+        assert!(
+            !out_s1.trajectory[0].tool_executions[3]
+                .result_json
+                .contains("other/outside.rs")
+        );
+        assert!(out_s1.trajectory[0].tool_executions[4].ok);
+        assert!(
+            fs::read_to_string(canon_base.join(".hexcore/MILESTONES.md"))
+                .unwrap()
+                .contains("- [x] M1:")
+        );
+
+        let captured_s1 = prompts_s1.lock().unwrap();
+        assert_eq!(captured_s1.len(), 2);
+        // Zone 1 bytes are byte-for-byte identical across `[ ] -> [x]` flip!
+        assert_eq!(
+            captured_s1[0].zone1_immutable_prefix,
+            captured_s1[1].zone1_immutable_prefix
+        );
+        // Zone 2 is strictly append-only across the milestone flip!
+        assert!(
+            captured_s1[1]
+                .zone2_event_surface
+                .starts_with(&captured_s1[0].zone2_event_surface)
+        );
+        // Zone 3 checklist flipped from `[ ]` in turn 0 to `[x]` in turn 1!
+        let z3_t0 = String::from_utf8_lossy(&captured_s1[0].zone3_volatile_tail);
+        let z3_t1 = String::from_utf8_lossy(&captured_s1[1].zone3_volatile_tail);
+        assert!(z3_t0.contains("- [ ] M1:"));
+        assert!(z3_t1.contains("- [x] M1:"));
+
+        // Teardown wrote <=200-word state/session_handoff.md with Dead Ends Tried.
+        let handoff_path = canon_base.join(".hexcore/state/session_handoff.md");
+        let handoff_text = fs::read_to_string(&handoff_path).expect("handoff written");
+        assert!(handoff_text.split_whitespace().count() <= crate::hierarchy::MAX_HANDOFF_WORDS);
+        assert!(handoff_text.contains("## Dead Ends Tried"));
+        assert!(handoff_text.contains("read_slice") || handoff_text.contains("patch_apply"));
+
+        // Session 2 cold-boots from state/session_handoff.md into Turn 1 Zone 2!
+        let h2 = ContextHierarchy::load_from_dir(&canon_base)
+            .expect("reload")
+            .expect("present");
+        assert!(h2.handoff_markdown.is_some());
+        let prompts_s2 = Arc::new(Mutex::new(Vec::new()));
+        let mut delib_s2 = CapturingDeliberative {
+            steps: std::collections::VecDeque::from([vec![
+                ModelStreamDelta::VisibleTextDelta(String::from("Resumed.")),
+                ModelStreamDelta::Terminal(StopReason::EndTurn),
+            ]]),
+            prompts: Arc::clone(&prompts_s2),
+            desc: ModelDescriptor::default(),
+        };
+        let mut router_s2 = ModelRouter::new(&mut delib_s2);
+        let mut cfg_s2 = SessionConfig::new(
+            "hier-2",
+            "You are HexCore.",
+            "Continue work.",
+            "fake",
+            "llm-fake",
+            2,
+            0,
+            repos,
+            false,
+            true,
+        );
+        cfg_s2.hierarchy = Some(h2);
+        let out_s2 = SessionDriver::run(&mut router_s2, &cfg_s2, &spent, &telemetry, None, None);
+        assert_eq!(out_s2.status, "ok");
+        let captured_s2 = prompts_s2.lock().unwrap();
+        let z2_s2 = String::from_utf8_lossy(&captured_s2[0].zone2_event_surface);
+        assert!(z2_s2.contains("Prior Session Handoff"));
 
         let _ = fs::remove_dir_all(&base);
     }

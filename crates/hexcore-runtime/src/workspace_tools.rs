@@ -28,6 +28,8 @@ use hexcore_workspace::read::{
 use hexcore_workspace::search::{self, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_HITS, SearchOptions};
 use hexcore_workspace::{SpillHandle, SpillLineWindow, SpillStore, WorkspaceError, WorkspaceTools};
 
+use crate::hierarchy::{ContextHierarchy, HierarchyPolicyEvaluator};
+
 /// Bridges `hexcore_arena::SessionSpillStore` into `hexcore_workspace::SpillStore`
 /// without introducing a lateral adapter dependency (`xtask arch` Rule 3).
 pub struct ArenaSpillBridge<'a>(pub &'a mut SessionSpillStore);
@@ -321,11 +323,27 @@ pub fn build_workspace_policy_gate(
     repos: &BTreeMap<String, PathBuf>,
     allow_write: bool,
 ) -> PolicyGate {
+    build_workspace_policy_gate_with_hierarchy(repos, allow_write, None)
+}
+
+/// Builds a [`PolicyGate`] with optional `.hexcore/` `Out of Scope` and `Allowed Paths` rules.
+#[must_use]
+pub fn build_workspace_policy_gate_with_hierarchy(
+    repos: &BTreeMap<String, PathBuf>,
+    allow_write: bool,
+    hierarchy: Option<&ContextHierarchy>,
+) -> PolicyGate {
     let mut gate = PolicyGate::new();
     gate.register(Box::new(WorkspacePolicyEvaluator {
         allowed_repos: repos.keys().cloned().collect(),
         allow_write,
     }));
+    if let Some(h) = hierarchy {
+        gate.register(Box::new(HierarchyPolicyEvaluator {
+            out_of_scope_prefixes: h.out_of_scope_prefixes.clone(),
+            allowed_paths: h.allowed_paths.clone(),
+        }));
+    }
     gate
 }
 
@@ -569,6 +587,7 @@ pub(crate) fn execute_workspace_tool<S: OsSandboxPort>(
     name: &str,
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
+    default_search_roots: &[String],
     step_arena: &StepArena,
     spill: &mut SessionSpillStore,
     sandbox: &mut S,
@@ -580,9 +599,9 @@ pub(crate) fn execute_workspace_tool<S: OsSandboxPort>(
         "read_slice" => exec_read_slice(args_json, repos, verified_read_paths),
         "read_batch" => exec_read_batch(args_json, repos, verified_read_paths),
         "read_outline" => exec_read_outline(args_json, repos, verified_read_paths),
-        "search_literals" => exec_search_literals(args_json, repos),
-        "search_regex" => exec_search_regex(args_json, repos),
-        "search_files" => exec_search_files(args_json, repos),
+        "search_literals" => exec_search_literals(args_json, repos, default_search_roots),
+        "search_regex" => exec_search_regex(args_json, repos, default_search_roots),
+        "search_files" => exec_search_files(args_json, repos, default_search_roots),
         "patch_validate" => exec_patch_validate(args_json, repos, step_arena),
         "patch_apply" => exec_patch_apply(args_json, repos, step_arena, lease_proof, gate_proof),
         "exec_command" => {
@@ -781,24 +800,30 @@ fn exec_read_outline(
     }
 }
 
-fn parse_search_options(parsed: &Json) -> SearchOptions {
-    let subpath = parsed
-        .field("subpath")
-        .and_then(Json::as_str)
-        .unwrap_or(".")
-        .to_owned();
-    let max_hits = parsed
+fn search_subpaths(parsed: &Json, default_search_roots: &[String]) -> Vec<String> {
+    match parsed.field("subpath").and_then(Json::as_str) {
+        Some(sub) if sub.trim() != "." && !sub.trim().is_empty() => vec![sub.to_owned()],
+        _ if !default_search_roots.is_empty() => default_search_roots.to_vec(),
+        _ => vec![String::from(".")],
+    }
+}
+
+fn parse_search_options(subpath: String, max_hits: usize) -> SearchOptions {
+    SearchOptions {
+        subpath,
+        max_hits: max_hits.clamp(1, DEFAULT_MAX_HITS),
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        respect_gitignore: true,
+    }
+}
+
+fn requested_max_hits(parsed: &Json) -> usize {
+    parsed
         .field("max_hits")
         .and_then(Json::as_u64_lenient)
         .map_or(DEFAULT_MAX_HITS, |n| {
             (n as usize).clamp(1, DEFAULT_MAX_HITS)
-        });
-    SearchOptions {
-        subpath,
-        max_hits,
-        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-        respect_gitignore: true,
-    }
+        })
 }
 
 fn format_search_hits(alias: &str, hits: &[search::SearchHit]) -> String {
@@ -822,6 +847,7 @@ fn format_search_hits(alias: &str, hits: &[search::SearchHit]) -> String {
 fn exec_search_literals(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
+    default_search_roots: &[String],
 ) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
@@ -851,19 +877,35 @@ fn exec_search_literals(
         .field("case_insensitive")
         .and_then(Json::as_bool)
         .unwrap_or(true);
-    let opts = parse_search_options(&parsed);
+    let max_hits = requested_max_hits(&parsed);
+    let subpaths = search_subpaths(&parsed, default_search_roots);
     let tools = match open_tools_for_repo(root) {
         Ok(t) => t,
         Err(e) => return (json_error(&e), false, false),
     };
     let pat_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
-    match search::literals(&tools, &pat_refs, case_insensitive, &opts) {
-        Ok(hits) => (format_search_hits(alias, &hits), true, false),
-        Err(err) => (json_error(&err.to_string()), false, false),
+    let mut all_hits = Vec::new();
+    for subpath in subpaths {
+        let rem = max_hits.saturating_sub(all_hits.len());
+        if rem == 0 {
+            break;
+        }
+        let opts = parse_search_options(subpath, rem);
+        match search::literals(&tools, &pat_refs, case_insensitive, &opts) {
+            Ok(hits) => all_hits.extend(hits),
+            Err(WorkspaceError::Sandbox(hexcore_ports::containment::SandboxError::NotFound(_)))
+                if !default_search_roots.is_empty() => {}
+            Err(err) => return (json_error(&err.to_string()), false, false),
+        }
     }
+    (format_search_hits(alias, &all_hits), true, false)
 }
 
-fn exec_search_regex(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (String, bool, bool) {
+fn exec_search_regex(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    default_search_roots: &[String],
+) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
@@ -874,18 +916,34 @@ fn exec_search_regex(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (Str
     let Some(pattern) = parsed.field("pattern").and_then(Json::as_str) else {
         return (json_error("missing `pattern`"), false, true);
     };
-    let opts = parse_search_options(&parsed);
+    let max_hits = requested_max_hits(&parsed);
+    let subpaths = search_subpaths(&parsed, default_search_roots);
     let tools = match open_tools_for_repo(root) {
         Ok(t) => t,
         Err(e) => return (json_error(&e), false, false),
     };
-    match search::regex(&tools, pattern, &opts) {
-        Ok(hits) => (format_search_hits(alias, &hits), true, false),
-        Err(err) => (json_error(&err.to_string()), false, false),
+    let mut all_hits = Vec::new();
+    for subpath in subpaths {
+        let rem = max_hits.saturating_sub(all_hits.len());
+        if rem == 0 {
+            break;
+        }
+        let opts = parse_search_options(subpath, rem);
+        match search::regex(&tools, pattern, &opts) {
+            Ok(hits) => all_hits.extend(hits),
+            Err(WorkspaceError::Sandbox(hexcore_ports::containment::SandboxError::NotFound(_)))
+                if !default_search_roots.is_empty() => {}
+            Err(err) => return (json_error(&err.to_string()), false, false),
+        }
     }
+    (format_search_hits(alias, &all_hits), true, false)
 }
 
-fn exec_search_files(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (String, bool, bool) {
+fn exec_search_files(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    default_search_roots: &[String],
+) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
     };
@@ -896,27 +954,37 @@ fn exec_search_files(args_json: &str, repos: &BTreeMap<String, PathBuf>) -> (Str
     let Some(glob) = parsed.field("glob").and_then(Json::as_str) else {
         return (json_error("missing `glob`"), false, true);
     };
-    let opts = parse_search_options(&parsed);
+    let max_hits = requested_max_hits(&parsed);
+    let subpaths = search_subpaths(&parsed, default_search_roots);
     let tools = match open_tools_for_repo(root) {
         Ok(t) => t,
         Err(e) => return (json_error(&e), false, false),
     };
-    match search::files(&tools, glob, &opts) {
-        Ok(files) => {
-            let mut out = String::from("{\"ok\":true,\"repo\":");
-            push_json_escaped(&mut out, alias);
-            out.push_str(",\"files\":[");
-            for (idx, f) in files.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                push_json_escaped(&mut out, f);
-            }
-            out.push_str("]}");
-            (out, true, false)
+    let mut all_files = Vec::new();
+    for subpath in subpaths {
+        let rem = max_hits.saturating_sub(all_files.len());
+        if rem == 0 {
+            break;
         }
-        Err(err) => (json_error(&err.to_string()), false, false),
+        let opts = parse_search_options(subpath, rem);
+        match search::files(&tools, glob, &opts) {
+            Ok(files) => all_files.extend(files),
+            Err(WorkspaceError::Sandbox(hexcore_ports::containment::SandboxError::NotFound(_)))
+                if !default_search_roots.is_empty() => {}
+            Err(err) => return (json_error(&err.to_string()), false, false),
+        }
     }
+    let mut out = String::from("{\"ok\":true,\"repo\":");
+    push_json_escaped(&mut out, alias);
+    out.push_str(",\"files\":[");
+    for (idx, f) in all_files.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped(&mut out, f);
+    }
+    out.push_str("]}");
+    (out, true, false)
 }
 
 fn parse_hunks(parsed: &Json) -> Result<Vec<PatchHunk>, (String, bool, bool)> {
@@ -1300,6 +1368,7 @@ mod tests {
             "search_regex",
             "{\"pattern\":\"fn beta_fn\"}",
             &repos,
+            &[],
             &step_arena,
             &mut spill,
             &mut sbx,
@@ -1321,6 +1390,7 @@ mod tests {
             "read_batch",
             "{\"requests\":[{\"rel_path\":\"src/lib.rs\"}]}",
             &repos,
+            &[],
             &step_arena,
             &mut spill,
             &mut sbx,
@@ -1345,6 +1415,7 @@ mod tests {
             "patch_validate",
             "{\"rel_path\":\"src/lib.rs\",\"hunks\":[{\"search\":\"    10\",\"replace\":\"    99\"}]}",
             &repos,
+            &[],
             &step_arena,
             &mut spill,
             &mut sbx,
@@ -1355,11 +1426,12 @@ mod tests {
         assert!(val_ok);
         assert!(val_json.contains("+    99"));
 
-        let (lit_json, lit_ok, _) = exec_search_literals("{\"patterns\":[\"beta_fn\"]}", &repos);
+        let (lit_json, lit_ok, _) =
+            exec_search_literals("{\"patterns\":[\"beta_fn\"]}", &repos, &[]);
         assert!(lit_ok);
         assert!(lit_json.contains("src/lib.rs"));
 
-        let (files_json, files_ok, _) = exec_search_files("{\"glob\":\"**/*.rs\"}", &repos);
+        let (files_json, files_ok, _) = exec_search_files("{\"glob\":\"**/*.rs\"}", &repos, &[]);
         assert!(files_ok);
         assert!(files_json.contains("src/lib.rs"));
 

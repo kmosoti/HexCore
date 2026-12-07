@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod credentials;
+pub mod hierarchy;
 pub mod pricing;
 pub mod session;
 pub mod workspace_tools;
@@ -17,6 +18,11 @@ pub use credentials::{
     resolve_api_key_noninteractive, store_provider_key, zeroize_string,
 };
 pub use hexcore_kernel::context::{ConvergencePolicy, ModelDialect};
+pub use hierarchy::{
+    ContextHierarchy, MAX_HANDOFF_WORDS, MAX_MISSION_BYTES, MilestoneItem,
+    build_deterministic_handoff, enforce_handoff_word_limit, scaffold_context_dir,
+    verify_milestone_tool_spec, write_handoff_atomic,
+};
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use session::{
     ExtraToolHandler, ExtraToolOutput, ModelRouter, SessionConfig, SessionDriver, SessionOutcome,

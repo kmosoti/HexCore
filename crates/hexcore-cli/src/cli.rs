@@ -43,6 +43,18 @@ pub struct ModelsOptions {
     pub filter: Option<String>,
 }
 
+/// Context hierarchy management subcommands (`hexcore context ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextCommand {
+    Init {
+        dir: Option<String>,
+        initiative: Option<String>,
+    },
+    Status {
+        dir: Option<String>,
+    },
+}
+
 /// Options for `hexcore run` (or shorthand `hexcore "<prompt>"`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunOptions {
@@ -65,16 +77,19 @@ pub struct RunOptions {
     pub budget_usd: f64,
     pub fabric_socket: Option<String>,
     pub no_fabric: bool,
+    pub context_dir: Option<String>,
+    pub no_hierarchy: bool,
 }
 
-/// Driving surface, auth/config/models command, or internal sandbox re-exec mode.
+/// Driving surface, auth/config/models/context command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
     Tui,
-    Run(RunOptions),
+    Run(Box<RunOptions>),
     Ci { work_item: String, llm_fake: bool },
     Auth(AuthCommand),
     Config(ConfigCommand),
+    Context(ContextCommand),
     Models(ModelsOptions),
     Rpc,
     Mcp,
@@ -120,6 +135,7 @@ where
         }
         "auth" => parse_auth(iter),
         "config" => parse_config(iter),
+        "context" => parse_context(iter),
         "models" => parse_models(iter),
         "run" => parse_run(iter, None),
         "ci" => parse_ci(iter),
@@ -344,6 +360,55 @@ where
     })))
 }
 
+fn parse_context<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Ok(CliAction::Execute(CliMode::Context(
+            ContextCommand::Status { dir: None },
+        )));
+    };
+    match sub.as_str() {
+        "init" => {
+            let mut dir = None;
+            let mut initiative = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--dir" => {
+                        dir = Some(iter.next().ok_or("--dir requires a directory path")?);
+                    }
+                    "--initiative" => {
+                        initiative = Some(iter.next().ok_or("--initiative requires a slug")?);
+                    }
+                    other => return Err(format!("unknown flag for `context init`: `{other}`")),
+                }
+            }
+            Ok(CliAction::Execute(CliMode::Context(ContextCommand::Init {
+                dir,
+                initiative,
+            })))
+        }
+        "status" => {
+            let mut dir = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--dir" => {
+                        dir = Some(iter.next().ok_or("--dir requires a directory path")?);
+                    }
+                    other => return Err(format!("unknown flag for `context status`: `{other}`")),
+                }
+            }
+            Ok(CliAction::Execute(CliMode::Context(
+                ContextCommand::Status { dir },
+            )))
+        }
+        other => Err(format!(
+            "unknown context subcommand `{other}`; expected `init` or `status`"
+        )),
+    }
+}
+
 fn parse_run<I>(mut iter: I, initial_prompt: Option<String>) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
@@ -366,6 +431,8 @@ where
     let mut budget_usd = 1.00_f64;
     let mut fabric_socket = None;
     let mut no_fabric = false;
+    let mut context_dir = None;
+    let mut no_hierarchy = false;
     let mut prompt = initial_prompt;
 
     while let Some(arg) = iter.next() {
@@ -377,6 +444,13 @@ where
             "--no-reasoning" => show_reasoning = Some(false),
             "--allow-write" => allow_write = true,
             "--no-fabric" => no_fabric = true,
+            "--no-hierarchy" => no_hierarchy = true,
+            "--context-dir" => {
+                context_dir = Some(
+                    iter.next()
+                        .ok_or("--context-dir requires a directory path")?,
+                );
+            }
             "--provider" => {
                 let raw = iter
                     .next()
@@ -493,7 +567,7 @@ where
         return Err(String::from("missing required <prompt> argument"));
     };
 
-    Ok(CliAction::Execute(CliMode::Run(RunOptions {
+    Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
         prompt,
         llm_fake,
         provider,
@@ -513,7 +587,9 @@ where
         budget_usd,
         fabric_socket,
         no_fabric,
-    })))
+        context_dir,
+        no_hierarchy,
+    }))))
 }
 
 fn parse_ci<I>(iter: I) -> Result<CliAction, String>
@@ -601,10 +677,12 @@ pub const fn usage_text() -> &'static str {
         "  hexcore auth <set [fireworks|local] | status | clear [fireworks|local]>\n",
         "  hexcore models [--provider fireworks|local] [--base-url <url>] [--filter <substr>]\n",
         "  hexcore config <show | set [--provider ...] [--model ...] [--service-tier ...] ... | clear>\n",
+        "  hexcore context <init [--dir <path>] [--initiative <slug>] | status [--dir <path>]>\n",
         "  hexcore run [--llm-fake] [--provider fireworks|local] [--base-url <url>]\n",
         "              [--model <id>] [--service-tier standard|spot|priority]\n",
         "              [--spot-fallback none|standard] [--max-retries <n>]\n",
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
+        "              [--context-dir <dir> | --no-hierarchy]\n",
         "              [--budget-usd <usd>] [--fabric-socket <sock> | --no-fabric]\n",
         "              [--system <text>] [--max-tokens <n>] [--ask-key] [--save-key]\n",
         "              [--show-reasoning | --no-reasoning] <prompt>\n",
@@ -618,8 +696,8 @@ mod tests {
     use llm_openai_compat::{ProviderPreset, ServiceTier, SpotFallback};
 
     use super::{
-        AuthCommand, CliAction, CliMode, ConfigCommand, ModelsOptions, RunOptions, parse_args,
-        scrub_child_env_allowlist,
+        AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, ModelsOptions, RunOptions,
+        parse_args, scrub_child_env_allowlist,
     };
 
     #[test]
@@ -630,7 +708,7 @@ mod tests {
         );
         assert_eq!(
             parse_args(["Explain HexCore"].into_iter().map(str::to_owned)),
-            Ok(CliAction::Execute(CliMode::Run(RunOptions {
+            Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
                 prompt: String::from("Explain HexCore"),
                 llm_fake: false,
                 provider: None,
@@ -650,7 +728,9 @@ mod tests {
                 budget_usd: 1.00,
                 fabric_socket: None,
                 no_fabric: false,
-            })))
+                context_dir: None,
+                no_hierarchy: false,
+            }))))
         );
         assert_eq!(
             parse_args(
@@ -662,6 +742,8 @@ mod tests {
                     "--max-turns",
                     "12",
                     "--allow-write",
+                    "--context-dir",
+                    ".",
                     "--budget-usd",
                     "0.25",
                     "--no-fabric",
@@ -670,7 +752,7 @@ mod tests {
                 .into_iter()
                 .map(str::to_owned)
             ),
-            Ok(CliAction::Execute(CliMode::Run(RunOptions {
+            Ok(CliAction::Execute(CliMode::Run(Box::new(RunOptions {
                 prompt: String::from("audit repo"),
                 llm_fake: true,
                 provider: None,
@@ -690,6 +772,19 @@ mod tests {
                 budget_usd: 0.25,
                 fabric_socket: None,
                 no_fabric: true,
+                context_dir: Some(String::from(".")),
+                no_hierarchy: false,
+            }))))
+        );
+        assert_eq!(
+            parse_args(
+                ["context", "init", "--dir", ".", "--initiative", "alpha"]
+                    .into_iter()
+                    .map(str::to_owned)
+            ),
+            Ok(CliAction::Execute(CliMode::Context(ContextCommand::Init {
+                dir: Some(String::from(".")),
+                initiative: Some(String::from("alpha")),
             })))
         );
         assert_eq!(
