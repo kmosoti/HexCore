@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::thread;
 
 use hexcore_ports::containment::SandboxBootstrapPort;
@@ -24,6 +25,7 @@ use hexcore_runtime::{
     SurfaceChannel, canonicalize_repos, scaffold_context_dir,
 };
 use hexcore_surface_tui::{TuiConfig, run_tui};
+use hexcore_surface_web::{WebSurfaceConfig, generate_session_token, run_web_surface};
 use llm_fake::{FakeLlmAdapter, FakeToolCall, FakeTurnScript};
 use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier,
@@ -34,7 +36,7 @@ use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 use crate::bootstrap::CliSandboxBootstrap;
 use crate::cli::{
     AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, ModelsOptions, RunOptions,
-    TuiOptions,
+    ServeOptions, TuiOptions,
 };
 
 const DEFAULT_SYSTEM_PROMPT: &str =
@@ -110,6 +112,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("hexcore tui error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Execute(CliMode::Serve(opts)) => match dispatch_serve(*opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hexcore serve error: {err}");
                 ExitCode::FAILURE
             }
         },
@@ -828,6 +837,230 @@ where
         let mut evt_handle = channel.clone();
         ui_result = run_tui(tui_cfg, &mut sub_handle, &mut evt_handle)
             .map_err(|e| format!("terminal UI error: {e}"));
+    });
+    ui_result
+}
+
+fn dispatch_serve(serve_opts: ServeOptions) -> Result<(), String> {
+    let bind_addr: SocketAddr = serve_opts
+        .bind
+        .parse()
+        .map_err(|e| format!("invalid --bind address `{}`: {e}", serve_opts.bind))?;
+    let session_token =
+        generate_session_token().map_err(|e| format!("failed to generate CSPRNG token: {e}"))?;
+    let opts = serve_opts.session;
+    let saved = config::default_config_path()
+        .and_then(|p| config::load_config(&p))
+        .unwrap_or_default();
+
+    let telemetry: Arc<dyn TelemetryPort> = if opts.no_fabric {
+        Arc::new(NoopTelemetryPort)
+    } else if let Some(sock) = resolve_spindle_socket(opts.fabric_socket.as_deref()) {
+        match FabricSpindlePipeline::connect(&sock, "hexcore-serve") {
+            Ok(pipeline) => Arc::new(pipeline),
+            Err(err) => {
+                if opts.fabric_socket.is_some() {
+                    return Err(err);
+                }
+                Arc::new(NoopTelemetryPort)
+            }
+        }
+    } else {
+        Arc::new(NoopTelemetryPort)
+    };
+
+    let repos = canonicalize_repos(&opts.repos)?;
+    let hierarchy = if opts.no_hierarchy {
+        None
+    } else {
+        let cwd = env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
+        ContextHierarchy::discover(opts.context_dir.as_deref().map(Path::new), &repos, &cwd)?
+    };
+    let max_tokens = opts.max_tokens.or(saved.max_tokens).unwrap_or(0);
+    let show_reasoning = opts
+        .show_reasoning
+        .or(saved.show_reasoning)
+        .unwrap_or(false);
+    let system = opts.system.as_deref().unwrap_or(if repos.is_empty() {
+        DEFAULT_SYSTEM_PROMPT
+    } else {
+        WORKSPACE_SYSTEM_PROMPT
+    });
+    let limit_nusd = if opts.budget_usd.is_finite() && opts.budget_usd > 0.0 {
+        (opts.budget_usd * 1_000_000_000.0) as u64
+    } else {
+        0
+    };
+    let posture_label = if opts.allow_write {
+        String::from("write-enabled")
+    } else {
+        String::from("read-only")
+    };
+
+    let work_item_id = WorkItemId(1);
+    let channel = SurfaceChannel::new(work_item_id, 64, 512);
+    let spent_nusd = AtomicU64::new(0);
+
+    if opts.llm_fake {
+        let mut fake = FakeLlmAdapter::new(32);
+        for idx in 1..=32u32 {
+            fake.push_script(FakeTurnScript::text(format!(
+                "[hexcore serve llm-fake] response #{idx}"
+            )));
+        }
+        let mut session_cfg = SessionConfig::new(
+            "cli-serve",
+            system,
+            "",
+            "fake",
+            "llm-fake",
+            opts.max_turns,
+            max_tokens,
+            repos,
+            opts.allow_write,
+            true,
+        );
+        session_cfg.limit_nusd = limit_nusd;
+        session_cfg.hierarchy = hierarchy;
+
+        let web_cfg = WebSurfaceConfig {
+            bind_addr,
+            allow_non_loopback: serve_opts.allow_non_loopback,
+            work_item_id: work_item_id.0,
+            provider_label: String::from("fake"),
+            model_label: String::from("llm-fake"),
+            posture_label,
+            show_reasoning,
+            session_token,
+        };
+        let res = run_web_with_worker(
+            &channel,
+            web_cfg,
+            &session_cfg,
+            &spent_nusd,
+            &*telemetry,
+            &mut fake,
+        );
+        let _ = telemetry.flush();
+        return res;
+    }
+
+    let preset = opts
+        .provider
+        .or(saved.provider)
+        .unwrap_or(ProviderPreset::Fireworks);
+    let api_key = credentials::resolve_api_key(preset, opts.ask_key, opts.save_key)?;
+    let mut cfg = OpenAiCompatConfig::from_preset(preset, api_key);
+    if let Some(url) = opts.base_url.or(saved.base_url) {
+        cfg.base_url = url;
+    }
+    if let Some(model) = opts.model.or(saved.model) {
+        cfg.model = model;
+    }
+    cfg.service_tier = opts
+        .service_tier
+        .or(saved.service_tier)
+        .unwrap_or(ServiceTier::Standard);
+    cfg.retry_policy = RetryPolicy {
+        max_capacity_retries: opts.max_retries.or(saved.max_retries).unwrap_or(3),
+        spot_fallback: opts
+            .spot_fallback
+            .or(saved.spot_fallback)
+            .unwrap_or(SpotFallback::None),
+        ..RetryPolicy::default()
+    };
+    let requested_model = cfg.model.clone();
+    let provider_url = cfg.base_url.clone();
+    let tier_label = cfg
+        .service_tier
+        .wire_value()
+        .unwrap_or("standard")
+        .to_owned();
+
+    let mut adapter =
+        OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
+    let mut session_cfg = SessionConfig::new(
+        "cli-serve",
+        system,
+        "",
+        &provider_url,
+        &requested_model,
+        opts.max_turns,
+        max_tokens,
+        repos,
+        opts.allow_write,
+        false,
+    );
+    session_cfg.service_tier_label = tier_label;
+    session_cfg.limit_nusd = limit_nusd;
+    session_cfg.hierarchy = hierarchy;
+
+    let web_cfg = WebSurfaceConfig {
+        bind_addr,
+        allow_non_loopback: serve_opts.allow_non_loopback,
+        work_item_id: work_item_id.0,
+        provider_label: preset.as_str().to_owned(),
+        model_label: requested_model,
+        posture_label,
+        show_reasoning,
+        session_token,
+    };
+    let res = run_web_with_worker(
+        &channel,
+        web_cfg,
+        &session_cfg,
+        &spent_nusd,
+        &*telemetry,
+        &mut adapter,
+    );
+    let _ = telemetry.flush();
+    res
+}
+
+fn run_web_with_worker<M>(
+    channel: &SurfaceChannel,
+    web_cfg: WebSurfaceConfig,
+    session_cfg: &SessionConfig,
+    spent_nusd: &AtomicU64,
+    telemetry: &dyn TelemetryPort,
+    model_port: &mut M,
+) -> Result<(), String>
+where
+    M: hexcore_ports::model::DynDeliberativePort + Send,
+{
+    let token_display = web_cfg.session_token.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut ui_result = Ok(());
+    thread::scope(|scope| {
+        let _shutdown_guard = channel.shutdown_guard();
+        let worker_chan = channel.clone();
+        scope.spawn(move || {
+            let mut router = ModelRouter::new(model_port);
+            InteractiveSurfaceDriver::run_loop(
+                &worker_chan,
+                &mut router,
+                session_cfg,
+                spent_nusd,
+                telemetry,
+            );
+        });
+
+        let sub_handle = channel.clone();
+        let evt_handle = channel.clone();
+        ui_result = run_web_surface(
+            web_cfg,
+            sub_handle,
+            evt_handle,
+            Arc::clone(&shutdown),
+            move |addr| {
+                println!("HexCore mobile web UI listening on http://{addr}");
+                println!("Session unlock token: {token_display}");
+                println!(
+                    "Secure mobile access (zero open ports): tailscale serve --https=443 http://{addr}"
+                );
+                println!("Press Ctrl+C to stop.");
+            },
+        );
     });
     ui_result
 }
