@@ -81,10 +81,62 @@ pub struct RunOptions {
     pub no_hierarchy: bool,
 }
 
+/// Options for interactive multi-turn `hexcore tui` (or bare `hexcore`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TuiOptions {
+    pub llm_fake: bool,
+    pub provider: Option<ProviderPreset>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub service_tier: Option<ServiceTier>,
+    pub spot_fallback: Option<SpotFallback>,
+    pub max_retries: Option<u32>,
+    pub system: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub ask_key: bool,
+    pub save_key: bool,
+    pub show_reasoning: Option<bool>,
+    pub repos: Vec<(String, String)>,
+    pub max_turns: usize,
+    pub allow_write: bool,
+    pub budget_usd: f64,
+    pub fabric_socket: Option<String>,
+    pub no_fabric: bool,
+    pub context_dir: Option<String>,
+    pub no_hierarchy: bool,
+}
+
+impl Default for TuiOptions {
+    fn default() -> Self {
+        Self {
+            llm_fake: false,
+            provider: None,
+            base_url: None,
+            model: None,
+            service_tier: None,
+            spot_fallback: None,
+            max_retries: None,
+            system: None,
+            max_tokens: None,
+            ask_key: false,
+            save_key: false,
+            show_reasoning: None,
+            repos: Vec::new(),
+            max_turns: 8,
+            allow_write: false,
+            budget_usd: 1.00,
+            fabric_socket: None,
+            no_fabric: false,
+            context_dir: None,
+            no_hierarchy: false,
+        }
+    }
+}
+
 /// Driving surface, auth/config/models/context command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
-    Tui,
+    Tui(Box<TuiOptions>),
     Run(Box<RunOptions>),
     Ci { work_item: String, llm_fake: bool },
     Auth(AuthCommand),
@@ -109,18 +161,13 @@ where
 {
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
-        return Ok(CliAction::Execute(CliMode::Tui));
+        return Ok(CliAction::Execute(CliMode::Tui(Box::default())));
     };
 
     match first.as_str() {
         "-h" | "--help" | "help" => Ok(CliAction::Help),
         "-V" | "--version" => Ok(CliAction::Version),
-        "tui" => {
-            if let Some(extra) = iter.next() {
-                return Err(format!("unexpected argument for `tui`: {extra}"));
-            }
-            Ok(CliAction::Execute(CliMode::Tui))
-        }
+        "tui" => parse_tui(iter),
         "rpc" => {
             if let Some(extra) = iter.next() {
                 return Err(format!("unexpected argument for `rpc`: {extra}"));
@@ -409,6 +456,43 @@ where
     }
 }
 
+fn parse_tui<I>(iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let CliAction::Execute(CliMode::Run(run)) = parse_run(iter, Some(String::new()))? else {
+        return Err(String::from("internal error parsing `tui` options"));
+    };
+    if !run.prompt.is_empty() {
+        return Err(format!(
+            "unexpected positional argument for `tui`: {}",
+            run.prompt
+        ));
+    }
+    Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+        llm_fake: run.llm_fake,
+        provider: run.provider,
+        base_url: run.base_url,
+        model: run.model,
+        service_tier: run.service_tier,
+        spot_fallback: run.spot_fallback,
+        max_retries: run.max_retries,
+        system: run.system,
+        max_tokens: run.max_tokens,
+        ask_key: run.ask_key,
+        save_key: run.save_key,
+        show_reasoning: run.show_reasoning,
+        repos: run.repos,
+        max_turns: run.max_turns,
+        allow_write: run.allow_write,
+        budget_usd: run.budget_usd,
+        fabric_socket: run.fabric_socket,
+        no_fabric: run.no_fabric,
+        context_dir: run.context_dir,
+        no_hierarchy: run.no_hierarchy,
+    }))))
+}
+
 fn parse_run<I>(mut iter: I, initial_prompt: Option<String>) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
@@ -687,7 +771,11 @@ pub const fn usage_text() -> &'static str {
         "              [--system <text>] [--max-tokens <n>] [--ask-key] [--save-key]\n",
         "              [--show-reasoning | --no-reasoning] <prompt>\n",
         "  hexcore ci [--llm-fake] <work_item>\n",
-        "  hexcore <tui | rpc | mcp>"
+        "  hexcore tui [--llm-fake] [--provider fireworks|local] [--model <id>]\n",
+        "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
+        "              [--context-dir <dir> | --no-hierarchy] [--budget-usd <usd>]\n",
+        "              [--show-reasoning | --no-reasoning]\n",
+        "  hexcore <rpc | mcp>"
     )
 }
 
@@ -697,14 +785,26 @@ mod tests {
 
     use super::{
         AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, ModelsOptions, RunOptions,
-        parse_args, scrub_child_env_allowlist,
+        TuiOptions, parse_args, scrub_child_env_allowlist,
     };
 
     #[test]
     fn parses_default_and_surface_modes() {
         assert_eq!(
             parse_args(Vec::<String>::new()),
-            Ok(CliAction::Execute(CliMode::Tui))
+            Ok(CliAction::Execute(CliMode::Tui(Box::default())))
+        );
+        assert_eq!(
+            parse_args(
+                ["tui", "--llm-fake", "--allow-write"]
+                    .into_iter()
+                    .map(str::to_owned)
+            ),
+            Ok(CliAction::Execute(CliMode::Tui(Box::new(TuiOptions {
+                llm_fake: true,
+                allow_write: true,
+                ..TuiOptions::default()
+            }))))
         );
         assert_eq!(
             parse_args(["Explain HexCore"].into_iter().map(str::to_owned)),

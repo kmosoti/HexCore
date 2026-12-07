@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use hexcore_kernel::ledger::{
+pub use hexcore_kernel::ledger::{
     EventId, RequestId, SessionEventRecord, SessionLedger, ToolCallId, TurnId, TurnStatus,
     WorkItemId,
 };

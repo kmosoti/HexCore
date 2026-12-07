@@ -11,6 +11,7 @@ members = [
     "adapters/telemetry-fabrico11y",
     "adapters/arena",
     "adapters/sandbox",
+    "adapters/surface-tui",
     "adapters/workspace",
     "xtask",
 ]
@@ -34,8 +35,11 @@ llm-openai-compat = { path = "adapters/llm-openai-compat" }
 telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
 hexcore-arena = { path = "adapters/arena" }
 hexcore-sandbox = { path = "adapters/sandbox" }
+hexcore-surface-tui = { path = "adapters/surface-tui" }
 hexcore-verification = { path = "adapters/verification" }
 hexcore-workspace = { path = "adapters/workspace" }
+ratatui = "0.29"
+crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 proptest = "1"

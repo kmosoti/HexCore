@@ -316,6 +316,12 @@ pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
             cached_input_nusd_per_token: 10,
             output_nusd_per_token: 200,
         }
+    } else if lower.contains("nemotron-3-ultra") {
+        PricingSchedule {
+            input_nusd_per_token: 600,
+            cached_input_nusd_per_token: 120,
+            output_nusd_per_token: 2_400,
+        }
     } else if lower.contains("glm-5p3-flash") && lower.contains("flex") {
         PricingSchedule {
             input_nusd_per_token: 75,
@@ -327,6 +333,12 @@ pub fn default_pricing_for_model(model_id: &str) -> PricingSchedule {
             input_nusd_per_token: 150,
             cached_input_nusd_per_token: 30,
             output_nusd_per_token: 500,
+        }
+    } else if lower.contains("deepseek-v4p1-flash") && lower.contains("flex") {
+        PricingSchedule {
+            input_nusd_per_token: 150,
+            cached_input_nusd_per_token: 3,
+            output_nusd_per_token: 600,
         }
     } else if lower.contains("deepseek-v4p1-flash") {
         PricingSchedule {
@@ -365,6 +377,11 @@ mod tests {
             default_pricing_for_model("accounts/fireworks/models/deepseek-v4p1-flash")
                 .cached_input_nusd_per_token,
             6
+        );
+        assert_eq!(
+            default_pricing_for_model("accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex")
+                .input_nusd_per_token,
+            150
         );
         assert_eq!(
             default_usable_input_tokens("accounts/fireworks/models/gpt-oss-120b"),

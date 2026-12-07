@@ -12,6 +12,7 @@ pub mod hierarchy;
 pub mod pricing;
 pub mod probes;
 pub mod session;
+pub mod surface_driver;
 pub mod workspace_tools;
 
 pub use config::{UserConfig, default_config_path, load_config, save_config};
@@ -28,9 +29,10 @@ pub use hierarchy::{
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use session::{
-    ExtraToolHandler, ExtraToolOutput, ModelRouter, SessionConfig, SessionDriver, SessionOutcome,
-    ToolExecTrace, TurnTrace,
+    ExtraToolHandler, ExtraToolOutput, ModelRouter, PersistentSession, SessionConfig,
+    SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,
 };
+pub use surface_driver::{InteractiveSurfaceDriver, SurfaceChannel};
 pub use workspace_tools::{
     ArenaSpillBridge, build_workspace_policy_gate, canonicalize_repos, is_safe_rel_path,
     resolve_confined_path, verify_citations, verify_grounded_citations, workspace_tool_specs,
