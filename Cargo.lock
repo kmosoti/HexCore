@@ -397,7 +397,6 @@ dependencies = [
  "hexcore-runtime",
  "hexcore-sandbox",
  "hexcore-surface-tui",
- "hexcore-surface-web",
  "libc",
  "llm-fake",
  "llm-openai-compat",
@@ -448,13 +447,6 @@ dependencies = [
  "crossterm",
  "hexcore-ports",
  "ratatui",
-]
-
-[[package]]
-name = "hexcore-surface-web"
-version = "0.1.0"
-dependencies = [
- "hexcore-ports",
 ]
 
 [[package]]
