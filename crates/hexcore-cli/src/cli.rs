@@ -133,31 +133,10 @@ impl Default for TuiOptions {
     }
 }
 
-/// Options for secure mobile-first web UI (`hexcore serve`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ServeOptions {
-    pub bind: String,
-    pub allow_non_loopback: bool,
-    pub tailscale_user: Option<String>,
-    pub session: TuiOptions,
-}
-
-impl Default for ServeOptions {
-    fn default() -> Self {
-        Self {
-            bind: String::from("127.0.0.1:8787"),
-            allow_non_loopback: false,
-            tailscale_user: None,
-            session: TuiOptions::default(),
-        }
-    }
-}
-
 /// Driving surface, auth/config/models/context command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
     Tui(Box<TuiOptions>),
-    Serve(Box<ServeOptions>),
     Run(Box<RunOptions>),
     Ci { work_item: String, llm_fake: bool },
     Auth(AuthCommand),
@@ -189,7 +168,6 @@ where
         "-h" | "--help" | "help" => Ok(CliAction::Help),
         "-V" | "--version" => Ok(CliAction::Version),
         "tui" => parse_tui(iter),
-        "serve" => parse_serve(iter),
         "rpc" => {
             if let Some(extra) = iter.next() {
                 return Err(format!("unexpected argument for `rpc`: {extra}"));
@@ -476,42 +454,6 @@ where
             "unknown context subcommand `{other}`; expected `init` or `status`"
         )),
     }
-}
-
-fn parse_serve<I>(mut iter: I) -> Result<CliAction, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut bind = String::from("127.0.0.1:8787");
-    let mut allow_non_loopback = false;
-    let mut tailscale_user = None;
-    let mut rest = Vec::new();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--bind" => {
-                bind = iter
-                    .next()
-                    .ok_or_else(|| String::from("--bind requires `<ip:port>`"))?;
-            }
-            "--allow-non-loopback" => allow_non_loopback = true,
-            "--tailscale-user" => {
-                tailscale_user = Some(
-                    iter.next()
-                        .ok_or_else(|| String::from("--tailscale-user requires `<login>`"))?,
-                );
-            }
-            _ => rest.push(arg),
-        }
-    }
-    let CliAction::Execute(CliMode::Tui(session)) = parse_tui(rest.into_iter())? else {
-        return Err(String::from("internal error parsing `serve` options"));
-    };
-    Ok(CliAction::Execute(CliMode::Serve(Box::new(ServeOptions {
-        bind,
-        allow_non_loopback,
-        tailscale_user,
-        session: *session,
-    }))))
 }
 
 fn parse_tui<I>(iter: I) -> Result<CliAction, String>
@@ -833,7 +775,6 @@ pub const fn usage_text() -> &'static str {
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
         "              [--context-dir <dir> | --no-hierarchy] [--budget-usd <usd>]\n",
         "              [--show-reasoning | --no-reasoning]\n",
-        "  hexcore serve [--bind 127.0.0.1:8787] [--tailscale-user <login>] [--allow-non-loopback] [tui flags...]\n",
         "  hexcore <rpc | mcp>"
     )
 }
@@ -844,7 +785,7 @@ mod tests {
 
     use super::{
         AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, ModelsOptions, RunOptions,
-        ServeOptions, TuiOptions, parse_args, scrub_child_env_allowlist,
+        TuiOptions, parse_args, scrub_child_env_allowlist,
     };
 
     #[test]
@@ -863,22 +804,6 @@ mod tests {
                 llm_fake: true,
                 allow_write: true,
                 ..TuiOptions::default()
-            }))))
-        );
-        assert_eq!(
-            parse_args(
-                ["serve", "--bind", "127.0.0.1:9090", "--llm-fake"]
-                    .into_iter()
-                    .map(str::to_owned)
-            ),
-            Ok(CliAction::Execute(CliMode::Serve(Box::new(ServeOptions {
-                bind: String::from("127.0.0.1:9090"),
-                allow_non_loopback: false,
-                tailscale_user: None,
-                session: TuiOptions {
-                    llm_fake: true,
-                    ..TuiOptions::default()
-                },
             }))))
         );
         assert_eq!(
