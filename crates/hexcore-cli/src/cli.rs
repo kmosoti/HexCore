@@ -138,6 +138,7 @@ impl Default for TuiOptions {
 pub struct ServeOptions {
     pub bind: String,
     pub allow_non_loopback: bool,
+    pub tailscale_user: Option<String>,
     pub session: TuiOptions,
 }
 
@@ -146,6 +147,7 @@ impl Default for ServeOptions {
         Self {
             bind: String::from("127.0.0.1:8787"),
             allow_non_loopback: false,
+            tailscale_user: None,
             session: TuiOptions::default(),
         }
     }
@@ -482,6 +484,7 @@ where
 {
     let mut bind = String::from("127.0.0.1:8787");
     let mut allow_non_loopback = false;
+    let mut tailscale_user = None;
     let mut rest = Vec::new();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -491,6 +494,12 @@ where
                     .ok_or_else(|| String::from("--bind requires `<ip:port>`"))?;
             }
             "--allow-non-loopback" => allow_non_loopback = true,
+            "--tailscale-user" => {
+                tailscale_user = Some(
+                    iter.next()
+                        .ok_or_else(|| String::from("--tailscale-user requires `<login>`"))?,
+                );
+            }
             _ => rest.push(arg),
         }
     }
@@ -500,6 +509,7 @@ where
     Ok(CliAction::Execute(CliMode::Serve(Box::new(ServeOptions {
         bind,
         allow_non_loopback,
+        tailscale_user,
         session: *session,
     }))))
 }
@@ -823,7 +833,7 @@ pub const fn usage_text() -> &'static str {
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
         "              [--context-dir <dir> | --no-hierarchy] [--budget-usd <usd>]\n",
         "              [--show-reasoning | --no-reasoning]\n",
-        "  hexcore serve [--bind 127.0.0.1:8787] [--allow-non-loopback] [tui flags...]\n",
+        "  hexcore serve [--bind 127.0.0.1:8787] [--tailscale-user <login>] [--allow-non-loopback] [tui flags...]\n",
         "  hexcore <rpc | mcp>"
     )
 }
@@ -864,6 +874,7 @@ mod tests {
             Ok(CliAction::Execute(CliMode::Serve(Box::new(ServeOptions {
                 bind: String::from("127.0.0.1:9090"),
                 allow_non_loopback: false,
+                tailscale_user: None,
                 session: TuiOptions {
                     llm_fake: true,
                     ..TuiOptions::default()

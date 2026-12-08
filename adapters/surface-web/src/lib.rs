@@ -42,6 +42,7 @@ const APP_JS: &str = include_str!("../assets/app.js");
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_PIN_ATTEMPTS: usize = 5;
 
 const CSP_HEADER: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'";
 
@@ -56,6 +57,12 @@ pub struct WebSurfaceConfig {
     pub posture_label: String,
     pub show_reasoning: bool,
     pub session_token: String,
+    /// Optional 6-digit CSPRNG pairing PIN (rate-limited to `MAX_PIN_ATTEMPTS` tries)
+    /// that exchanges for the full 256-bit `HttpOnly` session cookie.
+    pub pairing_pin: Option<String>,
+    /// Optional Tailscale login (e.g. `user@example.com`) trusted via
+    /// `Tailscale-User-Login` strictly when bound to loopback (`127.0.0.1`).
+    pub tailscale_user: Option<String>,
 }
 
 impl WebSurfaceConfig {
@@ -63,8 +70,13 @@ impl WebSurfaceConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !self.bind_addr.ip().is_loopback() && !self.allow_non_loopback {
             return Err(format!(
-                "refusing non-loopback bind `{}` without explicit opt-in; bind 127.0.0.1 and use `tailscale serve --https=443`",
+                "refusing non-loopback bind `{}` without explicit opt-in; bind 127.0.0.1 and use `tailscale serve --bg --https=8443`",
                 self.bind_addr
+            ));
+        }
+        if self.tailscale_user.is_some() && !self.bind_addr.ip().is_loopback() {
+            return Err(String::from(
+                "refusing `--tailscale-user` on non-loopback bind (proxy identity headers are only trustworthy on 127.0.0.1)",
             ));
         }
         if self.session_token.len() < 32 {
@@ -73,6 +85,22 @@ impl WebSurfaceConfig {
             ));
         }
         Ok(())
+    }
+}
+
+/// Generates a 6-digit CSPRNG pairing PIN (formatted `NNN-NNN`) from `/dev/urandom`
+/// using rejection sampling to avoid modulo bias (`O(1)` expected).
+pub fn generate_pairing_pin() -> io::Result<String> {
+    let mut f = File::open("/dev/urandom")?;
+    let mut buf = [0u8; 4];
+    let limit = (u32::MAX / 1_000_000) * 1_000_000;
+    loop {
+        f.read_exact(&mut buf)?;
+        let v = u32::from_be_bytes(buf);
+        if v < limit {
+            let pin = v % 1_000_000;
+            return Ok(format!("{:03}-{:03}", pin / 1_000, pin % 1_000));
+        }
     }
 }
 
@@ -117,6 +145,7 @@ struct SharedSurface<S, E> {
     stream: Mutex<E>,
     next_req_id: AtomicU64,
     active_conns: AtomicUsize,
+    failed_pin_attempts: AtomicUsize,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -163,6 +192,7 @@ where
         stream: Mutex::new(stream),
         next_req_id: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
+        failed_pin_attempts: AtomicUsize::new(0),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -355,13 +385,39 @@ where
     if req.method == "POST" && req.path == "/api/auth" {
         let body_str = String::from_utf8_lossy(&req.body);
         let supplied = extract_json_string(&body_str, "token").unwrap_or_default();
-        if !constant_time_eq(supplied.as_bytes(), state.cfg.session_token.as_bytes()) {
+        let token_ok = constant_time_eq(supplied.as_bytes(), state.cfg.session_token.as_bytes());
+        let mut pin_ok = false;
+        if !token_ok {
+            if state.failed_pin_attempts.load(Ordering::Acquire) >= MAX_PIN_ATTEMPTS {
+                let _ = write_response(
+                    &mut conn,
+                    "429 Too Many Requests",
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"pairing PIN locked after too many attempts; restart server or use full token",
+                );
+                return;
+            }
+            if let Some(ref expected_pin) = state.cfg.pairing_pin {
+                let norm_supplied: String = supplied.chars().filter(char::is_ascii_digit).collect();
+                let norm_expected: String =
+                    expected_pin.chars().filter(char::is_ascii_digit).collect();
+                if !norm_expected.is_empty()
+                    && constant_time_eq(norm_supplied.as_bytes(), norm_expected.as_bytes())
+                {
+                    pin_ok = true;
+                } else {
+                    state.failed_pin_attempts.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+        if !token_ok && !pin_ok {
             let _ = write_response(
                 &mut conn,
                 "401 Unauthorized",
                 "text/plain; charset=utf-8",
                 &[],
-                b"invalid token",
+                b"invalid pairing PIN or token",
             );
             return;
         }
@@ -408,8 +464,8 @@ where
         return;
     }
 
-    // All remaining /api/* endpoints require valid cookie or Bearer token
-    if !is_authenticated(&req, &state.cfg.session_token) {
+    // All remaining /api/* endpoints require valid cookie, Bearer token, or trusted loopback Tailscale identity
+    if !is_authenticated(&req, &state.cfg) {
         let _ = write_response(
             &mut conn,
             "401 Unauthorized",
@@ -445,7 +501,18 @@ where
     }
 }
 
-fn is_authenticated(req: &HttpRequest, expected_token: &str) -> bool {
+fn is_authenticated(req: &HttpRequest, cfg: &WebSurfaceConfig) -> bool {
+    if cfg.bind_addr.ip().is_loopback()
+        && let Some(ref expected_user) = cfg.tailscale_user
+        && let Some(ts_login) = req.headers.get("tailscale-user-login")
+        && constant_time_eq(
+            ts_login.trim().to_ascii_lowercase().as_bytes(),
+            expected_user.trim().to_ascii_lowercase().as_bytes(),
+        )
+    {
+        return true;
+    }
+    let expected_token = &cfg.session_token;
     if let Some(auth) = req.headers.get("authorization")
         && let Some(bearer) = auth.strip_prefix("Bearer ")
         && constant_time_eq(bearer.trim().as_bytes(), expected_token.as_bytes())
@@ -830,6 +897,8 @@ mod tests {
             posture_label: String::from("read-only"),
             show_reasoning: true,
             session_token: token,
+            pairing_pin: Some(String::from("482-917")),
+            tailscale_user: Some(String::from("dev@example.com")),
         }
     }
 
@@ -913,6 +982,23 @@ mod tests {
         let sub_res = send_raw_http(addr, &sub_req);
         assert!(sub_res.starts_with("HTTP/1.1 200 OK"));
         assert!(sub_res.contains("\"ok\":true"));
+
+        // 6. Tailscale-User-Login header on loopback auto-authenticates without token
+        let ts_res = send_raw_http(
+            addr,
+            "GET /api/meta HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: dev@example.com\r\n\r\n",
+        );
+        assert!(ts_res.starts_with("HTTP/1.1 200 OK"));
+
+        // 7. 6-digit pairing PIN exchanges for 256-bit HttpOnly cookie
+        let pin_body = "{\"token\":\"482917\"}";
+        let pin_req = format!(
+            "POST /api/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        let pin_res = send_raw_http(addr, &pin_req);
+        assert!(pin_res.starts_with("HTTP/1.1 200 OK"));
+        assert!(pin_res.contains("Set-Cookie: hexcore_session="));
 
         shutdown.store(true, Ordering::Release);
         let _ = handle.join();

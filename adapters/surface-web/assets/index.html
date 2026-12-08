@@ -31,16 +31,16 @@
     <section id="auth-gate" class="auth-gate" aria-label="Session unlock">
       <form id="auth-form" class="auth-card">
         <h1>Unlock HexCore</h1>
-        <p class="auth-hint">Enter the one-time session token printed in your terminal.</p>
-        <label for="token-input" class="sr-only">Session token</label>
+        <p class="auth-hint">Enter the 6-digit pairing PIN printed in your terminal.</p>
+        <label for="token-input" class="sr-only">6-digit pairing PIN</label>
         <input
           id="token-input"
           name="token"
-          type="password"
-          inputmode="text"
-          autocomplete="off"
+          type="text"
+          inputmode="numeric"
+          autocomplete="one-time-code"
           spellcheck="false"
-          placeholder="Paste session token"
+          placeholder="000-000"
           required
         >
         <button id="auth-submit" type="submit" class="primary-btn">Unlock Session</button>
