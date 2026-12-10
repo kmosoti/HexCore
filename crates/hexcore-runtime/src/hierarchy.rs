@@ -31,7 +31,9 @@ use hexcore_ports::verification::{
     VerificationReport, seal_verification,
 };
 use hexcore_sandbox::LinuxConfinedFs;
-use hexcore_verification::{CapturedOutput, audit_captured_output};
+use hexcore_verification::{
+    CapturedOutput, audit_captured_output, verify_differential_falsifiability,
+};
 use hexcore_workspace::sha256;
 
 use crate::session::SessionOutcome;
@@ -501,17 +503,28 @@ where
             masked_rel_paths: hierarchy.out_of_scope_prefixes.clone(),
         };
         match sandbox.spawn_confined(neg_cmd, lease_proof, neg_proof, &confined_proof) {
-            Ok(neg_out) if neg_out.exit_code == 0 => {
-                challenger_passed = false;
-                negative_probe_rejection = Some(GateRejection {
-                    stage: GateStage::Challenger,
-                    reason: String::from(
-                        "Gettier check failed: negative_probe unexpectedly exited 0",
-                    ),
-                    failing_receipts: Vec::new(),
-                });
+            Ok(neg_out) => {
+                let neg_receipt = TerminalReceipt {
+                    command: neg_prog.to_owned(),
+                    exit_code: neg_out.exit_code,
+                    stdout_digest: sha256(neg_out.stdout_preview.as_bytes()),
+                    stderr_digest: sha256(neg_out.stderr_preview.as_bytes()),
+                    sandbox_confined: true,
+                    status: if neg_out.exit_code == 0 {
+                        CheckStatus::Passed
+                    } else {
+                        CheckStatus::Failed
+                    },
+                };
+                if let Err(rej) = verify_differential_falsifiability(&receipt, &neg_receipt) {
+                    challenger_passed = false;
+                    negative_probe_rejection = Some(GateRejection {
+                        stage: rej.stage,
+                        reason: format!("Gettier check failed (negative_probe): {}", rej.reason),
+                        failing_receipts: rej.failing_receipts,
+                    });
+                }
             }
-            Ok(_) => {}
             Err(e) => {
                 return (
                     json_err(&format!("negative_probe execution failed: {e:?}")),

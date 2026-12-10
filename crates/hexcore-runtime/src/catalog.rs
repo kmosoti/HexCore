@@ -26,7 +26,14 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
         || prov.contains("vllm")
         || prov.contains("ollama")
         || prov.contains("llama.cpp")
-        || prov.contains("mistral.rs");
+        || prov.contains("mistral.rs")
+        || prov.contains("mistralrs")
+        || prov.contains("10.77.")
+        || prov.contains("://10.")
+        || prov.contains("://192.168.")
+        || prov.contains("://100.")
+        || prov.contains(".ts.net")
+        || prov.contains("g15");
 
     let is_fireworks = prov.contains("fireworks") || lower.contains("fireworks");
     let is_third_party_cloud = is_fireworks
@@ -133,13 +140,18 @@ pub fn resolve_model_dialect(provider: &str, model_id: &str) -> ModelDialect {
             supports_toolless_synthesis_turn: true,
         }
     } else if lower.contains("qwen3") || lower.contains("qwq") {
+        let is_non_thinking = lower.contains("instruct") || lower.contains("barb-qwen3");
         ModelDialect {
             family_id: "qwen3",
             signature_domain: SignatureDomain::None,
             custody,
             fidelity,
-            reasoning_wire_mode: ReasoningWireMode::SeparateField("reasoning"),
-            user_msg_folds_prior_reasoning: true,
+            reasoning_wire_mode: if is_non_thinking {
+                ReasoningWireMode::None
+            } else {
+                ReasoningWireMode::SeparateField("reasoning")
+            },
+            user_msg_folds_prior_reasoning: !is_non_thinking,
             convergence_policy: ConvergencePolicy::TwoStageEscalation,
             tool_call_prior: ToolCallPrior::NativeParallel,
             require_sticky_session_affinity: true,
@@ -391,5 +403,44 @@ mod tests {
             resolve_model_descriptor("local", "BAAI/bge-large-en-v1.5").capabilities,
             CapabilityMask::EMBEDDING
         );
+    }
+
+    #[test]
+    fn resolves_direct_link_lan_qwen3_instruct_as_pinned_non_thinking() {
+        let dialect =
+            resolve_model_dialect("http://10.77.0.2:8080/v1", "qwen3-4b-instruct-2507-q4k");
+        assert_eq!(dialect.family_id, "qwen3");
+        assert_eq!(
+            dialect.custody,
+            ServingCustody::PinnedEngine {
+                non_folding_template: false
+            }
+        );
+        assert_eq!(dialect.reasoning_wire_mode, ReasoningWireMode::None);
+        assert!(!dialect.user_msg_folds_prior_reasoning);
+        assert!(dialect.honors_tool_choice_none);
+
+        let barb = resolve_model_dialect("g15-01", "barb-qwen3-4b");
+        assert_eq!(
+            barb.custody,
+            ServingCustody::PinnedEngine {
+                non_folding_template: false
+            }
+        );
+        assert_eq!(barb.reasoning_wire_mode, ReasoningWireMode::None);
+        assert!(!barb.user_msg_folds_prior_reasoning);
+
+        let thinking = resolve_model_dialect("http://100.64.0.5:8080/v1", "Qwen/Qwen3-32B-AWQ");
+        assert_eq!(
+            thinking.custody,
+            ServingCustody::PinnedEngine {
+                non_folding_template: false
+            }
+        );
+        assert_eq!(
+            thinking.reasoning_wire_mode,
+            ReasoningWireMode::SeparateField("reasoning")
+        );
+        assert!(thinking.user_msg_folds_prior_reasoning);
     }
 }

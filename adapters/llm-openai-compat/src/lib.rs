@@ -282,9 +282,12 @@ impl OpenAiCompatAdapter {
     /// Creates a new adapter after validating the configured egress URL and
     /// credential transport policy.
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, ModelStreamError> {
-        let (_endpoint, is_loopback) =
-            normalize_and_validate_endpoint(&config.base_url, config.api_key.is_some())?;
-        let descriptor = infer_openai_descriptor(&config.base_url, &config.model, is_loopback);
+        let (_endpoint, is_loopback, host) =
+            validate_endpoint_parts(&config.base_url, config.api_key.is_some())?;
+        let is_private_or_local = is_loopback || is_private_or_local_host(host);
+        let is_pinned_local =
+            is_loopback || (config.api_key.is_none() && is_private_or_local_host(host));
+        let descriptor = infer_openai_descriptor(&config.base_url, &config.model, is_pinned_local);
         let fingerprint = format!("{}@{}", config.model, config.base_url).into_boxed_str();
         let timeout = Duration::from_secs(config.timeout_secs.max(1));
         let connect_timeout = Duration::from_secs(timeout.as_secs().min(15));
@@ -298,7 +301,7 @@ impl OpenAiCompatAdapter {
             .timeout_recv_response(Some(timeout))
             .timeout_per_read(Some(per_read_timeout))
             .tls_config(tls_cfg);
-        if is_loopback {
+        if is_private_or_local {
             builder = builder.proxy(None);
         }
         let agent_cfg = builder.build();
@@ -881,15 +884,17 @@ pub struct OpenAiSseStream {
     last_heartbeat_ns: u64,
 }
 
-fn infer_openai_descriptor(base_url: &str, model: &str, is_loopback: bool) -> ModelDescriptor {
+fn infer_openai_descriptor(base_url: &str, model: &str, is_pinned_local: bool) -> ModelDescriptor {
     let mut desc = ModelDescriptor::default();
     let lower = model.to_ascii_lowercase();
+    let base_lower = base_url.to_ascii_lowercase();
     if lower.contains("embed") || lower.contains("bge") || lower.contains("nomic-embed") {
         desc.capabilities = hexcore_ports::model::CapabilityMask::EMBEDDING;
     }
-    if is_loopback
-        || base_url.to_ascii_lowercase().contains("vllm")
-        || base_url.to_ascii_lowercase().contains("ollama")
+    if is_pinned_local
+        || base_lower.contains("vllm")
+        || base_lower.contains("ollama")
+        || base_lower.contains("mistral")
     {
         desc.custody = hexcore_ports::model::ServingCustody::PinnedEngine {
             non_folding_template: false,
@@ -1140,12 +1145,46 @@ impl Iterator for OpenAiSseStream {
     }
 }
 
-/// Validates transport security and normalizes the OpenAI Chat Completions URL,
-/// returning `(endpoint_url, is_loopback)`.
-pub fn normalize_and_validate_endpoint(
+/// Returns `true` when `host` is a loopback address, a `.local`/`.ts.net` or
+/// known direct-link host (`g15`, `g15-01`, `g15-01-wired`), an RFC1918 IPv4
+/// address (`10.*`, `192.168.*`, `172.16..=31.*`), or a Tailscale CGNAT IPv4
+/// address (`100.64..=127.*`) (`O(|host|)`).
+#[must_use]
+pub fn is_private_or_local_host(host: &str) -> bool {
+    let lower = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "g15" | "g15-01" | "g15-01-wired"
+    ) || lower.ends_with(".local")
+        || lower.ends_with(".ts.net")
+    {
+        return true;
+    }
+
+    let mut octets = lower.split('.');
+    let (Some(a), Some(b), Some(_c), Some(_d), None) = (
+        octets.next().and_then(|s| s.parse::<u8>().ok()),
+        octets.next().and_then(|s| s.parse::<u8>().ok()),
+        octets.next().and_then(|s| s.parse::<u8>().ok()),
+        octets.next().and_then(|s| s.parse::<u8>().ok()),
+        octets.next(),
+    ) else {
+        return false;
+    };
+    a == 10
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn validate_endpoint_parts(
     base_url: &str,
     has_api_key: bool,
-) -> Result<(String, bool), ModelStreamError> {
+) -> Result<(String, bool, &str), ModelStreamError> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
@@ -1184,6 +1223,16 @@ pub fn normalize_and_validate_endpoint(
     } else {
         format!("{trimmed}/chat/completions")
     };
+    Ok((endpoint, is_loopback, host))
+}
+
+/// Validates transport security and normalizes the OpenAI Chat Completions URL,
+/// returning `(endpoint_url, is_loopback)`.
+pub fn normalize_and_validate_endpoint(
+    base_url: &str,
+    has_api_key: bool,
+) -> Result<(String, bool), ModelStreamError> {
+    let (endpoint, is_loopback, _) = validate_endpoint_parts(base_url, has_api_key)?;
     Ok((endpoint, is_loopback))
 }
 
@@ -2371,5 +2420,71 @@ mod tests {
         assert!(subset_payload.contains("\"type\":\"allowed_tools\""));
         // DeepSeek dialect omits temperature when thinking.
         assert!(!subset_payload.contains("\"temperature\":"));
+    }
+
+    #[test]
+    fn recognizes_private_and_local_hosts() {
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "::1",
+            "box.local",
+            "g15-01.tail123.ts.net",
+            "g15",
+            "g15-01",
+            "g15-01-wired",
+            "10.77.0.2",
+            "192.168.1.42",
+            "172.16.0.1",
+            "172.31.255.254",
+            "100.64.0.1",
+            "100.127.255.254",
+        ] {
+            assert!(
+                is_private_or_local_host(host),
+                "expected private/local: {host}"
+            );
+        }
+        for host in [
+            "api.fireworks.ai",
+            "172.15.0.1",
+            "172.32.0.1",
+            "100.63.0.1",
+            "100.128.0.1",
+            "10.0.0",
+            "10.0.0.1.2",
+        ] {
+            assert!(
+                !is_private_or_local_host(host),
+                "expected non-private: {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_link_lan_host_without_api_key_resolves_pinned_engine_and_rejects_with_key() {
+        let adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+            base_url: String::from("http://10.77.0.2:8080/v1"),
+            model: String::from("qwen3-4b-instruct-2507-q4k"),
+            api_key: None,
+            service_tier: ServiceTier::Standard,
+            retry_policy: no_retry_policy(),
+            timeout_secs: 5,
+        })
+        .expect("unauthenticated LAN http:// must be accepted");
+        assert_eq!(
+            adapter.descriptor().custody,
+            hexcore_ports::model::ServingCustody::PinnedEngine {
+                non_folding_template: false
+            }
+        );
+
+        let err = normalize_and_validate_endpoint("http://10.77.0.2:8080/v1", true)
+            .expect_err("plaintext http:// with API key on non-loopback LAN host must fail closed");
+        assert!(matches!(
+            err,
+            ModelStreamError::CredentialBoundaryViolation(msg)
+                if msg.contains("refusing to transmit bearer credential over plaintext http:// to non-loopback host")
+        ));
     }
 }

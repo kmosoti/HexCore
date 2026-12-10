@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub use hexcore_kernel::json;
 
+pub mod blackboard;
 pub mod compaction;
 pub mod containment;
 pub mod intervention;

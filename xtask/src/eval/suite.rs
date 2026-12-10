@@ -11,13 +11,24 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
+use hexcore_kernel::agenda::{AgendaEffect, BranchPolicy, KernelAgenda, KernelEvent};
+use hexcore_kernel::context::{
+    ProjectionConfig, RuleOverflowPolicy, ServingCustody, SessionPrefix, VolatileTail,
+    project_context_in,
+};
+use hexcore_kernel::epistemic::{DigestAnchor, EpistemicStatus, ObligationId, mint_oracle_warrant};
+use hexcore_kernel::lease::LeaseState;
 use hexcore_kernel::ledger::{
-    AttemptId, RequestId, SessionEvent, SessionEventRecord, ToolCallId, TurnId, TurnStatus,
-    WorkItemId,
+    AttemptId, EventId, EventVisibility, RequestId, SessionEvent, SessionEventRecord,
+    SessionLedger, ToolCallId, TurnId, TurnStatus, WorkItemId, WorkerId,
 };
 use hexcore_kernel::step::{
     CoreInput, CoreState, EffectCommand, InterventionVerdict as KernelVerdict, ReplayError,
     StepError, StepStatus, TokenBudgetSnapshot, replay_from_log, step,
+};
+use hexcore_memory::EpistemicBlackboard;
+use hexcore_ports::blackboard::{
+    CounterexampleWitness, FactBlackboardPort, OracleKind, RelationKind,
 };
 use hexcore_ports::containment::{
     EvaluatorTier, GateDecision, InterventionVerdict as PortVerdict, PolicyEvaluator, PolicyGate,
@@ -27,7 +38,10 @@ use hexcore_ports::model::{
     DeliberativeStreamPort, ModelStreamDelta, SamplingPolicy, StopReason, StratifiedPrompt,
     ToolGrammarMode,
 };
+use hexcore_ports::verification::{CheckStatus, GateStage, TerminalReceipt};
 use hexcore_runtime::{PricingSchedule, config, credentials};
+use hexcore_topology::NeurosymbolicSearchController;
+use hexcore_verification::verify_differential_falsifiability;
 use llm_fake::{FakeLlmAdapter, FakeTurnScript};
 use llm_openai_compat::{
     OpenAiCompatAdapter, OpenAiCompatConfig, ProviderPreset, RetryPolicy, ServiceTier, SpotFallback,
@@ -444,7 +458,7 @@ where
     P::Err: std::fmt::Debug,
 {
     let suite_start = Instant::now();
-    let mut scenarios = Vec::with_capacity(7);
+    let mut scenarios = Vec::with_capacity(11);
     let zone1 = b"You are HexCore, a concise Sans-I/O engineering assistant. Answer concisely and deterministically.";
     let mut zone2_buf = b"Turn 1: Reply with the single word READY.".to_vec();
 
@@ -561,6 +575,30 @@ where
     scenarios.push(timed_scenario("S7_hard_clamp_and_usd_budget_guard", || {
         run_s7_hard_clamp_guard(&budget)
     }));
+
+    // S8: Differential Falsifiability Rejects Gettier Tautology
+    scenarios.push(timed_scenario(
+        "S8_gettier_tautology_rejected",
+        run_s8_gettier_tautology_rejected,
+    ));
+
+    // S9: Epistemic Blackboard Quarantines Conjectures & Preserves Grounded Zone 3
+    scenarios.push(timed_scenario(
+        "S9_compaction_quarantines_conjectures",
+        run_s9_compaction_quarantines_conjectures,
+    ));
+
+    // S10: Digest Mutation Cascades Invalidation Deterministically
+    scenarios.push(timed_scenario(
+        "S10_digest_invalidation_cascade",
+        run_s10_digest_invalidation_cascade,
+    ));
+
+    // S11: Branch Rollback Preserves Zone 1/2 Prefix While Retaining Zone 3 Counterexample
+    scenarios.push(timed_scenario(
+        "S11_branch_rollback_prefix_conservation",
+        run_s11_branch_rollback_prefix_conservation,
+    ));
 
     ExperimentReport {
         scenarios,
@@ -933,6 +971,312 @@ fn run_s7_hard_clamp_guard(budget: &ExperimentBudget) -> Result<String, String> 
     ))
 }
 
+fn run_s8_gettier_tautology_rejected() -> Result<String, String> {
+    let pos = TerminalReceipt {
+        command: String::from("cargo test"),
+        exit_code: 0,
+        stdout_digest: [1u8; 32],
+        stderr_digest: [2u8; 32],
+        sandbox_confined: true,
+        status: CheckStatus::Passed,
+    };
+    let vacuous_neg = TerminalReceipt {
+        command: String::from("cargo test"),
+        exit_code: 0,
+        stdout_digest: [1u8; 32],
+        stderr_digest: [2u8; 32],
+        sandbox_confined: true,
+        status: CheckStatus::Passed,
+    };
+    let rej = verify_differential_falsifiability(&pos, &vacuous_neg)
+        .err()
+        .ok_or_else(|| String::from("expected Gettier tautology to be rejected"))?;
+    if rej.stage != GateStage::Challenger {
+        return Err(format!(
+            "expected Challenger rejection, got {:?}",
+            rej.stage
+        ));
+    }
+
+    let mut agenda = KernelAgenda::new(BranchPolicy::LinearDfs, Some(EventId(1)));
+    agenda
+        .ingest(KernelEvent::ObligationOpened {
+            id: ObligationId(1),
+            branch_head: EventId(1),
+            initial_budget: 4,
+        })
+        .map_err(|e| format!("S8 open failed: {e:?}"))?;
+    let effs = agenda
+        .ingest(KernelEvent::OracleSettled {
+            obligation_id: ObligationId(1),
+            exit_code: 0,
+            negative_exit_code: 0,
+            sandbox_confined: true,
+            witness_hash: Some([0xAA; 32]),
+        })
+        .map_err(|e| format!("S8 settle failed: {e:?}"))?;
+    if effs.contains(&AgendaEffect::SealTurnWithWarrant) {
+        return Err(String::from(
+            "KernelAgenda sealed turn despite vacuous negative_exit_code == 0",
+        ));
+    }
+
+    Ok(String::from(
+        "Challenger + KernelAgenda rejected vacuous negative_exit_code==0 without minting warrant",
+    ))
+}
+
+fn run_s9_compaction_quarantines_conjectures() -> Result<String, String> {
+    let mut bb = EpistemicBlackboard::new();
+    let conj = bb
+        .record_conjecture(
+            String::from("speculative_fn"),
+            RelationKind::Calls,
+            String::from("missing_target"),
+        )
+        .map_err(|e| e.to_string())?;
+    let obs = bb
+        .ingest_observed(
+            String::from("verified_fn"),
+            RelationKind::Defines,
+            String::from("src/lib.rs"),
+            DigestAnchor {
+                repo_hash: 1,
+                path_hash: [0x10; 32],
+                pre_image: [0x01; 32],
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let warrant = mint_oracle_warrant(0, 1, true).map_err(|e| format!("{e:?}"))?;
+    bb.promote_verified(obs, warrant)
+        .map_err(|e| e.to_string())?;
+
+    let z3 = bb.project_zone3_slice(1_024);
+    if !z3.contains("[VERIFIED] verified_fn defines src/lib.rs") {
+        return Err(format!("expected Verified fact in Zone 3, got: {z3}"));
+    }
+    if z3.contains("speculative_fn") {
+        return Err(format!("Conjectured entry leaked into Zone 3: {z3}"));
+    }
+    if bb.status_of(conj) != Some(EpistemicStatus::Conjectured) {
+        return Err(String::from(
+            "expected conjecture status to remain Conjectured",
+        ));
+    }
+
+    Ok(String::from(
+        "Zone 3 preserved Verified fact while quarantining Conjectured edge",
+    ))
+}
+
+fn run_s10_digest_invalidation_cascade() -> Result<String, String> {
+    let mut agenda = KernelAgenda::new(BranchPolicy::LinearDfs, Some(EventId(1)));
+    let mut bb = EpistemicBlackboard::new();
+
+    let f1 = bb
+        .ingest_observed(
+            String::from("a"),
+            RelationKind::Calls,
+            String::from("b"),
+            DigestAnchor {
+                repo_hash: 1,
+                path_hash: [0xAA; 32],
+                pre_image: [0x01; 32],
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let _f2 = bb
+        .ingest_observed(
+            String::from("b"),
+            RelationKind::Calls,
+            String::from("c"),
+            DigestAnchor {
+                repo_hash: 1,
+                path_hash: [0xBB; 32],
+                pre_image: [0x01; 32],
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let derived_added = bb.derive_fixpoint().map_err(|e| e.to_string())?;
+    if derived_added != 1 {
+        return Err(format!("expected 1 derived edge, got {derived_added}"));
+    }
+
+    let effs = agenda
+        .ingest(KernelEvent::DigestMutated {
+            repo_hash: 1,
+            path_hash: [0xAA; 32],
+            new_digest: [0x02; 32],
+        })
+        .map_err(|e| format!("S10 agenda failed: {e:?}"))?;
+    let mut invalidated = 0u32;
+    for eff in effs {
+        if let AgendaEffect::InvalidateBlackboardDigest {
+            repo_hash,
+            path_hash,
+            new_digest,
+        } = eff
+        {
+            invalidated += bb
+                .invalidate_by_digest(repo_hash, path_hash, new_digest)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if invalidated != 2 || bb.status_of(f1) != Some(EpistemicStatus::Invalidated) {
+        return Err(format!(
+            "expected cascade invalidation count 2, got {invalidated}"
+        ));
+    }
+
+    Ok(String::from(
+        "KernelAgenda DigestMutated cascaded invalidation across Observed + Derived facts",
+    ))
+}
+
+fn run_s11_branch_rollback_prefix_conservation() -> Result<String, String> {
+    let mut lease = LeaseState::new(WorkItemId(1100));
+    let guard = lease
+        .claim_lease(WorkerId(1), 0)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut ledger = SessionLedger::new(WorkItemId(1100));
+    let e1 = EventId(1);
+    ledger
+        .append_with_proof(
+            SessionEventRecord {
+                id: e1,
+                parent_id: None,
+                seq: 0,
+                turn_id: None,
+                step_id: None,
+                composite_id: None,
+                visibility: EventVisibility::AuditOnly,
+                kind: SessionEvent::SessionHeader {
+                    work_item_id: WorkItemId(1100),
+                    schema_version: 1,
+                },
+            },
+            guard.proof(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    let seed_id = EventId(2);
+    ledger
+        .append_with_proof(
+            SessionEventRecord {
+                id: seed_id,
+                parent_id: Some(e1),
+                seq: 1,
+                turn_id: Some(TurnId(1)),
+                step_id: None,
+                composite_id: None,
+                visibility: EventVisibility::Surface,
+                kind: SessionEvent::UserMessage {
+                    content: String::from("repair invariant"),
+                },
+            },
+            guard.proof(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+
+    let prefix = SessionPrefix::new(
+        String::from("sys"),
+        String::new(),
+        &[],
+        RuleOverflowPolicy::Reject,
+        vec![],
+        vec![],
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let base_ctx = project_context_in(
+        &ledger,
+        &prefix,
+        Some(TurnId(1)),
+        TurnStatus::Active,
+        VolatileTail::default(),
+        &ProjectionConfig::default(),
+        std::alloc::Global,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let base_hash = base_ctx.cache_breakpoint.zone12_prefix_hash;
+
+    ledger
+        .append_with_proof(
+            SessionEventRecord {
+                id: EventId(3),
+                parent_id: Some(seed_id),
+                seq: 2,
+                turn_id: Some(TurnId(1)),
+                step_id: None,
+                composite_id: None,
+                visibility: EventVisibility::Surface,
+                kind: SessionEvent::AssistantMessage {
+                    visible_text: String::from("failed branch prose"),
+                    reasoning_content: None,
+                    interrupted: false,
+                },
+            },
+            guard.proof(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+
+    let mut ctrl = NeurosymbolicSearchController::new(
+        seed_id,
+        ServingCustody::PinnedEngine {
+            non_folding_template: true,
+        },
+        3,
+    );
+    ctrl.register_branch(ObligationId(1), seed_id, 4)
+        .map_err(|e| format!("{e:?}"))?;
+    let witness = CounterexampleWitness::bounded(
+        OracleKind::Compiler,
+        String::from("E0308"),
+        Some(String::from("src/lib.rs")),
+        Some((15, 15)),
+        "mismatched types",
+        Some(ObligationId(1)),
+        true,
+    );
+    ctrl.rollback_failed_branch(&mut ledger, guard.proof(), ObligationId(1), witness.clone())?;
+
+    let mut bb = EpistemicBlackboard::new();
+    bb.record_counterexample(String::from("branch_h1"), witness)
+        .map_err(|e| e.to_string())?;
+    let tail = VolatileTail {
+        graph_memory_edges: vec![bb.project_zone3_slice(1_024)],
+        ..VolatileTail::default()
+    };
+    let after_ctx = project_context_in(
+        &ledger,
+        &prefix,
+        Some(TurnId(1)),
+        TurnStatus::Active,
+        tail,
+        &ProjectionConfig::default(),
+        std::alloc::Global,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+
+    if after_ctx.cache_breakpoint.zone12_prefix_hash != base_hash {
+        return Err(String::from(
+            "branch rollback failed to restore identical Zone 1+2 prefix hash",
+        ));
+    }
+    if !after_ctx
+        .zone3
+        .graph_memory_edges
+        .iter()
+        .any(|e| e.contains("E0308"))
+    {
+        return Err(String::from(
+            "expected Zone 3 to retain pruned branch witness",
+        ));
+    }
+
+    Ok(String::from(
+        "branch rollback conserved Zone 1+2 prefix hash while surfacing Zone 3 witness",
+    ))
+}
+
 /// CLI entrypoint for `cargo xtask eval suite`.
 pub fn run_suite_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     let mut llm_fake = false;
@@ -1210,7 +1554,7 @@ mod tests {
             "experiment report had failures:\n{}",
             report.render_text()
         );
-        assert_eq!(report.scenarios.len(), 7);
+        assert_eq!(report.scenarios.len(), 11);
         assert_eq!(report.budget.model_calls, 3);
         assert!(report.budget.spent_usd() < 0.001);
     }

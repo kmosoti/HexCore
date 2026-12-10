@@ -4,6 +4,8 @@
 //! Zero live LLM spend (`$0`): operates solely on captured pipe receipts and
 //! deterministic `adapters/llm-fake` test artifacts.
 
+use hexcore_kernel::epistemic::{ObligationId, OracleWarrantProof, mint_oracle_warrant};
+use hexcore_ports::blackboard::{CounterexampleWitness, OracleKind};
 use hexcore_ports::topology::IntegrityMode;
 use hexcore_ports::verification::{
     AuditedOutputProof, CheckStatus, GateDecision, GateRejection, GateStage, HalvingBudget,
@@ -252,6 +254,109 @@ pub fn evaluate_goal_stop(
 ) -> GateDecision {
     let Ok(report) = adapter.evaluate_stages(integrity_mode, receipts);
     seal_verification(integrity_mode, report, budget)
+}
+
+/// Extracts a compact [`CounterexampleWitness`] (`<= 1,024` bytes) from raw oracle
+/// stdout/stderr streams in a single `O(B)` linear scan without regex backtracking.
+#[must_use]
+pub fn extract_counterexample_witness(
+    oracle_kind: OracleKind,
+    stdout: &[u8],
+    stderr: &[u8],
+    obligation: Option<ObligationId>,
+    falsifiability_proven: bool,
+) -> CounterexampleWitness {
+    let combined_err = String::from_utf8_lossy(stderr);
+    let combined_out = String::from_utf8_lossy(stdout);
+    let primary_stream = if !combined_err.trim().is_empty() {
+        combined_err.as_ref()
+    } else {
+        combined_out.as_ref()
+    };
+
+    let mut error_code = String::from(match oracle_kind {
+        OracleKind::Compiler => "COMPILE_ERR",
+        OracleKind::TestSuite => "TEST_FAILED",
+        OracleKind::Kani => "KANI_FAILED",
+        OracleKind::SymbolicConstraint => "CONSTRAINT_VIOLATION",
+    });
+    let mut rel_path: Option<String> = None;
+    let mut line_span: Option<(u32, u32)> = None;
+    let mut message_line: Option<&str> = None;
+
+    for raw_line in primary_stream.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(after) = line.strip_prefix("error[")
+            && let Some((code, rest)) = after.split_once(']')
+        {
+            error_code = code.trim().to_owned();
+            let msg = rest.strip_prefix(':').unwrap_or(rest).trim();
+            message_line = Some(if msg.is_empty() { line } else { msg });
+        } else if line.starts_with("error:") && message_line.is_none() {
+            message_line = Some(line);
+        } else if line.contains("VERIFICATION:- FAILED") {
+            error_code = String::from("KANI_FAILED");
+            message_line = Some(line);
+        } else if line.contains("FAILED") && message_line.is_none() {
+            error_code = String::from("TEST_FAILED");
+            message_line = Some(line);
+        }
+
+        if rel_path.is_none()
+            && let Some(loc) = line.strip_prefix("-->").map(str::trim)
+            && let Some((path, line_col)) = loc.split_once(':')
+        {
+            rel_path = Some(path.trim().to_owned());
+            if let Some(line_num) = line_col
+                .split(':')
+                .next()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                line_span = Some((line_num, line_num));
+            }
+        }
+        if message_line.is_some() && rel_path.is_some() {
+            break;
+        }
+    }
+
+    let fallback = message_line.unwrap_or_else(|| {
+        primary_stream
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("oracle failed with empty diagnostics")
+            .trim()
+    });
+
+    CounterexampleWitness::bounded(
+        oracle_kind,
+        error_code,
+        rel_path,
+        line_span,
+        fallback,
+        obligation,
+        falsifiability_proven,
+    )
+}
+
+/// Enforces differential falsifiability between a `positive` patched run (`exit_code == 0`)
+/// and a `negative` unpatched/mutant run (`exit_code != 0`), minting [`OracleWarrantProof`]
+/// or returning a [`GateStage::Challenger`] rejection on vacuous Gettier tautologies (`O(1)`).
+pub fn verify_differential_falsifiability(
+    positive: &TerminalReceipt,
+    negative: &TerminalReceipt,
+) -> Result<OracleWarrantProof, GateRejection> {
+    let confined = positive.sandbox_confined && negative.sandbox_confined;
+    mint_oracle_warrant(positive.exit_code, negative.exit_code, confined).map_err(|err| {
+        GateRejection {
+            stage: GateStage::Challenger,
+            reason: format!("differential falsifiability rejected ({err:?})"),
+            failing_receipts: vec![positive.clone(), negative.clone()],
+        }
+    })
 }
 
 #[cfg(test)]
@@ -629,5 +734,33 @@ mod tests {
                 },
             }
         ));
+    }
+
+    #[test]
+    fn extracts_compiler_and_test_counterexample_witnesses_and_rejects_gettier_tautology() {
+        let stderr = b"error[E0308]: mismatched types\n  --> crates/hexcore-kernel/src/step.rs:42:5\n   | expected u64, found i32\n";
+        let witness = extract_counterexample_witness(
+            OracleKind::Compiler,
+            b"",
+            stderr,
+            Some(ObligationId(3)),
+            true,
+        );
+        assert_eq!(witness.error_code, "E0308");
+        assert_eq!(
+            witness.rel_path.as_deref(),
+            Some("crates/hexcore-kernel/src/step.rs")
+        );
+        assert_eq!(witness.line_span, Some((42, 42)));
+        assert!(witness.minimal_message.contains("mismatched types"));
+        assert!(witness.minimal_message.len() <= hexcore_ports::blackboard::MAX_WITNESS_BYTES);
+
+        let pos = receipt("cargo test", CheckStatus::Passed, 0, true);
+        let vacuous_neg = receipt("cargo test", CheckStatus::Passed, 0, true);
+        let rej = verify_differential_falsifiability(&pos, &vacuous_neg).unwrap_err();
+        assert_eq!(rej.stage, GateStage::Challenger);
+
+        let real_neg = receipt("cargo test", CheckStatus::Failed, 101, true);
+        assert!(verify_differential_falsifiability(&pos, &real_neg).is_ok());
     }
 }

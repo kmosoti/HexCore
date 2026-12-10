@@ -10,8 +10,10 @@ members = [
     "adapters/llm-openai-compat",
     "adapters/telemetry-fabrico11y",
     "adapters/arena",
+    "adapters/memory",
     "adapters/sandbox",
     "adapters/surface-tui",
+    "adapters/topology",
     "adapters/workspace",
     "xtask",
 ]
@@ -34,8 +36,10 @@ llm-fake = { path = "adapters/llm-fake" }
 llm-openai-compat = { path = "adapters/llm-openai-compat" }
 telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
 hexcore-arena = { path = "adapters/arena" }
+hexcore-memory = { path = "adapters/memory" }
 hexcore-sandbox = { path = "adapters/sandbox" }
 hexcore-surface-tui = { path = "adapters/surface-tui" }
+hexcore-topology = { path = "adapters/topology" }
 hexcore-verification = { path = "adapters/verification" }
 hexcore-workspace = { path = "adapters/workspace" }
 ratatui = "0.29"

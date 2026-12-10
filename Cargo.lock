@@ -408,6 +408,14 @@ name = "hexcore-kernel"
 version = "0.1.0"
 
 [[package]]
+name = "hexcore-memory"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+]
+
+[[package]]
 name = "hexcore-ports"
 version = "0.1.0"
 dependencies = [
@@ -421,8 +429,10 @@ dependencies = [
  "dhat",
  "hexcore-arena",
  "hexcore-kernel",
+ "hexcore-memory",
  "hexcore-ports",
  "hexcore-sandbox",
+ "hexcore-topology",
  "hexcore-verification",
  "hexcore-workspace",
  "llm-fake",
@@ -450,9 +460,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexcore-topology"
+version = "0.1.0"
+dependencies = [
+ "hexcore-kernel",
+ "hexcore-ports",
+]
+
+[[package]]
 name = "hexcore-verification"
 version = "0.1.0"
 dependencies = [
+ "hexcore-kernel",
  "hexcore-ports",
 ]
 
@@ -1577,9 +1596,11 @@ version = "0.0.0"
 dependencies = [
  "hexcore-arena",
  "hexcore-kernel",
+ "hexcore-memory",
  "hexcore-ports",
  "hexcore-runtime",
  "hexcore-sandbox",
+ "hexcore-topology",
  "hexcore-verification",
  "hexcore-workspace",
  "llm-fake",
