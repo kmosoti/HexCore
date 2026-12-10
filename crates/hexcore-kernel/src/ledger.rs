@@ -143,6 +143,20 @@ pub enum SessionEvent {
     TurnSealed {
         turn_id: TurnId,
     },
+    FactCommitted {
+        fact_id: u64,
+        status_code: u8,
+    },
+    FactsInvalidatedByDigest {
+        repo_hash: u64,
+        path_hash: [u8; 32],
+        count: u32,
+    },
+    SearchBranchSwitched {
+        from_head: EventId,
+        to_head: EventId,
+        obligation_id: u64,
+    },
 
     // --- Surface records ---
     UserMessage {
@@ -193,7 +207,10 @@ impl SessionEvent {
             | Self::TurnResumed { .. }
             | Self::CompactionCommitted { .. }
             | Self::StepSealed { .. }
-            | Self::TurnSealed { .. } => EventVisibility::AuditOnly,
+            | Self::TurnSealed { .. }
+            | Self::FactCommitted { .. }
+            | Self::FactsInvalidatedByDigest { .. }
+            | Self::SearchBranchSwitched { .. } => EventVisibility::AuditOnly,
             Self::UserMessage { .. }
             | Self::SteerInjected { .. }
             | Self::AssistantMessage { .. }

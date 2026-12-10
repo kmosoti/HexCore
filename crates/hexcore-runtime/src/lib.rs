@@ -29,8 +29,8 @@ pub use hierarchy::{
 pub use pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 pub use probes::{profile_probe_tool_spec, verify_probe_tool_spec};
 pub use session::{
-    ExtraToolHandler, ExtraToolOutput, ModelRouter, PersistentSession, SessionConfig,
-    SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,
+    ExtraToolHandler, ExtraToolOutput, ModelRouter, NeurosymbolicArm, PersistentSession,
+    SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,
 };
 pub use surface_driver::{InteractiveSurfaceDriver, SurfaceChannel};
 pub use workspace_tools::{

@@ -14,13 +14,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use hexcore_arena::{SessionSpillStore, StepArena};
+use hexcore_kernel::epistemic::{ObligationId, OracleWarrantProof};
 use hexcore_kernel::json::Json;
 use hexcore_kernel::lease::ActiveLeaseProof;
+use hexcore_ports::blackboard::{CounterexampleWitness, OracleKind};
 use hexcore_ports::containment::{
-    ConfinedCommand, OsSandboxPort, RuntimeGatedProof, attest_sandbox_confined,
+    ConfinedCommand, OsSandboxPort, RuntimeGatedProof, SandboxConfinedProof,
+    attest_sandbox_confined,
 };
 use hexcore_ports::model::ToolSpec;
+use hexcore_ports::verification::{CheckStatus, GateRejection, TerminalReceipt, sha256_bytes};
 use hexcore_sandbox::LinuxConfinedFs;
+use hexcore_verification::{extract_counterexample_witness, verify_differential_falsifiability};
 use hexcore_workspace::WorkspaceTools;
 use hexcore_workspace::exec::{self, MAX_INLINE_SUMMARY_BYTES};
 use hexcore_workspace::patch::{self, PatchHunk};
@@ -98,6 +103,10 @@ struct FilePatchSpec {
     hunks: Vec<PatchHunk>,
 }
 
+type StagedCandidates = Vec<(String, Vec<u8>)>;
+type ProbeArgError = (String, bool, bool);
+type DifferentialFailure = Box<(GateRejection, CounterexampleWitness)>;
+
 /// Executes `verify_probe` in an ephemeral staged workspace or read-only repo mount.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_verify_probe<S: OsSandboxPort>(
@@ -157,80 +166,9 @@ pub(crate) fn exec_verify_probe<S: OsSandboxPort>(
         .map(|h| h.out_of_scope_prefixes.as_slice())
         .unwrap_or(&[]);
 
-    // Validate every candidate hunk in `StepArena` before touching any temp directory.
-    let tools = match LinuxConfinedFs::new(root) {
-        Ok(fs_port) => WorkspaceTools::new(fs_port),
-        Err(e) => {
-            return (
-                json_error(&format!("confined fs init failed: {e:?}")),
-                false,
-                false,
-            );
-        }
-    };
-    let mut staged_candidates: Vec<(String, Vec<u8>)> = Vec::with_capacity(file_specs.len());
-    for spec in &file_specs {
-        match patch::validate(
-            &tools,
-            &spec.rel_path,
-            &spec.hunks,
-            spec.allow_create,
-            step_arena,
-        ) {
-            Ok(v) => staged_candidates.push((spec.rel_path.clone(), v.candidate_bytes.to_vec())),
-            Err(e) => return (json_error(&e.to_string()), false, false),
-        }
-    }
-
-    let _stage_guard: Option<DropGuard<PathBuf, fn(PathBuf)>> = None;
-    let (exec_root, staged_ephemerally, staged_file_count, guard_holder) =
-        if staged_candidates.is_empty() {
-            (root.clone(), false, 0usize, None)
-        } else {
-            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let stage_dir = std::env::temp_dir()
-                .join(format!("hexcore-verify-probe-{}-{seq}", std::process::id()));
-            if stage_dir.exists() {
-                let _ = fs::remove_dir_all(&stage_dir);
-            }
-            if let Err(e) = fs::create_dir_all(&stage_dir) {
-                return (
-                    json_error(&format!("failed to create staging dir: {e}")),
-                    false,
-                    false,
-                );
-            }
-            let guard = DropGuard::new(stage_dir.clone(), cleanup_dir as fn(PathBuf));
-            let file_count = match copy_repo_subset(root, &stage_dir, masked_rel_paths) {
-                Ok(n) => n,
-                Err(e) => return (json_error(&e), false, false),
-            };
-            for (rel, bytes) in &staged_candidates {
-                let dst = stage_dir.join(rel);
-                if let Some(parent) = dst.parent()
-                    && let Err(e) = fs::create_dir_all(parent)
-                {
-                    return (
-                        json_error(&format!("failed to create parent dir for `{rel}`: {e}")),
-                        false,
-                        false,
-                    );
-                }
-                if let Err(e) = fs::write(&dst, bytes) {
-                    return (
-                        json_error(&format!("failed to write staged `{rel}`: {e}")),
-                        false,
-                        false,
-                    );
-                }
-            }
-            (stage_dir, true, file_count, Some(guard))
-        };
-    let _keep_stage_alive = guard_holder;
-
-    let (program, cmd_args) = match select_checker_command(&exec_root, mode, target) {
-        Ok(pair) => pair,
-        Err(e) => return (json_error(&e), false, false),
+    let staged_candidates = match validate_hunk_candidates(root, &file_specs, step_arena) {
+        Ok(c) => c,
+        Err(err) => return err,
     };
 
     let att = match sandbox.verify_confinement() {
@@ -254,6 +192,251 @@ pub(crate) fn exec_verify_probe<S: OsSandboxPort>(
         }
     };
 
+    match run_staged_probe_once(
+        root,
+        alias,
+        mode,
+        target,
+        &staged_candidates,
+        masked_rel_paths,
+        spill,
+        sandbox,
+        lease_proof,
+        gate_proof,
+        &confined_proof,
+    ) {
+        Ok((report, _receipt, _raw_summary)) => match serde_json::to_string(&report) {
+            Ok(json) => (json, report.ok, false),
+            Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
+        },
+        Err(err_json) => (err_json, false, false),
+    }
+}
+
+/// Runs differential falsifiability (`unpatched pre-image` vs. `patched candidate`) using
+/// the identical checker command inside `OsSandboxPort` (`O(B_staged + B_hunks)`).
+///
+/// Returns `Ok((warrant, pos_receipt, neg_receipt))` only when the unpatched pre-image fails
+/// (`exit_code != 0`) and the patched candidate passes (`exit_code == 0`) inside confinement.
+#[allow(clippy::too_many_arguments)]
+pub fn run_differential_verify_probe<S, G>(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    hierarchy: Option<&ContextHierarchy>,
+    step_arena: &StepArena,
+    spill: &mut SessionSpillStore,
+    sandbox: &mut S,
+    lease_proof: &ActiveLeaseProof,
+    obligation_id: Option<ObligationId>,
+    mut mint_gate: G,
+) -> Result<(OracleWarrantProof, TerminalReceipt, TerminalReceipt), DifferentialFailure>
+where
+    S: OsSandboxPort,
+    G: FnMut(&str) -> Result<RuntimeGatedProof, String>,
+{
+    let oracle_kind = OracleKind::TestSuite;
+    let make_err = |code: &str, msg: &str| {
+        let witness = CounterexampleWitness::bounded(
+            oracle_kind,
+            String::from(code),
+            None,
+            None,
+            msg,
+            obligation_id,
+            false,
+        );
+        let rej = GateRejection {
+            stage: hexcore_ports::verification::GateStage::Challenger,
+            reason: String::from(msg),
+            failing_receipts: Vec::new(),
+        };
+        Box::new((rej, witness))
+    };
+
+    let parsed =
+        Json::parse(args_json).map_err(|_| make_err("INVALID_ARGS", "invalid arguments JSON"))?;
+    let (alias, root) =
+        resolve_repo_entry(&parsed, repos).map_err(|(msg, _, _)| make_err("REPO_ERR", &msg))?;
+    let mode = parsed.field("mode").and_then(Json::as_str).ok_or_else(|| {
+        make_err(
+            "MISSING_MODE",
+            "missing `mode` (`compile`, `test`, or `kani`)",
+        )
+    })?;
+    if !matches!(mode, "compile" | "test" | "kani") {
+        return Err(make_err(
+            "BAD_MODE",
+            "`mode` must be `compile`, `test`, or `kani`",
+        ));
+    }
+    let oracle_kind = match mode {
+        "compile" => OracleKind::Compiler,
+        "kani" => OracleKind::Kani,
+        _ => OracleKind::TestSuite,
+    };
+    let target = parsed
+        .field("target")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(t) = target
+        && !is_safe_probe_target(t)
+    {
+        return Err(make_err(
+            "UNSAFE_TARGET",
+            "unsafe relative path in `target`",
+        ));
+    }
+    let file_specs =
+        parse_hunks_by_file(&parsed).map_err(|(msg, _, _)| make_err("BAD_HUNKS", &msg))?;
+    let staged_candidates = validate_hunk_candidates(root, &file_specs, step_arena)
+        .map_err(|(msg, _, _)| make_err("PATCH_INVALID", &msg))?;
+    if staged_candidates.is_empty() {
+        return Err(make_err(
+            "EMPTY_CANDIDATE",
+            "differential falsifiability requires at least one candidate hunk",
+        ));
+    }
+
+    let masked_rel_paths: &[String] = hierarchy
+        .map(|h| h.out_of_scope_prefixes.as_slice())
+        .unwrap_or(&[]);
+    let att = sandbox
+        .verify_confinement()
+        .map_err(|e| make_err("SANDBOX_ERR", &format!("sandbox verify failed: {e:?}")))?;
+    let confined_proof = attest_sandbox_confined(&att).map_err(|e| {
+        make_err(
+            "SANDBOX_ATTEST_ERR",
+            &format!("sandbox attestation failed: {e:?}"),
+        )
+    })?;
+
+    let neg_gate =
+        mint_gate("verify_probe_differential_negative").map_err(|e| make_err("GATE_DENIED", &e))?;
+    let (_, neg_receipt, _) = run_staged_probe_once(
+        root,
+        alias,
+        mode,
+        target,
+        &[],
+        masked_rel_paths,
+        spill,
+        sandbox,
+        lease_proof,
+        neg_gate,
+        &confined_proof,
+    )
+    .map_err(|e| make_err("NEG_PROBE_EXEC", &e))?;
+
+    let pos_gate =
+        mint_gate("verify_probe_differential_positive").map_err(|e| make_err("GATE_DENIED", &e))?;
+    let (_, pos_receipt, pos_summary) = run_staged_probe_once(
+        root,
+        alias,
+        mode,
+        target,
+        &staged_candidates,
+        masked_rel_paths,
+        spill,
+        sandbox,
+        lease_proof,
+        pos_gate,
+        &confined_proof,
+    )
+    .map_err(|e| make_err("POS_PROBE_EXEC", &e))?;
+
+    match verify_differential_falsifiability(&pos_receipt, &neg_receipt) {
+        Ok(warrant) => Ok((warrant, pos_receipt, neg_receipt)),
+        Err(rej) => {
+            let falsifiability_proven = neg_receipt.exit_code != 0;
+            let witness = extract_counterexample_witness(
+                oracle_kind,
+                pos_summary.as_bytes(),
+                rej.reason.as_bytes(),
+                obligation_id,
+                falsifiability_proven,
+            );
+            Err(Box::new((rej, witness)))
+        }
+    }
+}
+
+fn validate_hunk_candidates(
+    root: &Path,
+    file_specs: &[FilePatchSpec],
+    step_arena: &StepArena,
+) -> Result<StagedCandidates, ProbeArgError> {
+    let tools = match LinuxConfinedFs::new(root) {
+        Ok(fs_port) => WorkspaceTools::new(fs_port),
+        Err(e) => {
+            return Err((
+                json_error(&format!("confined fs init failed: {e:?}")),
+                false,
+                false,
+            ));
+        }
+    };
+    let mut staged_candidates = Vec::with_capacity(file_specs.len());
+    for spec in file_specs {
+        match patch::validate(
+            &tools,
+            &spec.rel_path,
+            &spec.hunks,
+            spec.allow_create,
+            step_arena,
+        ) {
+            Ok(v) => staged_candidates.push((spec.rel_path.clone(), v.candidate_bytes.to_vec())),
+            Err(e) => return Err((json_error(&e.to_string()), false, false)),
+        }
+    }
+    Ok(staged_candidates)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_staged_probe_once<S: OsSandboxPort>(
+    root: &Path,
+    alias: &str,
+    mode: &str,
+    target: Option<&str>,
+    staged_candidates: &[(String, Vec<u8>)],
+    masked_rel_paths: &[String],
+    spill: &mut SessionSpillStore,
+    sandbox: &mut S,
+    lease_proof: &ActiveLeaseProof,
+    gate_proof: RuntimeGatedProof,
+    confined_proof: &SandboxConfinedProof,
+) -> Result<(VerifyProbeReport, TerminalReceipt, String), String> {
+    let (exec_root, staged_ephemerally, staged_file_count, guard_holder) =
+        if staged_candidates.is_empty() {
+            (root.to_path_buf(), false, 0usize, None)
+        } else {
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stage_dir = std::env::temp_dir()
+                .join(format!("hexcore-verify-probe-{}-{seq}", std::process::id()));
+            if stage_dir.exists() {
+                let _ = fs::remove_dir_all(&stage_dir);
+            }
+            fs::create_dir_all(&stage_dir)
+                .map_err(|e| json_error(&format!("failed to create staging dir: {e}")))?;
+            let guard = DropGuard::new(stage_dir.clone(), cleanup_dir as fn(PathBuf));
+            let file_count =
+                copy_repo_subset(root, &stage_dir, masked_rel_paths).map_err(|e| json_error(&e))?;
+            for (rel, bytes) in staged_candidates {
+                let dst = stage_dir.join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        json_error(&format!("failed to create parent dir for `{rel}`: {e}"))
+                    })?;
+                }
+                fs::write(&dst, bytes)
+                    .map_err(|e| json_error(&format!("failed to write staged `{rel}`: {e}")))?;
+            }
+            (stage_dir, true, file_count, Some(guard))
+        };
+    let _keep_stage_alive = guard_holder;
+
+    let (program, cmd_args) =
+        select_checker_command(&exec_root, mode, target).map_err(|e| json_error(&e))?;
     let cmd = ConfinedCommand {
         program: program.clone(),
         args: cmd_args.clone(),
@@ -266,37 +449,45 @@ pub(crate) fn exec_verify_probe<S: OsSandboxPort>(
         },
     };
     let mut bridge = ArenaSpillBridge(spill);
-    match exec::command(
+    let outcome = exec::command(
         sandbox,
         &mut bridge,
         cmd,
         false,
         lease_proof,
         gate_proof,
-        &confined_proof,
-    ) {
-        Ok(outcome) => {
-            let preview = clamp_preview(&outcome.summary, MAX_INLINE_SUMMARY_BYTES);
-            let report = VerifyProbeReport {
-                ok: outcome.exit_code == 0,
-                repo: alias.to_owned(),
-                mode: mode.to_owned(),
-                program,
-                args: cmd_args,
-                exit_code: outcome.exit_code,
-                staged_ephemerally,
-                staged_file_count,
-                spilled_handle: outcome.spilled_handle.map(|h| h.0),
-                truncated: outcome.truncated,
-                diagnostics_preview: preview,
-            };
-            match serde_json::to_string(&report) {
-                Ok(json) => (json, outcome.exit_code == 0, false),
-                Err(e) => (json_error(&format!("serialize failed: {e}")), false, false),
-            }
-        }
-        Err(err) => (json_error(&err.to_string()), false, false),
-    }
+        confined_proof,
+    )
+    .map_err(|err| json_error(&err.to_string()))?;
+
+    let preview = clamp_preview(&outcome.summary, MAX_INLINE_SUMMARY_BYTES);
+    let digest = sha256_bytes(outcome.summary.as_bytes());
+    let receipt = TerminalReceipt {
+        command: format!("{program} {}", cmd_args.join(" ")),
+        exit_code: outcome.exit_code,
+        stdout_digest: digest,
+        stderr_digest: digest,
+        sandbox_confined: true,
+        status: if outcome.exit_code == 0 {
+            CheckStatus::Passed
+        } else {
+            CheckStatus::Failed
+        },
+    };
+    let report = VerifyProbeReport {
+        ok: outcome.exit_code == 0,
+        repo: alias.to_owned(),
+        mode: mode.to_owned(),
+        program,
+        args: cmd_args,
+        exit_code: outcome.exit_code,
+        staged_ephemerally,
+        staged_file_count,
+        spilled_handle: outcome.spilled_handle.map(|h| h.0),
+        truncated: outcome.truncated,
+        diagnostics_preview: preview,
+    };
+    Ok((report, receipt, outcome.summary))
 }
 
 /// Executes `profile_probe` (`1..=7` iterations) inside `OsSandboxPort`.

@@ -18,7 +18,8 @@ use hexcore_kernel::context::{
     ConvergencePolicy, CoreToolDescriptor, DerivedTurnEntry, ModelDialect, ProjectionConfig,
     RuleOverflowPolicy, SessionPrefix, ToolCallPrior, VolatileTail, project_context_in,
 };
-use hexcore_kernel::json::push_json_escaped;
+use hexcore_kernel::epistemic::{DigestAnchor, ObservedLineRange};
+use hexcore_kernel::json::{Json, push_json_escaped};
 use hexcore_kernel::ledger::{AttemptId, RequestId, SessionEvent, ToolCallId, TurnId, WorkItemId};
 use hexcore_kernel::step::{
     CoreInput, CoreState, EffectCommand, InterventionVerdict as KernelVerdict, StepOutcome,
@@ -27,6 +28,10 @@ use hexcore_kernel::step::{
 use hexcore_kernel::telemetry::{
     HarnessInefficiencyClass, ModelInefficiencyClass, TokenBreakdown, TurnClassificationInput,
     classify_turn_inefficiencies,
+};
+use hexcore_memory::{EpistemicBlackboard, filter_entries_for_compaction};
+use hexcore_ports::blackboard::{
+    FactBlackboardPort, OracleKind, RelationKind, SymbolicConstraintSpec,
 };
 use hexcore_ports::compaction::{CompactionRequest, to_structured_wire_prompt};
 use hexcore_ports::containment::{GateDecision, OsSandboxPort, PolicyGate, ResolvedArgs};
@@ -38,7 +43,10 @@ use hexcore_ports::model::{
 use hexcore_ports::telemetry::{
     SessionObservation, TelemetryPort, ToolObservation, TurnObservation,
 };
+use hexcore_ports::verification::sha256_bytes;
 use hexcore_sandbox::{LinuxConfinedFs, LinuxOsSandbox};
+use hexcore_topology::validate_symbolic_constraints;
+use hexcore_verification::extract_counterexample_witness;
 
 use crate::hierarchy::{
     ContextHierarchy, build_deterministic_handoff, execute_verify_milestone,
@@ -47,7 +55,7 @@ use crate::hierarchy::{
 use crate::pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
 use crate::workspace_tools::{
     build_workspace_policy_gate_with_hierarchy, execute_workspace_tool, json_error,
-    verify_grounded_citations, workspace_tool_specs,
+    resolve_confined_path, verify_grounded_citations, workspace_tool_specs,
 };
 
 /// Default per-step bump arena capacity (`4 MiB`).
@@ -117,6 +125,38 @@ pub trait ExtraToolHandler {
     fn execute(&mut self, tool_name: &str, args_json: &str) -> Option<ExtraToolOutput>;
 }
 
+/// Bitflags selecting which neurosymbolic mechanisms are active in [`SessionDriver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NeurosymbolicArm(pub u8);
+
+impl NeurosymbolicArm {
+    pub const BASELINE: Self = Self(0);
+    pub const CEGIS_ORACLE: Self = Self(1 << 0);
+    pub const RELATIONAL_BLACKBOARD: Self = Self(1 << 1);
+    pub const BRANCH_SEARCH: Self = Self(1 << 2);
+    pub const CUSTODY_MASK: Self = Self(1 << 3);
+
+    /// Returns `true` when all bits in `flag` are enabled (`O(1)`).
+    #[must_use]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// Combines two arm flag sets (`O(1)`).
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl core::ops::BitOr for NeurosymbolicArm {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
 /// Configuration for a single-brain session executed by [`SessionDriver`].
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -146,6 +186,8 @@ pub struct SessionConfig {
     pub step_arena_bytes: usize,
     pub spill_quota_bytes: usize,
     pub hierarchy: Option<ContextHierarchy>,
+    pub neurosymbolic_arm: NeurosymbolicArm,
+    pub symbolic_constraints: SymbolicConstraintSpec,
 }
 
 impl SessionConfig {
@@ -212,6 +254,8 @@ impl SessionConfig {
             step_arena_bytes: DEFAULT_STEP_ARENA_BYTES,
             spill_quota_bytes: DEFAULT_SPILL_QUOTA_BYTES,
             hierarchy: None,
+            neurosymbolic_arm: NeurosymbolicArm::BASELINE,
+            symbolic_constraints: SymbolicConstraintSpec::default(),
         }
     }
 }
@@ -259,6 +303,8 @@ pub struct SessionOutcome {
     pub verified_citations: u32,
     pub ungrounded_citations: u32,
     pub invalid_citations: u32,
+    pub verified_symbols: u32,
+    pub ungrounded_symbols: u32,
     pub model_inefficiencies: Vec<ModelInefficiencyClass>,
     pub harness_inefficiencies: Vec<HarnessInefficiencyClass>,
     pub trajectory: Vec<TurnTrace>,
@@ -587,6 +633,12 @@ impl PersistentSession {
         let mut verified_citations = 0u32;
         let mut ungrounded_citations = 0u32;
         let mut invalid_citations = 0u32;
+        let mut verified_symbols = 0u32;
+        let mut ungrounded_symbols = 0u32;
+        let bb_enabled = cfg
+            .neurosymbolic_arm
+            .contains(NeurosymbolicArm::RELATIONAL_BLACKBOARD);
+        let mut blackboard = EpistemicBlackboard::new();
 
         let desired_turn_reserve = cfg.pricing.cost_nusd(32_768, 0, 4_096).max(1);
         let min_turn_reserve = cfg.pricing.cost_nusd(4_096, 0, 512).max(1);
@@ -617,6 +669,7 @@ impl PersistentSession {
                 (turn_idx + 1) as u64,
                 verified_read_paths,
                 cfg,
+                bb_enabled.then_some(&blackboard),
                 &mut session_tokens,
                 &mut task_cost,
                 spent_nusd,
@@ -908,6 +961,9 @@ impl PersistentSession {
                 verified_citations = vc;
                 ungrounded_citations = uc;
                 invalid_citations = ic;
+                let sym_audit = blackboard.audit_report_symbols(&visible);
+                verified_symbols = sym_audit.verified_symbols.len() as u32;
+                ungrounded_symbols = sym_audit.ungrounded_symbols.len() as u32;
                 final_visible = visible.clone();
                 if let Err(err) = kernel_step(
                     state,
@@ -1173,116 +1229,183 @@ impl PersistentSession {
                             }
                         };
 
-                        let (mut res, ok, schema_err) = if call.name == "verify_milestone"
-                            && let Some(h) = hierarchy
+                        let constraint_err = if cfg
+                            .neurosymbolic_arm
+                            .contains(NeurosymbolicArm::CUSTODY_MASK)
+                            && !cfg.symbolic_constraints.is_empty()
                         {
-                            match LinuxConfinedFs::new(&h.context_root) {
-                                Ok(mut h_fs) => {
-                                    let (out_json, ok) = execute_verify_milestone(
-                                        &mut h_fs,
-                                        sandbox,
-                                        h,
-                                        cfg.integrity_mode,
-                                        &args.canonical_json,
-                                        &lease_proof,
-                                        proof,
-                                        |op| match gate.evaluate(ResolvedArgs {
-                                            tool_name: String::from(op),
-                                            call_id: format!("gate_{}_{op}", tc_id.0),
-                                            canonical_json: String::from("{}"),
+                            validate_symbolic_constraints(
+                                &cfg.symbolic_constraints,
+                                &args.canonical_json,
+                            )
+                            .err()
+                        } else {
+                            None
+                        };
+
+                        if let Some(witness) = constraint_err {
+                            let _ = blackboard
+                                .record_counterexample(call.name.clone(), witness.clone());
+                            let _ = blackboard.derive_fixpoint();
+                            let err_msg =
+                                format!("{}: {}", witness.error_code, witness.minimal_message);
+                            let res = json_error(&err_msg);
+                            let _ = step_arena.reset();
+                            if let Err(err) = kernel_step(
+                                state,
+                                CoreInput::ToolResult {
+                                    tool_call_id: *tc_id,
+                                    inline_preview: res.clone(),
+                                    handle_ref: None,
+                                    requires_offload: false,
+                                    is_error: true,
+                                },
+                            ) {
+                                last_err = Some(err);
+                                break;
+                            }
+                            if let Err(err) = kernel_step(state, CoreInput::AfterHooksSettled) {
+                                last_err = Some(err);
+                                break;
+                            }
+                            if let Err(err) = kernel_step(
+                                state,
+                                CoreInput::InboxChecked {
+                                    steer: None,
+                                    completion_verified: false,
+                                },
+                            ) {
+                                last_err = Some(err);
+                                break;
+                            }
+                            (res, false, true, Some(witness.error_code))
+                        } else {
+                            let (mut res, ok, schema_err) = if call.name == "verify_milestone"
+                                && let Some(h) = hierarchy
+                            {
+                                match LinuxConfinedFs::new(&h.context_root) {
+                                    Ok(mut h_fs) => {
+                                        let (out_json, ok) = execute_verify_milestone(
+                                            &mut h_fs,
+                                            sandbox,
+                                            h,
+                                            cfg.integrity_mode,
+                                            &args.canonical_json,
+                                            &lease_proof,
+                                            proof,
+                                            |op| match gate.evaluate(ResolvedArgs {
+                                                tool_name: String::from(op),
+                                                call_id: format!("gate_{}_{op}", tc_id.0),
+                                                canonical_json: String::from("{}"),
+                                            }) {
+                                                GateDecision::Cleared { proof: cp, .. } => Ok(cp),
+                                                other => Err(format!(
+                                                    "verify_milestone gate denied by PolicyGate: {other:?}"
+                                                )),
+                                            },
+                                        );
+                                        (out_json, ok, false)
+                                    }
+                                    Err(e) => (
+                                        json_error(&format!("hierarchy confined fs failed: {e:?}")),
+                                        false,
+                                        false,
+                                    ),
+                                }
+                            } else if let Some(extra) = extra_tools.as_deref_mut()
+                                && let Some(out) = extra.execute(&call.name, &args.canonical_json)
+                            {
+                                (out.result_json, out.ok, out.schema_error)
+                            } else {
+                                let default_roots = hierarchy
+                                    .as_ref()
+                                    .map(|h| h.allowed_paths.as_slice())
+                                    .unwrap_or(&[]);
+                                let mut extra_idx = 0u32;
+                                execute_workspace_tool(
+                                    &call.name,
+                                    &args.canonical_json,
+                                    &cfg.repos,
+                                    default_roots,
+                                    hierarchy.as_ref(),
+                                    step_arena,
+                                    spill_store,
+                                    sandbox,
+                                    &lease_proof,
+                                    proof,
+                                    || {
+                                        extra_idx += 1;
+                                        match gate.evaluate(ResolvedArgs {
+                                            tool_name: call.name.clone(),
+                                            call_id: format!("call_{}_run_{extra_idx}", tc_id.0),
+                                            canonical_json: args.canonical_json.clone(),
                                         }) {
                                             GateDecision::Cleared { proof: cp, .. } => Ok(cp),
                                             other => Err(format!(
-                                                "verify_milestone gate denied by PolicyGate: {other:?}"
+                                                "extra probe run denied by PolicyGate: {other:?}"
                                             )),
-                                        },
-                                    );
-                                    (out_json, ok, false)
-                                }
-                                Err(e) => (
-                                    json_error(&format!("hierarchy confined fs failed: {e:?}")),
-                                    false,
-                                    false,
-                                ),
+                                        }
+                                    },
+                                    verified_read_paths,
+                                )
+                            };
+                            if let Err(err) = step_arena.reset() {
+                                last_err = Some(format!("step_arena reset failed: {err}"));
+                                break;
                             }
-                        } else if let Some(extra) = extra_tools.as_deref_mut()
-                            && let Some(out) = extra.execute(&call.name, &args.canonical_json)
-                        {
-                            (out.result_json, out.ok, out.schema_error)
-                        } else {
-                            let default_roots = hierarchy
-                                .as_ref()
-                                .map(|h| h.allowed_paths.as_slice())
-                                .unwrap_or(&[]);
-                            let mut extra_idx = 0u32;
-                            execute_workspace_tool(
+
+                            if let Some(delta) = update_blackboard_after_tool(
+                                &mut blackboard,
+                                &cfg.repos,
                                 &call.name,
                                 &args.canonical_json,
-                                &cfg.repos,
-                                default_roots,
-                                hierarchy.as_ref(),
-                                step_arena,
-                                spill_store,
-                                sandbox,
-                                &lease_proof,
-                                proof,
-                                || {
-                                    extra_idx += 1;
-                                    match gate.evaluate(ResolvedArgs {
-                                        tool_name: call.name.clone(),
-                                        call_id: format!("call_{}_run_{extra_idx}", tc_id.0),
-                                        canonical_json: args.canonical_json.clone(),
-                                    }) {
-                                        GateDecision::Cleared { proof: cp, .. } => Ok(cp),
-                                        other => Err(format!(
-                                            "extra probe run denied by PolicyGate: {other:?}"
-                                        )),
-                                    }
+                                &mut res,
+                                ok,
+                                bb_enabled,
+                            ) && bb_enabled
+                            {
+                                if !res.is_empty() {
+                                    res.push('\n');
+                                }
+                                res.push_str(&delta);
+                            }
+                            if schema_err {
+                                schema_failed = true;
+                            }
+                            if inject_notice_in_last_tool && c_idx + 1 == calls.len() {
+                                append_tool_result_notice(&mut res, &notice_text);
+                            } else if inject_budget_in_last_tool && c_idx + 1 == calls.len() {
+                                append_turn_budget_telemetry(&mut res, turn_idx + 1, max_turns);
+                            }
+                            if let Err(err) = kernel_step(
+                                state,
+                                CoreInput::ToolResult {
+                                    tool_call_id: *tc_id,
+                                    inline_preview: res.clone(),
+                                    handle_ref: None,
+                                    requires_offload: false,
+                                    is_error: !ok,
                                 },
-                                verified_read_paths,
-                            )
-                        };
-                        if let Err(err) = step_arena.reset() {
-                            last_err = Some(format!("step_arena reset failed: {err}"));
-                            break;
+                            ) {
+                                last_err = Some(err);
+                                break;
+                            }
+                            if let Err(err) = kernel_step(state, CoreInput::AfterHooksSettled) {
+                                last_err = Some(err);
+                                break;
+                            }
+                            if let Err(err) = kernel_step(
+                                state,
+                                CoreInput::InboxChecked {
+                                    steer: None,
+                                    completion_verified: false,
+                                },
+                            ) {
+                                last_err = Some(err);
+                                break;
+                            }
+                            (res, ok, false, (!ok).then(|| String::from("tool_error")))
                         }
-
-                        if schema_err {
-                            schema_failed = true;
-                        }
-                        if inject_notice_in_last_tool && c_idx + 1 == calls.len() {
-                            append_tool_result_notice(&mut res, &notice_text);
-                        } else if inject_budget_in_last_tool && c_idx + 1 == calls.len() {
-                            append_turn_budget_telemetry(&mut res, turn_idx + 1, max_turns);
-                        }
-                        if let Err(err) = kernel_step(
-                            state,
-                            CoreInput::ToolResult {
-                                tool_call_id: *tc_id,
-                                inline_preview: res.clone(),
-                                handle_ref: None,
-                                requires_offload: false,
-                                is_error: !ok,
-                            },
-                        ) {
-                            last_err = Some(err);
-                            break;
-                        }
-                        if let Err(err) = kernel_step(state, CoreInput::AfterHooksSettled) {
-                            last_err = Some(err);
-                            break;
-                        }
-                        if let Err(err) = kernel_step(
-                            state,
-                            CoreInput::InboxChecked {
-                                steer: None,
-                                completion_verified: false,
-                            },
-                        ) {
-                            last_err = Some(err);
-                            break;
-                        }
-                        (res, ok, false, (!ok).then(|| String::from("tool_error")))
                     }
                 };
 
@@ -1439,6 +1562,8 @@ impl PersistentSession {
             verified_citations,
             ungrounded_citations,
             invalid_citations,
+            verified_symbols,
+            ungrounded_symbols,
             model_inefficiencies: sess_model_ineff,
             harness_inefficiencies: sess_harness_ineff,
             trajectory,
@@ -1561,6 +1686,7 @@ fn drive_pre_inference_phases(
     turn_seq: u64,
     verified_reads: &BTreeSet<String>,
     cfg: &SessionConfig,
+    blackboard: Option<&EpistemicBlackboard>,
     session_tokens: &mut TokenBreakdown,
     task_cost: &mut u64,
     spent_nusd: &AtomicU64,
@@ -1590,6 +1716,7 @@ fn drive_pre_inference_phases(
             *last_pressure,
             verified_reads,
             cfg,
+            blackboard,
             session_tokens,
             task_cost,
             spent_nusd,
@@ -1645,6 +1772,7 @@ fn perform_sync_compaction_rollover(
     pressure_tokens: u64,
     verified_reads: &BTreeSet<String>,
     cfg: &SessionConfig,
+    blackboard: Option<&EpistemicBlackboard>,
     session_tokens: &mut TokenBreakdown,
     task_cost: &mut u64,
     spent_nusd: &AtomicU64,
@@ -1655,6 +1783,9 @@ fn perform_sync_compaction_rollover(
     };
     let covered_id = last_rec.id;
     let covered_seq = last_rec.seq;
+    let bb_slice = blackboard
+        .map(|bb| bb.project_zone3_slice(3_072))
+        .filter(|s| !s.is_empty());
 
     if let Some(compressor) = router.compressor.as_deref_mut() {
         let (comp_epoch, prior_summary, events_to_fold) = {
@@ -1689,12 +1820,17 @@ fn perform_sync_compaction_rollover(
             .reset()
             .map_err(|e| format!("step_arena reset failed during compaction: {e}"))?;
 
+        let filtered_fold = if blackboard.is_some() {
+            Some(filter_entries_for_compaction(&events_to_fold, true))
+        } else {
+            None
+        };
         let req = CompactionRequest {
             epoch: comp_epoch,
             covered_through_event: covered_id,
             covered_through_seq: covered_seq,
             prior_summary: prior_summary.as_deref(),
-            events_to_fold: &events_to_fold,
+            events_to_fold: filtered_fold.as_deref().unwrap_or(&events_to_fold),
             target_max_tokens: 2_048,
             sampling: cfg.sampling,
         };
@@ -1707,10 +1843,15 @@ fn perform_sync_compaction_rollover(
             );
             *task_cost = task_cost.saturating_add(comp_cost);
             reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, 0, comp_cost);
+            let mut summary = receipt.output.summary_utf8;
+            if let Some(ref slice) = bb_slice {
+                summary.push_str(BLACKBOARD_ROLLOVER_HEADER);
+                summary.push_str(slice);
+            }
             return state
                 .append_compaction_rollover(
                     receipt.output.covered_through_event,
-                    receipt.output.summary_utf8,
+                    summary,
                     pressure_tokens,
                 )
                 .map_err(|e| format!("compaction rollover failed: {e:?}"));
@@ -1731,10 +1872,14 @@ fn perform_sync_compaction_rollover(
         }
     }
     let reads: Vec<&str> = verified_reads.iter().map(String::as_str).take(64).collect();
-    let summary_text = format!(
+    let mut summary_text = format!(
         "Objective: {objective}\nFolded tool settlements: {settled_count}\nVerified read paths: [{}]",
         reads.join(", ")
     );
+    if let Some(slice) = bb_slice {
+        summary_text.push_str(BLACKBOARD_ROLLOVER_HEADER);
+        summary_text.push_str(&slice);
+    }
     state
         .append_compaction_rollover(covered_id, summary_text, pressure_tokens)
         .map_err(|e| format!("compaction rollover failed: {e:?}"))
@@ -1820,6 +1965,8 @@ fn failed_outcome(
         verified_citations: 0,
         ungrounded_citations: 0,
         invalid_citations: 0,
+        verified_symbols: 0,
+        ungrounded_symbols: 0,
         model_inefficiencies: Vec::new(),
         harness_inefficiencies: Vec::new(),
         trajectory: Vec::new(),
@@ -1829,6 +1976,340 @@ fn failed_outcome(
         verified_read_paths: BTreeSet::new(),
         error: Some(err),
     }
+}
+
+const BLACKBOARD_ROLLOVER_HEADER: &str = "\n\n[Epistemic Blackboard - Verified Ground Truth (cite ONLY symbols, constants, and bounds present below or directly read; never invent constants or telemetry numbers; do NOT re-read files/ranges marked [COVERAGE] COMPLETE or already covered—use read_symbol for specific bodies, read only unread line ranges, or synthesize your final report once all required files are covered)]\n";
+
+fn confined_file_digest(
+    repos: &BTreeMap<String, PathBuf>,
+    repo_alias: Option<&str>,
+    rel_path: &str,
+) -> Option<[u8; 32]> {
+    let root = if let Some(alias) = repo_alias {
+        repos.get(alias)?
+    } else if repos.len() == 1 {
+        repos.values().next()?
+    } else {
+        return None;
+    };
+    let canon = resolve_confined_path(root, rel_path).ok()?;
+    let bytes = std::fs::read(&canon).ok()?;
+    Some(sha256_bytes(&bytes))
+}
+
+fn build_dedup_stub_json(
+    repo: &str,
+    rel_path: &str,
+    start_line: u32,
+    end_line: u32,
+    total_lines: u32,
+    covered: &str,
+    unread: &str,
+) -> String {
+    let mut out = String::from("{\"ok\":true,\"repo\":");
+    push_json_escaped(&mut out, repo);
+    out.push_str(",\"rel_path\":");
+    push_json_escaped(&mut out, rel_path);
+    out.push_str(&format!(
+        ",\"start_line\":{start_line},\"end_line\":{end_line},\"total_lines\":{total_lines},\"dedup_unchanged\":true,\"covered\":"
+    ));
+    push_json_escaped(&mut out, covered);
+    out.push_str(",\"unread\":");
+    push_json_escaped(&mut out, unread);
+    out.push_str(",\"note\":\"Already observed unchanged in this session; declarations are in [Epistemic Blackboard]. Read unread line ranges, call read_symbol for a specific body, or synthesize your final report.\"}");
+    out
+}
+
+fn format_read_item_json(
+    repo: &str,
+    rel_path: &str,
+    start_line: u32,
+    end_line: u32,
+    total_lines: u32,
+    truncated: bool,
+    content: &str,
+) -> String {
+    let mut out = String::from("{\"ok\":true,\"repo\":");
+    push_json_escaped(&mut out, repo);
+    out.push_str(",\"rel_path\":");
+    push_json_escaped(&mut out, rel_path);
+    out.push_str(&format!(
+        ",\"start_line\":{start_line},\"end_line\":{end_line},\"total_lines\":{total_lines},\"truncated\":{truncated},\"content\":"
+    ));
+    push_json_escaped(&mut out, content);
+    out.push('}');
+    out
+}
+
+fn update_blackboard_after_tool(
+    bb: &mut EpistemicBlackboard,
+    repos: &BTreeMap<String, PathBuf>,
+    tool_name: &str,
+    canonical_args: &str,
+    result_json: &mut String,
+    ok: bool,
+    dedup_enabled: bool,
+) -> Option<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut arg_repo: Option<String> = None;
+    if let Ok(parsed) = Json::parse(canonical_args) {
+        arg_repo = parsed
+            .field("repo")
+            .and_then(Json::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(single) = parsed
+            .field("rel_path")
+            .or_else(|| parsed.field("path"))
+            .and_then(Json::as_str)
+        {
+            paths.push(single.to_owned());
+        }
+        for arr_key in ["requests", "paths"] {
+            if let Some(arr) = parsed.field(arr_key).and_then(Json::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        paths.push(s.to_owned());
+                    } else if let Some(s) = item
+                        .field("rel_path")
+                        .or_else(|| item.field("path"))
+                        .and_then(Json::as_str)
+                    {
+                        paths.push(s.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    if !ok && tool_name == "verify_probe" {
+        let witness = extract_counterexample_witness(
+            OracleKind::TestSuite,
+            result_json.as_bytes(),
+            b"",
+            None,
+            false,
+        );
+        let delta = format!(
+            "[CONTRADICTS] {}: {}",
+            witness.error_code, witness.minimal_message
+        );
+        let subject = paths
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| String::from(tool_name));
+        let _ = bb.record_counterexample(subject, witness);
+        let _ = bb.derive_fixpoint();
+        return Some(delta);
+    }
+
+    if ok && !paths.is_empty() {
+        let digest = sha256_bytes(result_json.as_bytes());
+        if tool_name == "patch_apply" {
+            let mut invalidated = 0u32;
+            for path in &paths {
+                let path_hash = sha256_bytes(path.as_bytes());
+                let new_digest =
+                    confined_file_digest(repos, arg_repo.as_deref(), path).unwrap_or(digest);
+                invalidated = invalidated.saturating_add(
+                    bb.invalidate_by_digest(1, path_hash, new_digest)
+                        .unwrap_or(0),
+                );
+            }
+            let _ = bb.derive_fixpoint();
+            if invalidated > 0 {
+                return Some(format!(
+                    "[INVALIDATED] {invalidated} stale fact(s) invalidated for {}",
+                    paths.join(", ")
+                ));
+            }
+            return None;
+        }
+        if let Ok(res_json) = Json::parse(result_json) {
+            if let Some(content) = res_json.field("content").and_then(Json::as_str)
+                && let Some(path) = res_json
+                    .field("rel_path")
+                    .and_then(Json::as_str)
+                    .or_else(|| paths.first().map(String::as_str))
+            {
+                let repo = res_json
+                    .field("repo")
+                    .and_then(Json::as_str)
+                    .or(arg_repo.as_deref())
+                    .unwrap_or("");
+                let path_hash = sha256_bytes(path.as_bytes());
+                let pre_image =
+                    confined_file_digest(repos, (!repo.is_empty()).then_some(repo), path)
+                        .unwrap_or_else(|| sha256_bytes(content.as_bytes()));
+                let anchor = DigestAnchor {
+                    repo_hash: 1,
+                    path_hash,
+                    pre_image,
+                };
+                let _ = bb.ingest_observed_code(path, content, anchor);
+                if tool_name == "read_slice"
+                    && let (Some(sl), Some(el), Some(tl)) = (
+                        res_json
+                            .field("start_line")
+                            .and_then(Json::as_u64_lenient)
+                            .and_then(|v| u32::try_from(v).ok()),
+                        res_json
+                            .field("end_line")
+                            .and_then(Json::as_u64_lenient)
+                            .and_then(|v| u32::try_from(v).ok()),
+                        res_json
+                            .field("total_lines")
+                            .and_then(Json::as_u64_lenient)
+                            .and_then(|v| u32::try_from(v).ok()),
+                    )
+                    && let Some(range) = ObservedLineRange::new(sl, el)
+                {
+                    let already_covered = bb
+                        .record_read_coverage(path, anchor, range, tl)
+                        .unwrap_or(false);
+                    if dedup_enabled && already_covered {
+                        let (covered, unread) = bb
+                            .format_file_coverage(1, path_hash)
+                            .unwrap_or_else(|| (format!("{sl}..={el}/{tl}"), String::from("none")));
+                        *result_json =
+                            build_dedup_stub_json(repo, path, sl, el, tl, &covered, &unread);
+                    }
+                }
+            }
+            if let Some(files) = res_json.field("files").and_then(Json::as_array) {
+                let mut rebuilt_files = Vec::with_capacity(files.len());
+                let mut any_deduped = false;
+                for f in files {
+                    if let (Some(path), Some(content)) = (
+                        f.field("rel_path").and_then(Json::as_str),
+                        f.field("content").and_then(Json::as_str),
+                    ) {
+                        let repo = f
+                            .field("repo")
+                            .and_then(Json::as_str)
+                            .or(arg_repo.as_deref())
+                            .unwrap_or("");
+                        let path_hash = sha256_bytes(path.as_bytes());
+                        let pre_image =
+                            confined_file_digest(repos, (!repo.is_empty()).then_some(repo), path)
+                                .unwrap_or_else(|| sha256_bytes(content.as_bytes()));
+                        let anchor = DigestAnchor {
+                            repo_hash: 1,
+                            path_hash,
+                            pre_image,
+                        };
+                        let _ = bb.ingest_observed_code(path, content, anchor);
+                        if tool_name == "read_batch"
+                            && let (Some(sl), Some(el), Some(tl)) = (
+                                f.field("start_line")
+                                    .and_then(Json::as_u64_lenient)
+                                    .and_then(|v| u32::try_from(v).ok()),
+                                f.field("end_line")
+                                    .and_then(Json::as_u64_lenient)
+                                    .and_then(|v| u32::try_from(v).ok()),
+                                f.field("total_lines")
+                                    .and_then(Json::as_u64_lenient)
+                                    .and_then(|v| u32::try_from(v).ok()),
+                            )
+                            && let Some(range) = ObservedLineRange::new(sl, el)
+                        {
+                            let already_covered = bb
+                                .record_read_coverage(path, anchor, range, tl)
+                                .unwrap_or(false);
+                            if dedup_enabled && already_covered {
+                                any_deduped = true;
+                                let (covered, unread) =
+                                    bb.format_file_coverage(1, path_hash).unwrap_or_else(|| {
+                                        (format!("{sl}..={el}/{tl}"), String::from("none"))
+                                    });
+                                rebuilt_files.push(build_dedup_stub_json(
+                                    repo, path, sl, el, tl, &covered, &unread,
+                                ));
+                            } else if dedup_enabled {
+                                let truncated = f
+                                    .field("truncated")
+                                    .and_then(Json::as_bool)
+                                    .unwrap_or(false);
+                                rebuilt_files.push(format_read_item_json(
+                                    repo, path, sl, el, tl, truncated, content,
+                                ));
+                            }
+                        } else if dedup_enabled {
+                            let sl = f
+                                .field("start_line")
+                                .and_then(Json::as_u64_lenient)
+                                .unwrap_or(1) as u32;
+                            let el = f
+                                .field("end_line")
+                                .and_then(Json::as_u64_lenient)
+                                .unwrap_or(0) as u32;
+                            let tl = f
+                                .field("total_lines")
+                                .and_then(Json::as_u64_lenient)
+                                .unwrap_or(0) as u32;
+                            let truncated = f
+                                .field("truncated")
+                                .and_then(Json::as_bool)
+                                .unwrap_or(false);
+                            rebuilt_files.push(format_read_item_json(
+                                repo, path, sl, el, tl, truncated, content,
+                            ));
+                        }
+                    } else if dedup_enabled {
+                        let err_msg = f
+                            .field("error")
+                            .and_then(Json::as_str)
+                            .unwrap_or("read_batch item error");
+                        rebuilt_files.push(json_error(err_msg));
+                    }
+                }
+                if dedup_enabled && any_deduped {
+                    *result_json =
+                        format!("{{\"ok\":true,\"files\":[{}]}}", rebuilt_files.join(","));
+                }
+            }
+            if let Some(matches) = res_json.field("matches").and_then(Json::as_array) {
+                for m in matches {
+                    if let (Some(path), Some(body)) = (
+                        m.field("rel_path").and_then(Json::as_str),
+                        m.field("body").and_then(Json::as_str),
+                    ) {
+                        let anchor = DigestAnchor {
+                            repo_hash: 1,
+                            path_hash: sha256_bytes(path.as_bytes()),
+                            pre_image: sha256_bytes(body.as_bytes()),
+                        };
+                        let _ = bb.ingest_observed_code(path, body, anchor);
+                    }
+                }
+            }
+            if let Some(hits) = res_json.field("hits").and_then(Json::as_array) {
+                for h in hits {
+                    if let (Some(path), Some(snippet)) = (
+                        h.field("path").and_then(Json::as_str),
+                        h.field("snippet").and_then(Json::as_str),
+                    ) {
+                        let anchor = DigestAnchor {
+                            repo_hash: 1,
+                            path_hash: sha256_bytes(path.as_bytes()),
+                            pre_image: digest,
+                        };
+                        let _ = bb.ingest_observed_code(path, snippet, anchor);
+                    }
+                }
+            }
+        }
+        for path in paths {
+            let path_hash = sha256_bytes(path.as_bytes());
+            let anchor = DigestAnchor {
+                repo_hash: 1,
+                path_hash,
+                pre_image: digest,
+            };
+            let _ = bb.ingest_observed(String::from(tool_name), RelationKind::Reads, path, anchor);
+        }
+        let _ = bb.derive_fixpoint();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2516,6 +2997,403 @@ mod tests {
         let captured_s2 = prompts_s2.lock().unwrap();
         let z2_s2 = String::from_utf8_lossy(&captured_s2[0].zone2_event_surface);
         assert!(z2_s2.contains("Prior Session Handoff"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn neurosymbolic_arm_preserves_wire_prefix_and_handles_batch_and_invalidations() {
+        struct NsTestDeliberative {
+            steps: std::collections::VecDeque<Vec<ModelStreamDelta>>,
+            prompts: Arc<Mutex<Vec<StratifiedPrompt>>>,
+            desc: ModelDescriptor,
+        }
+        impl StochasticModelPort for NsTestDeliberative {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.desc
+            }
+            fn model_fingerprint(&self) -> &str {
+                "ns-test-delib"
+            }
+        }
+        impl DeliberativeStreamPort for NsTestDeliberative {
+            type Err = ModelPortError;
+            type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelPortError>>;
+            fn stream_turn(
+                &mut self,
+                prompt: &StratifiedPrompt,
+                _tool_grammar: ToolGrammarMode<'_>,
+                _sampling: SamplingPolicy,
+            ) -> Result<Self::Stream, Self::Err> {
+                self.prompts.lock().unwrap().push(prompt.clone());
+                let items = self.steps.pop_front().unwrap_or_default();
+                Ok(items.into_iter().map(Ok).collect::<Vec<_>>().into_iter())
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hexcore-ns-arm-{nanos}"));
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(base.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        fs::write(base.join("src/extra.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+        fs::write(base.join("src/blocked.rs"), "pub fn secret() {}\n").unwrap();
+        let canon_base = fs::canonicalize(&base).unwrap();
+
+        let mut non_safe_dialect = ModelDialect::generic();
+        non_safe_dialect.user_msg_folds_prior_reasoning = true;
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut delib = NsTestDeliberative {
+            steps: std::collections::VecDeque::from([
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("call_1"),
+                        tool_name: String::from("read_slice"),
+                        json_args_fragment: String::from(
+                            "{\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":1}",
+                        ),
+                    },
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 1,
+                        call_id: String::from("call_2"),
+                        tool_name: String::from("read_slice"),
+                        json_args_fragment: String::from(
+                            "{\"rel_path\":\"src/blocked.rs\",\"start_line\":1,\"end_line\":1}",
+                        ),
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("call_3"),
+                        tool_name: String::from("read_batch"),
+                        json_args_fragment: String::from(
+                            "{\"requests\":[{\"rel_path\":\"src/lib.rs\"},{\"rel_path\":\"src/extra.rs\"}]}",
+                        ),
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from("Done.")),
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ],
+            ]),
+            prompts: Arc::clone(&prompts),
+            desc: ModelDescriptor {
+                dialect: non_safe_dialect,
+                ..ModelDescriptor::default()
+            },
+        };
+        let mut router = ModelRouter::new(&mut delib);
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), canon_base.clone());
+        let mut cfg = SessionConfig::new(
+            "ns-arm-test",
+            "You are HexCore.",
+            "Inspect src/lib.rs",
+            "fake",
+            "llm-fake",
+            4,
+            0,
+            repos,
+            false,
+            true,
+        );
+        cfg.dialect = non_safe_dialect;
+        cfg.neurosymbolic_arm =
+            NeurosymbolicArm::RELATIONAL_BLACKBOARD | NeurosymbolicArm::CUSTODY_MASK;
+        cfg.symbolic_constraints = SymbolicConstraintSpec {
+            allowed_rel_paths: vec![String::from("src/lib.rs"), String::from("src/extra.rs")],
+            allowed_symbols: Vec::new(),
+        };
+        let spent = AtomicU64::new(0);
+        let telemetry = hexcore_ports::telemetry::NoopTelemetryPort;
+
+        let out = SessionDriver::run(&mut router, &cfg, &spent, &telemetry, None, None);
+        assert_eq!(out.status, "ok");
+        assert!(out.trajectory[0].tool_executions[0].ok);
+        assert!(!out.trajectory[0].tool_executions[1].ok);
+        assert!(out.trajectory[0].tool_executions[1].policy_denied);
+        assert!(
+            out.trajectory[0].tool_executions[1]
+                .result_json
+                .contains("DISALLOWED_PATH")
+        );
+        assert!(out.trajectory[1].tool_executions[0].ok);
+
+        let captured = prompts.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        // Zone 1 stays byte-identical and Zone 2 remains strictly append-only across all turns.
+        assert_eq!(
+            captured[0].zone1_immutable_prefix,
+            captured[1].zone1_immutable_prefix
+        );
+        assert_eq!(
+            captured[1].zone1_immutable_prefix,
+            captured[2].zone1_immutable_prefix
+        );
+        assert!(
+            captured[1]
+                .zone2_event_surface
+                .starts_with(&captured[0].zone2_event_surface)
+        );
+        assert!(
+            captured[2]
+                .zone2_event_surface
+                .starts_with(&captured[1].zone2_event_surface)
+        );
+        // Structured wire messages on Turn 1 must remain an exact immutable prefix of Turn 2
+        // even with `user_msg_folds_prior_reasoning = true` (zero retroactive Tool mutation).
+        let m1 = &captured[1].structured.as_ref().unwrap().messages;
+        let m2 = &captured[2].structured.as_ref().unwrap().messages;
+        assert_eq!(&m2[..m1.len()], m1.as_slice());
+
+        // Verify `read_batch` requests array ingestion and `patch_apply` invalidation delta directly.
+        let mut bb = EpistemicBlackboard::new();
+        let empty_repos = BTreeMap::new();
+        let mut batch_res = String::from("{\"ok\":true}");
+        assert!(
+            update_blackboard_after_tool(
+                &mut bb,
+                &empty_repos,
+                "read_batch",
+                "{\"requests\":[{\"rel_path\":\"src/lib.rs\"},{\"rel_path\":\"src/extra.rs\"}]}",
+                &mut batch_res,
+                true,
+                true,
+            )
+            .is_none()
+        );
+        assert!(bb.project_zone3_slice(1_024).contains("src/extra.rs"));
+        let mut patch_res = String::from("{\"ok\":true,\"changed\":1}");
+        let inv = update_blackboard_after_tool(
+            &mut bb,
+            &empty_repos,
+            "patch_apply",
+            "{\"rel_path\":\"src/lib.rs\"}",
+            &mut patch_res,
+            true,
+            true,
+        );
+        assert!(inv.as_deref().is_some_and(|s| s.contains("[INVALIDATED]")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn blackboard_deduplicates_unchanged_rereads_and_refreshes_after_mutation() {
+        struct DedupTestDeliberative {
+            steps: std::collections::VecDeque<Vec<ModelStreamDelta>>,
+            prompts: Arc<Mutex<Vec<StratifiedPrompt>>>,
+            desc: ModelDescriptor,
+        }
+        impl StochasticModelPort for DedupTestDeliberative {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.desc
+            }
+            fn model_fingerprint(&self) -> &str {
+                "dedup-test-delib"
+            }
+        }
+        impl DeliberativeStreamPort for DedupTestDeliberative {
+            type Err = ModelPortError;
+            type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelPortError>>;
+            fn stream_turn(
+                &mut self,
+                prompt: &StratifiedPrompt,
+                _tool_grammar: ToolGrammarMode<'_>,
+                _sampling: SamplingPolicy,
+            ) -> Result<Self::Stream, Self::Err> {
+                self.prompts.lock().unwrap().push(prompt.clone());
+                let items = self.steps.pop_front().unwrap_or_default();
+                Ok(items.into_iter().map(Ok).collect::<Vec<_>>().into_iter())
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hexcore-bb-dedup-{nanos}"));
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(
+            base.join("src/lib.rs"),
+            "pub fn ok() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        fs::write(base.join("src/extra.rs"), "pub fn three() -> i32 { 3 }\n").unwrap();
+        let canon_base = fs::canonicalize(&base).unwrap();
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut non_safe_dialect = ModelDialect::generic();
+        non_safe_dialect.user_msg_folds_prior_reasoning = true;
+        let mut delib = DedupTestDeliberative {
+            steps: std::collections::VecDeque::from([
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("c1"),
+                        tool_name: String::from("read_slice"),
+                        json_args_fragment: String::from(
+                            "{\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2}",
+                        ),
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("c2"),
+                        tool_name: String::from("read_batch"),
+                        json_args_fragment: String::from(
+                            "{\"requests\":[{\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2},{\"rel_path\":\"src/extra.rs\",\"start_line\":1,\"end_line\":1}]}",
+                        ),
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from("Done.")),
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ],
+            ]),
+            prompts: Arc::clone(&prompts),
+            desc: ModelDescriptor {
+                dialect: non_safe_dialect,
+                ..ModelDescriptor::default()
+            },
+        };
+        let mut router = ModelRouter::new(&mut delib);
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), canon_base.clone());
+        let mut cfg = SessionConfig::new(
+            "bb-dedup-test",
+            "You are HexCore.",
+            "Inspect files.",
+            "fake",
+            "llm-fake",
+            4,
+            0,
+            repos.clone(),
+            false,
+            true,
+        );
+        cfg.dialect = non_safe_dialect;
+        cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        let spent = AtomicU64::new(0);
+        let telemetry = hexcore_ports::telemetry::NoopTelemetryPort;
+
+        let out = SessionDriver::run(&mut router, &cfg, &spent, &telemetry, None, None);
+        assert_eq!(out.status, "ok");
+        // First read returns full bytes; second turn batch deduplicates `src/lib.rs` while returning `src/extra.rs`.
+        assert!(
+            out.trajectory[0].tool_executions[0]
+                .result_json
+                .contains("pub fn ok() -> i32")
+        );
+        let t1_res = &out.trajectory[1].tool_executions[0].result_json;
+        assert!(t1_res.contains("\"dedup_unchanged\":true"));
+        assert!(t1_res.contains("pub fn three() -> i32"));
+        assert!(!t1_res.contains("pub fn ok() -> i32"));
+
+        let captured = prompts.lock().unwrap();
+        let m1 = &captured[1].structured.as_ref().unwrap().messages;
+        let m2 = &captured[2].structured.as_ref().unwrap().messages;
+        assert_eq!(&m2[..m1.len()], m1.as_slice());
+
+        // BASELINE never deduplicates repeated reads.
+        let mut baseline_delib = DedupTestDeliberative {
+            steps: std::collections::VecDeque::from([
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("b1"),
+                        tool_name: String::from("read_slice"),
+                        json_args_fragment: String::from(
+                            "{\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2}",
+                        ),
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("b2"),
+                        tool_name: String::from("read_slice"),
+                        json_args_fragment: String::from(
+                            "{\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2}",
+                        ),
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from("Baseline done.")),
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ],
+            ]),
+            prompts: Arc::new(Mutex::new(Vec::new())),
+            desc: ModelDescriptor::default(),
+        };
+        let mut baseline_router = ModelRouter::new(&mut baseline_delib);
+        let mut baseline_cfg = cfg;
+        baseline_cfg.neurosymbolic_arm = NeurosymbolicArm::BASELINE;
+        let baseline_out = SessionDriver::run(
+            &mut baseline_router,
+            &baseline_cfg,
+            &spent,
+            &telemetry,
+            None,
+            None,
+        );
+        assert!(
+            baseline_out.trajectory[1].tool_executions[0]
+                .result_json
+                .contains("pub fn ok() -> i32")
+        );
+        assert!(
+            !baseline_out.trajectory[1].tool_executions[0]
+                .result_json
+                .contains("dedup_unchanged")
+        );
+
+        // Direct mutation on disk changes whole-file digest, so subsequent read returns fresh content.
+        let mut bb = EpistemicBlackboard::new();
+        let mut first_res = String::from(
+            "{\"ok\":true,\"repo\":\"app\",\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2,\"total_lines\":2,\"truncated\":false,\"content\":\"1: pub fn ok() -> i32 { 1 }\\n2: pub fn two() -> i32 { 2 }\\n\"}",
+        );
+        update_blackboard_after_tool(
+            &mut bb,
+            &repos,
+            "read_slice",
+            "{\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2}",
+            &mut first_res,
+            true,
+            true,
+        );
+        assert!(first_res.contains("pub fn ok() -> i32"));
+
+        fs::write(
+            base.join("src/lib.rs"),
+            "pub fn ok_mutated() -> i32 { 99 }\npub fn two() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let mut post_mut_res = String::from(
+            "{\"ok\":true,\"repo\":\"app\",\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2,\"total_lines\":2,\"truncated\":false,\"content\":\"1: pub fn ok_mutated() -> i32 { 99 }\\n2: pub fn two() -> i32 { 2 }\\n\"}",
+        );
+        update_blackboard_after_tool(
+            &mut bb,
+            &repos,
+            "read_slice",
+            "{\"rel_path\":\"src/lib.rs\",\"start_line\":1,\"end_line\":2}",
+            &mut post_mut_res,
+            true,
+            true,
+        );
+        assert!(post_mut_res.contains("pub fn ok_mutated() -> i32"));
+        assert!(!post_mut_res.contains("dedup_unchanged"));
 
         let _ = fs::remove_dir_all(&base);
     }

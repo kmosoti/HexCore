@@ -9,8 +9,10 @@ publish = false
 [dependencies]
 hexcore-arena.workspace = true
 hexcore-kernel.workspace = true
+hexcore-memory.workspace = true
 hexcore-ports.workspace = true
 hexcore-sandbox.workspace = true
+hexcore-topology.workspace = true
 hexcore-verification.workspace = true
 hexcore-workspace.workspace = true
 llm-openai-compat.workspace = true
