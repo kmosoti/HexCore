@@ -78,45 +78,45 @@
     <rect x="100" y="118" width="144" height="74" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
     <circle cx="118" cy="141" r="4.5" fill="var(--ok)" />
     <text x="130" y="145" font-size="13" font-weight="600" fill="var(--fg)">Runtime</text>
-    <text x="116" y="170" font-size="12" fill="var(--muted)">Session driver</text>
+    <text x="116" y="170" font-size="12" fill="var(--muted)">Driver &amp; transducer</text>
 
     <rect x="260" y="118" width="144" height="74" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
     <circle cx="278" cy="141" r="4.5" fill="var(--ok)" />
     <text x="290" y="145" font-size="13" font-weight="600" fill="var(--fg)">LLM Client</text>
-    <text x="276" y="170" font-size="12" fill="var(--muted)">5 model ports</text>
+    <text x="276" y="170" font-size="12" fill="var(--muted)">Streams &amp; schemas</text>
 
     <rect x="420" y="118" width="144" height="74" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
     <circle cx="438" cy="141" r="4.5" fill="var(--ok)" />
-    <text x="450" y="145" font-size="13" font-weight="600" fill="var(--fg)">Workspace</text>
-    <text x="436" y="170" font-size="12" fill="var(--muted)">Patch &amp; search</text>
+    <text x="450" y="145" font-size="13" font-weight="600" fill="var(--fg)">Blackboard</text>
+    <text x="436" y="170" font-size="12" fill="var(--muted)">Datalog &amp; search</text>
 
     <rect x="580" y="118" width="144" height="74" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
     <circle cx="598" cy="141" r="4.5" fill="var(--ok)" />
-    <text x="610" y="145" font-size="13" font-weight="600" fill="var(--fg)">Containment</text>
-    <text x="596" y="170" font-size="12" fill="var(--muted)">OS &amp; spill</text>
+    <text x="610" y="145" font-size="13" font-weight="600" fill="var(--fg)">Workspace</text>
+    <text x="596" y="170" font-size="12" fill="var(--muted)">Patch &amp; symbols</text>
 
     <rect x="740" y="118" width="144" height="74" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
     <circle cx="758" cy="141" r="4.5" fill="var(--ok)" />
-    <text x="770" y="145" font-size="13" font-weight="600" fill="var(--fg)">Telemetry</text>
-    <text x="756" y="170" font-size="12" fill="var(--muted)">FabricO11y</text>
+    <text x="770" y="145" font-size="13" font-weight="600" fill="var(--fg)">Containment</text>
+    <text x="756" y="170" font-size="12" fill="var(--muted)">OS sandbox &amp; spill</text>
 
     <rect x="900" y="118" width="144" height="74" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
     <circle cx="918" cy="141" r="4.5" fill="var(--ok)" />
-    <text x="930" y="145" font-size="13" font-weight="600" fill="var(--fg)">Verifier</text>
-    <text x="916" y="170" font-size="12" fill="var(--muted)">CI &amp; proofs</text>
+    <text x="930" y="145" font-size="13" font-weight="600" fill="var(--fg)">Oracles</text>
+    <text x="916" y="170" font-size="12" fill="var(--muted)">CEGIS &amp; telemetry</text>
   </g>
 
   <!-- Tier 3: Ports & Policy Gate -->
   <rect x="100" y="226" width="944" height="56" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
   <circle cx="122" cy="254" r="5" fill="var(--ok)" />
   <text x="138" y="250" font-size="14" font-weight="600" fill="var(--fg)">Ports &amp; Policy Gate</text>
-  <text x="138" y="268" font-size="12" fill="var(--muted)">Capability ports · Confined FS · Stochastic receipts · Zero unsafe</text>
+  <text x="138" y="268" font-size="12" fill="var(--muted)">Model &amp; blackboard ports · Confined FS · Receipts · Zero unsafe</text>
 
   <!-- Tier 4: Pure Kernel -->
   <rect x="210" y="316" width="724" height="58" rx="14" fill="var(--card)" stroke="var(--ok)" stroke-width="2" />
   <circle cx="234" cy="345" r="5.5" fill="var(--ok)" />
   <text x="252" y="340" font-size="15" font-weight="700" fill="var(--fg)">Pure Sans-I/O Kernel</text>
-  <text x="252" y="359" font-size="12" fill="var(--muted)">9-phase step · Ledger · Context zones · Custody × fidelity</text>
+  <text x="252" y="359" font-size="12" fill="var(--muted)">9-phase step · Kernel agenda · Epistemic warrants · Context zones</text>
 
   <!-- Legend -->
   <g font-size="12" fill="var(--muted)">

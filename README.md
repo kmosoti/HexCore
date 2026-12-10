@@ -2,40 +2,61 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo/hexcore-wordmark-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo/hexcore-wordmark-light.svg">
-    <img alt="HexCore Sans-I/O Hexagonal Runtime" src="assets/logo/hexcore-wordmark-light.svg" width="480">
+    <img alt="HexCore" src="assets/logo/hexcore-wordmark-light.svg" width="480">
   </picture>
 </p>
 
 # HexCore
 
-HexCore is an architectural specification and experimental Rust `1.100.1` workspace for a Sans-I/O, hexagonal agentic runtime. It models every agent invocation as a lease-fenced, event-sourced discrete unit of work (`WorkItem -> Turn -> Step -> Attempt`) executed by a pure state-machine kernel surrounded by reversible capability seams and split-trust containment boundaries.
+I built a `#![no_std]`, zero-dependency, Kani-checked Rust state machine to negotiate with a text predictor that will happily invent a function called `is_valid()` if you leave it unsupervised for four turns. That sounds slightly ridiculous, and it is, which is half the fun.
 
-## Architectural Thesis
+HexCore is a Sans-I/O hexagonal neurosymbolic runtime. Every agent run executes as a lease-fenced `WorkItem -> Turn -> Step -> Attempt` inside an append-only event ledger. The neural model proposes guesses and parses messy intent; deterministic Rust owns state transitions, memory, budgets, and proof.
 
-HexCore enforces two structural laws:
+## How the Hexagon Works
 
-- **Strict inward dependencies.** Outer adapters (UI surfaces, LLM adapters and protocol fakes, ledger stores, custom memory arenas, WASM script runners, OS sandboxes, and multi-agent topologies) depend on port traits in `hexcore-ports`, which depend solely on `hexcore-kernel`.
-- **Effect closure in the kernel.** `hexcore-kernel::step` accepts `CoreInput` values and produces `EffectCommand` descriptors with zero filesystem, network, clock, randomness, environment, or async-runtime access.
+`hexcore-kernel` has no clock, no filesystem, no sockets, no randomness, and no `unsafe`. It takes a `CoreInput`, steps through nine phases, and returns `EffectCommand` descriptors for outer adapters to run. Every boundary points inward (`hexcore-runtime -> adapters/* -> hexcore-ports -> hexcore-kernel`), so swapping a cloud API for a local 4B model or an offline protocol fake changes zero kernel code.
 
-## Repository Sequence
+<p align="center">
+  <img alt="HexCore inward hexagonal layers" src="assets/diagrams/01-hexagonal-layers.svg" width="760">
+</p>
 
-1. [Engineering and Design Philosophy](docs/philosophy.md): Eight foundational engineering commitments governing units of work, Sans-I/O boundaries, reversible seams, context physics, zero-quota protocol fakes, physical containment, five-state epistemic honesty, and asymptotic complexity with minimal readable craft.
-2. [Research Provenance](docs/research/00-rust-native-agentic-harness-synthesis.md): Upstream synthesis across NVIDIA NOOA/OpenShell, AWS Strands, OpenAI Codex CLI, Google Antigravity, DeepSeek Harness/Cordis, Pi (`1.0` and Durable), and discrete unit-of-work execution.
-3. [Sans-I/O Hexagonal Architecture](docs/architecture/01-sans-io-hexagonal-architecture.md): Normative Rust `1.100.1` architectural specification, nine-phase step lifecycle, Three-Zone Stratified Context physics, Day-Zero anti-patterns, and compile-time proof-token invariants.
-4. [Delivery Sequence (M0 Initiate)](docs/architecture/02-delivery-sequence.md): Ordered phase DAG mapping six Epics and child issues onto [M0: Initiate (Experimental)](https://github.com/kmosoti/HexCore/milestone/1) (target `2026-12-31`) and the [HexCore — M0: Initiate Project](https://github.com/users/kmosoti/projects/11).
-5. [Agent Entry Point (`AGENTS.md`)](AGENTS.md) and [Agent-Agnostic Skills (`.agents/`)](.agents/README.md): Compact Zone 1 operating contract paired with progressive-disclosure workspace skills.
-6. [Visual Identity (Canonical Port-Gate Hexagon)](assets/logo/README.md): Canonical copper-and-cyan hexagonal port-gate vector marks and archived exploration concepts ([#4](https://github.com/kmosoti/HexCore/issues/4)).
+Claims stay marked as conjectures until an oracle settles them. Promoting an obligation to `EpistemicStatus::Verified` requires an `OracleWarrantProof`, a zero-sized private token minted only when an unpatched pre-image fails (`exit_code != 0`) and a patched candidate passes (`exit_code == 0`) inside OS confinement. A self-satisfying test cannot mint a warrant.
 
-## Repository Layout
+Observations live on a digest-anchored relational blackboard (`EpistemicBlackboard`) with line-range coverage tracking and bottom-up Datalog derivation. When a file digest changes, derived facts invalidate automatically. Older turns compact around verified facts and covered ranges instead of lossy prose summaries.
 
-- `docs/philosophy.md`: Core engineering and design philosophy.
-- `docs/research/`: Upstream research synthesis imported with explicit provenance.
-- `docs/architecture/`: Normative Sans-I/O hexagonal specification and milestone delivery sequence.
-- `AGENTS.md` and `.agents/`: Compact root agent contract and vendor-neutral progressive-disclosure skills.
-- `assets/logo/`: Working SVG marks and preliminary workshop concepts (`concepts/`).
-- `.github/`: Issue forms for Epics, architecture tasks, and ADRs, PR boundary checklists, and code ownership.
-- `rust-toolchain.toml`: Pinned Rust `1.100.1` toolchain with `rustfmt` and `clippy`.
+<p align="center">
+  <img alt="HexCore neurosymbolic grounded transducer loop" src="assets/diagrams/05-neurosymbolic-transducer.svg" width="760">
+</p>
 
-## Licensing
+## A Turn in the CLI
 
-HexCore is licensed under the [Apache License, Version 2.0](LICENSE).
+Everything runs offline first against stateful protocol fakes (`adapters/llm-fake`) before a single live token leaves the machine:
+
+```console
+$ cargo run -q -p hexcore-cli -- run --llm-fake --repo hexcore=. --no-fabric "inspect workspace"
+[reasoning] Listing workspace files via search_files.
+[tool_call #0 id=fake_search_0 name=search_files] {"repo":"hexcore","glob":"*","max_hits":10}
+[usage] input=803 cached=0 output=22 reasoning=11 cache_hit_bytes=0 stop=ToolUse
+
+[hexcore llm-fake] echoed prompt: inspect workspace
+[usage] input=901 cached=796 output=13 reasoning=0 cache_hit_bytes=3183 stop=EndTurn
+```
+
+Notice `cached=796` and `cache_hit_bytes=3183` on turn two: Zone 1 and committed Zone 2 stay byte-identical across turns so prefix caches survive tool dispatch and compaction.
+
+## The Experiment
+
+What happens when a small quantized model on a 4 GiB laptop GPU and a 1M-token cloud model run under the exact same deterministic harness?
+
+In `GROUNDED_TRANSDUCER` mode, the runtime strips tool schemas out of Zone 1, grounds confined file excerpts and symbols up front, and runs the model as a schema-constrained semantic transducer. If a draft cites an unread file, invents a symbol, or leaks tool markup, the runtime hands back a minimal counterexample and asks again under a halving retry budget. Under those constraints, even a 4B local model stops guessing and starts declaring *"not observed"* when evidence is missing.
+
+## Further Reading
+
+- [Philosophy](docs/philosophy.md): Engineering commitments governing units of work, reversible seams, context physics, and epistemic honesty.
+- [Sans-I/O Hexagonal Architecture](docs/architecture/01-sans-io-hexagonal-architecture.md): Nine-phase step lifecycle, three-zone context projection, and compile-time proof tokens.
+- [Agent Operating Contract](AGENTS.md): Workspace invariants and entry points.
+- [Emergence Log](docs/emergence/README.md): Empirical notes from running symbolic constraints against live models.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

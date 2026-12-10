@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 270" role="img" aria-label="HexCore Neurosymbolic Grounded Transducer Loop">
+  <style>
+    :root {
+      --bg: #ffffff;
+      --card: #f8fafc;
+      --border: #cbd5e1;
+      --fg: #0f172a;
+      --muted: #475569;
+      --ok: #16a34a;
+      --accent: #2563eb;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --card: #161b22;
+        --border: #30363d;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --ok: #3fb950;
+        --accent: #58a6ff;
+      }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted)" />
+    </marker>
+  </defs>
+
+  <rect width="100%" height="100%" rx="12" fill="var(--bg)" />
+
+  <!-- Regime Labels -->
+  <g font-size="12" fill="var(--muted)" font-weight="500">
+    <text x="122" y="34" text-anchor="middle">Neural · Schema</text>
+    <text x="334" y="34" text-anchor="middle">Symbolic · Pure</text>
+    <text x="546" y="34" text-anchor="middle">Neural · Schema</text>
+    <text x="758" y="34" text-anchor="middle">Symbolic · Oracle</text>
+  </g>
+
+  <!-- Forward Left-to-Right Arrows (Zero Crossings) -->
+  <g fill="none" stroke="var(--muted)" stroke-width="1.5" opacity="0.7" marker-end="url(#arrow)">
+    <line x1="210" y1="90" x2="242" y2="90" />
+    <line x1="422" y1="90" x2="454" y2="90" />
+    <line x1="634" y1="90" x2="666" y2="90" />
+  </g>
+
+  <!-- Counterexample Return Arc (Verify -> Synthesize) -->
+  <g fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 4" opacity="0.75" marker-end="url(#arrow)">
+    <path d="M 758 130 L 758 184 Q 758 196 746 196 L 558 196 Q 546 196 546 184 L 546 134" />
+  </g>
+  <text x="652" y="216" text-anchor="middle" font-size="12" fill="var(--muted)">Counterexample retry (bounded budget)</text>
+
+  <!-- Stage 1: Pass 1 QueryPlan -->
+  <rect x="34" y="50" width="176" height="80" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+  <circle cx="54" cy="76" r="4.5" fill="var(--ok)" />
+  <text x="68" y="80" font-size="14" font-weight="600" fill="var(--fg)">1. Transduce</text>
+  <text x="54" y="106" font-size="12" fill="var(--muted)">Typed query plan</text>
+
+  <!-- Stage 2: Pass 2 Symbolic Pre-Grounding -->
+  <rect x="246" y="50" width="176" height="80" rx="12" fill="var(--card)" stroke="var(--ok)" stroke-width="1.8" />
+  <circle cx="266" cy="76" r="4.5" fill="var(--ok)" />
+  <text x="280" y="80" font-size="14" font-weight="600" fill="var(--fg)">2. Ground</text>
+  <text x="266" y="106" font-size="12" fill="var(--muted)">Blackboard &amp; policy</text>
+
+  <!-- Stage 3: Pass 3 GroundedReport -->
+  <rect x="458" y="50" width="176" height="80" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+  <circle cx="478" cy="76" r="4.5" fill="var(--ok)" />
+  <text x="492" y="80" font-size="14" font-weight="600" fill="var(--fg)">3. Synthesize</text>
+  <text x="478" y="106" font-size="12" fill="var(--muted)">Claim graph JSON</text>
+
+  <!-- Stage 4: Deterministic Oracle Verifier -->
+  <rect x="670" y="50" width="176" height="80" rx="12" fill="var(--card)" stroke="var(--ok)" stroke-width="1.8" />
+  <circle cx="690" cy="76" r="4.5" fill="var(--ok)" />
+  <text x="704" y="80" font-size="14" font-weight="600" fill="var(--fg)">4. Verify</text>
+  <text x="690" y="106" font-size="12" fill="var(--muted)">Warrants &amp; citations</text>
+
+  <!-- Legend -->
+  <g font-size="12" fill="var(--muted)">
+    <circle cx="42" cy="248" r="4.5" fill="var(--ok)" />
+    <text x="54" y="252">Built &amp; passing · Zero tools in Zone 1 · Unobserved claims stay marked unknown</text>
+  </g>
+</svg>
