@@ -45,6 +45,14 @@ passing plain literal keywords to `search_literals` or bounded regex to `search_
 Complete your repository inspection within 4 to 6 turns so you reserve a final turn to write a thorough report citing exact `<alias>:<relative_path>` files. \
 Synthesize: (a) Implemented Mechanisms Verified, (b) Spec-vs-Code Gaps / Failure Modes, (c) Quantitative Bounds / Invariants, and (d) Falsifiable Next Checks.";
 
+const GROUNDED_TRANSDUCER_SYSTEM_PROMPT: &str = "\
+You are a principal systems auditor running inside HexCore in grounded zero-tool synthesis mode. \
+No tools are available; all verified source excerpts and symbolic blackboard facts are already provided in the prompt. \
+Never emit `read_batch`, `read_slice`, `inspect_work_item`, or `<tool_call>` markup. \
+Cite ONLY verified `<alias>:<relative_path>` files and real symbols present in the grounded evidence. \
+If a requested symbol or behavior is absent from the provided evidence, explicitly state that it was not observed rather than guessing. \
+Synthesize concisely: (a) Implemented Mechanisms Verified, (b) Spec-vs-Code Gaps / Failure Modes, (c) Quantitative Bounds / Invariants, and (d) Falsifiable Next Checks.";
+
 /// Configuration for `cargo xtask eval soak`.
 pub struct SoakRunConfig {
     pub llm_fake: bool,
@@ -67,6 +75,7 @@ pub struct SoakRunConfig {
     pub no_fabric: bool,
     pub allow_write: bool,
     pub usable_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u32>,
     pub neurosymbolic_arm: NeurosymbolicArm,
 }
 
@@ -203,6 +212,7 @@ pub fn run_soak_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), Strin
         no_fabric: false,
         allow_write: false,
         usable_input_tokens: None,
+        max_output_tokens: None,
         neurosymbolic_arm: NeurosymbolicArm::BASELINE,
     };
 
@@ -330,7 +340,7 @@ pub fn run_soak_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), Strin
             }
             "--arm" => {
                 let raw = args.next().ok_or(
-                    "--arm requires `baseline`, `cegis`, `blackboard`, `search`, `cegis+blackboard`, or `full`",
+                    "--arm requires `baseline`, `cegis`, `blackboard`, `search`, `cegis+blackboard`, `grounded-transducer`, or `full`",
                 )?;
                 cfg.neurosymbolic_arm = parse_neurosymbolic_arm(&raw)?;
             }
@@ -345,6 +355,18 @@ pub fn run_soak_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), Strin
                     return Err(String::from("--usable-input-tokens must be >= 1024"));
                 }
                 cfg.usable_input_tokens = Some(parsed);
+            }
+            "--max-output-tokens" => {
+                let raw = args
+                    .next()
+                    .ok_or("--max-output-tokens requires a positive integer >= 1")?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --max-output-tokens `{raw}`"))?;
+                if parsed == 0 {
+                    return Err(String::from("--max-output-tokens must be >= 1"));
+                }
+                cfg.max_output_tokens = Some(parsed);
             }
             other => return Err(format!("unknown argument for `eval soak`: `{other}`")),
         }
@@ -442,21 +464,28 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
         .provider
         .or(saved.provider)
         .unwrap_or(ProviderPreset::Fireworks);
+    let inherit_saved = cfg.provider.is_none() || saved.provider == Some(preset);
     let api_key = if cfg.llm_fake {
         None
     } else {
         credentials::resolve_api_key_noninteractive(preset)?
     };
     let mut adapter_cfg = OpenAiCompatConfig::from_preset(preset, api_key);
-    if let Some(url) = cfg.base_url.or(saved.base_url) {
+    if let Some(url) = cfg
+        .base_url
+        .or_else(|| inherit_saved.then_some(saved.base_url).flatten())
+    {
         adapter_cfg.base_url = url;
     }
-    if let Some(model) = cfg.model.or(saved.model) {
+    if let Some(model) = cfg
+        .model
+        .or_else(|| inherit_saved.then_some(saved.model).flatten())
+    {
         adapter_cfg.model = model;
     }
     adapter_cfg.service_tier = cfg
         .service_tier
-        .or(saved.service_tier)
+        .or_else(|| inherit_saved.then_some(saved.service_tier).flatten())
         .unwrap_or(ServiceTier::Standard);
     adapter_cfg.retry_policy = RetryPolicy {
         max_capacity_retries: cfg.max_retries.or(saved.max_retries).unwrap_or(3),
@@ -522,7 +551,10 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
     } else {
         hexcore_runtime::catalog::resolve_model_dialect(&provider_label, &model_id)
     };
-    let max_output_tokens = saved.max_tokens.unwrap_or(0);
+    let max_output_tokens = cfg
+        .max_output_tokens
+        .or_else(|| inherit_saved.then_some(saved.max_tokens).flatten())
+        .unwrap_or(0);
     let pricing = hexcore_runtime::catalog::default_pricing_for_model(&model_id);
     let workers = cfg.concurrency.max(1).min(count.max(1));
     let results = Arc::new(Mutex::new(Vec::<SoakTaskRecord>::with_capacity(count)));
@@ -552,7 +584,12 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
                     let item = items[idx].clone();
                     let correlation_id = format!("corr-{batch_ts}-{}", item.id);
                     let run_id = format!("hexcore-soak-{batch_ts}-{}", item.id);
-                    let sys_prompt = if grounded {
+                    let transducer_mode = cfg
+                        .neurosymbolic_arm
+                        .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
+                    let sys_prompt = if grounded && transducer_mode {
+                        GROUNDED_TRANSDUCER_SYSTEM_PROMPT
+                    } else if grounded {
                         AUDIT_SYSTEM_PROMPT
                     } else {
                         CATALOG_SYSTEM_PROMPT
@@ -583,6 +620,7 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
                         session_cfg.usable_input_tokens = cap;
                     }
                     session_cfg.neurosymbolic_arm = cfg.neurosymbolic_arm;
+                    session_cfg.seed_paths = item.seed_paths.clone();
 
                     let mut extra = SoakExtraTools {
                         item: &item,
@@ -604,7 +642,15 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
                     } else {
                         match OpenAiCompatAdapter::new(clone_compat_cfg(&adapter_cfg)) {
                             Ok(mut adapter) => {
+                                let mut decider_adapter = if transducer_mode {
+                                    OpenAiCompatAdapter::new(clone_compat_cfg(&adapter_cfg)).ok()
+                                } else {
+                                    None
+                                };
                                 let mut router = ModelRouter::new(&mut adapter);
+                                if let Some(dec) = decider_adapter.as_mut() {
+                                    router.decider = Some(dec);
+                                }
                                 SessionDriver::run(
                                     &mut router,
                                     &session_cfg,
@@ -1018,12 +1064,15 @@ fn parse_neurosymbolic_arm(raw: &str) -> Result<NeurosymbolicArm, String> {
         "cegis+blackboard" => {
             Ok(NeurosymbolicArm::CEGIS_ORACLE | NeurosymbolicArm::RELATIONAL_BLACKBOARD)
         }
+        "grounded-transducer" => Ok(NeurosymbolicArm::GROUNDED_TRANSDUCER
+            | NeurosymbolicArm::RELATIONAL_BLACKBOARD
+            | NeurosymbolicArm::CEGIS_ORACLE),
         "full" => Ok(NeurosymbolicArm::CEGIS_ORACLE
             | NeurosymbolicArm::RELATIONAL_BLACKBOARD
             | NeurosymbolicArm::BRANCH_SEARCH
             | NeurosymbolicArm::CUSTODY_MASK),
         other => Err(format!(
-            "unknown --arm `{other}`; expected `baseline`, `cegis`, `blackboard`, `search`, `cegis+blackboard`, or `full`"
+            "unknown --arm `{other}`; expected `baseline`, `cegis`, `blackboard`, `search`, `cegis+blackboard`, `grounded-transducer`, or `full`"
         )),
     }
 }
@@ -1091,6 +1140,7 @@ mod tests {
             no_fabric: true,
             allow_write: false,
             usable_input_tokens: None,
+            max_output_tokens: None,
             neurosymbolic_arm: NeurosymbolicArm::BASELINE,
         })
         .expect("offline grounded soak");
@@ -1129,6 +1179,7 @@ mod tests {
             no_fabric: true,
             allow_write: false,
             usable_input_tokens: None,
+            max_output_tokens: None,
             neurosymbolic_arm: NeurosymbolicArm::BASELINE,
         })
         .expect("offline catalog soak");

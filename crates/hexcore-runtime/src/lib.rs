@@ -13,6 +13,7 @@ pub mod pricing;
 pub mod probes;
 pub mod session;
 pub mod surface_driver;
+pub mod transducer;
 pub mod workspace_tools;
 
 pub use config::{UserConfig, default_config_path, load_config, save_config};
@@ -33,6 +34,10 @@ pub use session::{
     SessionConfig, SessionDriver, SessionOutcome, ToolExecTrace, TurnTrace,
 };
 pub use surface_driver::{InteractiveSurfaceDriver, SurfaceChannel};
+pub use transducer::{
+    ClaimEpistemicStatus, GroundedClaim, GroundedReport, QueryPlan, TransducerIntent,
+    detect_output_integrity_fault, resolve_observed_symbol_matches,
+};
 pub use workspace_tools::{
     ArenaSpillBridge, build_workspace_policy_gate, canonicalize_repos, is_safe_rel_path,
     resolve_confined_path, verify_citations, verify_grounded_citations, workspace_tool_specs,

@@ -53,8 +53,14 @@ use crate::hierarchy::{
     verify_milestone_tool_spec, write_handoff_atomic,
 };
 use crate::pricing::{PricingSchedule, reconcile_budget_nusd, try_reserve_budget_nusd};
+use crate::transducer::{
+    TransducerIntent, detect_output_integrity_fault, render_grounded_report_markdown,
+    resolve_observed_symbol_matches, synthesize_grounded_report, transduce_query_plan,
+    verify_grounded_report,
+};
 use crate::workspace_tools::{
-    build_workspace_policy_gate_with_hierarchy, execute_workspace_tool, json_error,
+    build_workspace_policy_gate_with_hierarchy, exec_confined_read_slice_raw,
+    exec_confined_read_symbol_raw, execute_workspace_tool, is_safe_rel_path, json_error,
     resolve_confined_path, verify_grounded_citations, workspace_tool_specs,
 };
 
@@ -135,6 +141,10 @@ impl NeurosymbolicArm {
     pub const RELATIONAL_BLACKBOARD: Self = Self(1 << 1);
     pub const BRANCH_SEARCH: Self = Self(1 << 2);
     pub const CUSTODY_MASK: Self = Self(1 << 3);
+    /// Canonical 3-pass grounded semantic transducer: Pass 1 (`QueryPlan` strict JSON Schema),
+    /// Pass 2 (confined symbolic pre-grounding + fuzzy/suffix symbol resolution), and Pass 3
+    /// (`GroundedReport` strict JSON Schema + deterministic verifier / zero-tool fallback).
+    pub const GROUNDED_TRANSDUCER: Self = Self(1 << 4);
 
     /// Returns `true` when all bits in `flag` are enabled (`O(1)`).
     #[must_use]
@@ -188,6 +198,7 @@ pub struct SessionConfig {
     pub hierarchy: Option<ContextHierarchy>,
     pub neurosymbolic_arm: NeurosymbolicArm,
     pub symbolic_constraints: SymbolicConstraintSpec,
+    pub seed_paths: Vec<String>,
 }
 
 impl SessionConfig {
@@ -256,6 +267,7 @@ impl SessionConfig {
             hierarchy: None,
             neurosymbolic_arm: NeurosymbolicArm::BASELINE,
             symbolic_constraints: SymbolicConstraintSpec::default(),
+            seed_paths: Vec::new(),
         }
     }
 }
@@ -439,18 +451,22 @@ impl PersistentSession {
             .unwrap_or(dialect.convergence_policy);
 
         let hierarchy = cfg.hierarchy.clone();
-        let mut tools = if cfg.repos.is_empty() {
+        let transducer_mode = cfg
+            .neurosymbolic_arm
+            .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
+        let mut tools = if transducer_mode || cfg.repos.is_empty() {
             Vec::new()
         } else {
             workspace_tool_specs(cfg.allow_write)
         };
-        if hierarchy
-            .as_ref()
-            .is_some_and(|h| !h.milestones.is_empty() && h.milestones_rel_path.is_some())
+        if !transducer_mode
+            && hierarchy
+                .as_ref()
+                .is_some_and(|h| !h.milestones.is_empty() && h.milestones_rel_path.is_some())
         {
             tools.push(verify_milestone_tool_spec());
         }
-        if let Some(extra) = extra_tools {
+        if !transducer_mode && let Some(extra) = extra_tools {
             tools.extend(extra.tool_specs());
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -571,7 +587,15 @@ impl PersistentSession {
 
         self.human_turn_count = self.human_turn_count.saturating_add(1);
         self.next_request_id = self.next_request_id.saturating_add(1);
-        let initial_user_text = if self.human_turn_count == 1 {
+        let bb_enabled = cfg
+            .neurosymbolic_arm
+            .contains(NeurosymbolicArm::RELATIONAL_BLACKBOARD);
+        let transducer_enabled = cfg
+            .neurosymbolic_arm
+            .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
+        let mut blackboard = EpistemicBlackboard::new();
+
+        let base_user_text = if self.human_turn_count == 1 {
             match self
                 .hierarchy
                 .as_ref()
@@ -586,6 +610,56 @@ impl PersistentSession {
         } else {
             user_text.to_owned()
         };
+
+        let mut transducer_tokens = TokenBreakdown::default();
+        let mut transducer_cost = 0u64;
+        let mut plan_extra_files: Vec<String> = Vec::new();
+        let mut plan_extra_symbols: Vec<String> = Vec::new();
+        let mut skip_pregrounding = false;
+        if transducer_enabled
+            && let Some(decider) = router.decider.as_deref_mut()
+            && let Ok((plan, usage)) = transduce_query_plan(
+                decider,
+                &base_user_text,
+                &cfg.seed_paths,
+                dialect,
+                self.next_request_id as u64,
+            )
+        {
+            transducer_tokens.accum_assign(&usage);
+            let p1_cost =
+                cfg.pricing
+                    .cost_nusd(usage.billed_input, usage.cached_read, usage.billed_output);
+            transducer_cost = transducer_cost.saturating_add(p1_cost);
+            reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, 0, p1_cost);
+            plan_extra_files = plan.target_files;
+            plan_extra_symbols = plan.target_symbols;
+            if plan.intent == TransducerIntent::Chat
+                && cfg.seed_paths.is_empty()
+                && plan_extra_files.is_empty()
+            {
+                skip_pregrounding = true;
+            }
+        }
+
+        let initial_user_text = if transducer_enabled
+            && !skip_pregrounding
+            && !cfg.repos.is_empty()
+            && (!cfg.seed_paths.is_empty() || !plan_extra_files.is_empty())
+        {
+            run_grounded_transducer_pregrounding(
+                &base_user_text,
+                cfg,
+                &plan_extra_files,
+                &plan_extra_symbols,
+                &mut self.gate,
+                &mut self.verified_read_paths,
+                &mut blackboard,
+            )
+        } else {
+            base_user_text
+        };
+        let grounded_prompt_snapshot = initial_user_text.clone();
 
         if let Err(err) = kernel_step(
             &mut self.state,
@@ -621,9 +695,10 @@ impl PersistentSession {
 
         let mut turns = 0u64;
         let mut total_tool_calls = 0u64;
-        let mut session_tokens = TokenBreakdown::default();
-        let mut task_cost = 0u64;
+        let mut session_tokens = transducer_tokens;
+        let mut task_cost = transducer_cost;
         let mut final_visible = String::new();
+        let mut last_stop_reason = StopReason::EndTurn;
         let mut last_err: Option<String> = None;
         let mut seen_tool_sigs: BTreeSet<(String, String)> = BTreeSet::new();
         let mut seen_reads: BTreeSet<String> = BTreeSet::new();
@@ -635,16 +710,143 @@ impl PersistentSession {
         let mut invalid_citations = 0u32;
         let mut verified_symbols = 0u32;
         let mut ungrounded_symbols = 0u32;
-        let bb_enabled = cfg
-            .neurosymbolic_arm
-            .contains(NeurosymbolicArm::RELATIONAL_BLACKBOARD);
-        let mut blackboard = EpistemicBlackboard::new();
+        let mut pinned_work_item_json: Option<String> = None;
+        let mut shadow_delta_bytes: usize = 0;
 
         let desired_turn_reserve = cfg.pricing.cost_nusd(32_768, 0, 4_096).max(1);
         let min_turn_reserve = cfg.pricing.cost_nusd(4_096, 0, 512).max(1);
         let max_turns = cfg.max_turns.max(1);
 
-        for turn_idx in 0..max_turns {
+        let mut transducer_completed = false;
+        if transducer_enabled
+            && !verified_read_paths.is_empty()
+            && let Some(decider) = router.decider.as_deref_mut()
+        {
+            let default_alias = cfg
+                .repos
+                .keys()
+                .next()
+                .map(String::as_str)
+                .unwrap_or("repo");
+            let repair_attempts = max_turns.min(3);
+            let mut cex_note: Option<String> = None;
+            for attempt in 0..repair_attempts {
+                let attempt_id = self
+                    .next_request_id
+                    .saturating_mul(100)
+                    .saturating_add(attempt as u128 + 10) as u64;
+                match synthesize_grounded_report(
+                    decider,
+                    &grounded_prompt_snapshot,
+                    cex_note.as_deref(),
+                    dialect,
+                    cfg.max_output_tokens,
+                    attempt_id,
+                ) {
+                    Ok((report, usage, _raw)) => {
+                        turns += 1;
+                        session_tokens.accum_assign(&usage);
+                        let p3_cost = cfg.pricing.cost_nusd(
+                            usage.billed_input,
+                            usage.cached_read,
+                            usage.billed_output,
+                        );
+                        task_cost = task_cost.saturating_add(p3_cost);
+                        reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, 0, p3_cost);
+
+                        let violations = verify_grounded_report(
+                            &report,
+                            verified_read_paths,
+                            blackboard.observed_identifiers(),
+                            default_alias,
+                        );
+                        let rendered = render_grounded_report_markdown(&report, default_alias);
+                        let (vc, uc, ic) =
+                            verify_grounded_citations(&rendered, &cfg.repos, verified_read_paths);
+                        verified_citations = vc;
+                        ungrounded_citations = uc;
+                        invalid_citations = ic;
+                        let sym_audit = blackboard.audit_report_symbols(&rendered);
+                        verified_symbols = sym_audit.verified_symbols.len() as u32;
+                        ungrounded_symbols = sym_audit.ungrounded_symbols.len() as u32;
+                        final_visible = rendered.clone();
+                        last_stop_reason = StopReason::EndTurn;
+
+                        let _ = telemetry.record_turn(&TurnObservation {
+                            correlation_id: cfg.correlation_id.clone(),
+                            run_id: cfg.run_id.clone(),
+                            work_item_id: cfg.work_item_label.clone(),
+                            provider: cfg.provider_label.clone(),
+                            model: cfg.model_label.clone(),
+                            service_tier: cfg.service_tier_label.clone(),
+                            turn_index: attempt as u32,
+                            step_phase: String::from("GroundedTransducerPass3"),
+                            prefix_digest: z1_prefix.prefix_hash,
+                            prefix_digest_changed: false,
+                            tokens: usage,
+                            ttft_ns: 0,
+                            stream_ns: 0,
+                            sse_frames: 1,
+                            capacity_retries: 0,
+                            visible_output_chars: rendered.len(),
+                            reasoning_chars: 0,
+                            reasoning_preserved_in_payload: false,
+                            tool_calls_emitted: 0,
+                            stop_reason: String::from("EndTurn"),
+                            model_inefficiencies: Vec::new(),
+                            harness_inefficiencies: Vec::new(),
+                        });
+                        trajectory.push(TurnTrace {
+                            turn_index: attempt as u32,
+                            tokens: usage,
+                            ttft_ns: 0,
+                            stream_ns: 0,
+                            sse_frames: 1,
+                            capacity_retries: 0,
+                            cache_hit_bytes: 0,
+                            model_fingerprint: decider.model_fingerprint().to_owned(),
+                            reasoning_content: String::new(),
+                            visible_output: rendered,
+                            tool_calls: Vec::new(),
+                            tool_executions: Vec::new(),
+                            model_inefficiencies: Vec::new(),
+                            harness_inefficiencies: Vec::new(),
+                        });
+
+                        if violations.is_empty() {
+                            transducer_completed = true;
+                            break;
+                        }
+                        let joined = violations.join("; ");
+                        let witness = hexcore_ports::blackboard::CounterexampleWitness::bounded(
+                            OracleKind::SymbolicConstraint,
+                            String::from("GROUNDED_REPORT_VIOLATION"),
+                            None,
+                            None,
+                            &joined,
+                            None,
+                            true,
+                        );
+                        let _ = blackboard.record_counterexample(
+                            String::from("grounded_transducer_verifier"),
+                            witness,
+                        );
+                        cex_note = Some(joined);
+                    }
+                    Err(_) => {
+                        // Gracefully fall back to the zero-tool deliberative stream loop when
+                        // the endpoint rejects strict JSON Schema or times out.
+                        break;
+                    }
+                }
+            }
+            if !transducer_completed && !final_visible.is_empty() {
+                // Keep the best Pass 3 attempt if all repair retries exhausted without error.
+                transducer_completed = true;
+            }
+        }
+
+        for turn_idx in 0..if transducer_completed { 0 } else { max_turns } {
             let Some(reserved_nusd) = try_reserve_budget_nusd(
                 spent_nusd,
                 cfg.limit_nusd,
@@ -666,10 +868,12 @@ impl PersistentSession {
                 epoch,
                 cfg.usable_input_tokens,
                 last_pressure,
+                &mut shadow_delta_bytes,
                 (turn_idx + 1) as u64,
                 verified_read_paths,
                 cfg,
                 bb_enabled.then_some(&blackboard),
+                pinned_work_item_json.as_deref(),
                 &mut session_tokens,
                 &mut task_cost,
                 spent_nusd,
@@ -793,6 +997,7 @@ impl PersistentSession {
             let mut reasoning = String::new();
             let mut tool_acc: BTreeMap<u16, ToolCallRecord> = BTreeMap::new();
             let mut turn_tokens = TokenBreakdown::default();
+            let mut stop_reason = StopReason::EndTurn;
             let mut stop_reason_str = String::from("EndTurn");
             let mut ttft_ns = 0u64;
             let mut stream_ns = 0u64;
@@ -843,6 +1048,7 @@ impl PersistentSession {
                                     *reasoning_tokens,
                                 );
                                 *last_pressure = *pressure_tokens;
+                                shadow_delta_bytes = 0;
                             }
                             ModelStreamDelta::StreamTiming {
                                 ttft_ns: t,
@@ -863,15 +1069,18 @@ impl PersistentSession {
                                 capacity_retries = receipt.timing.capacity_retries;
                                 cache_hit_bytes = receipt.cache_hit_bytes;
                                 model_fingerprint = receipt.model_fingerprint.to_string();
+                                stop_reason = receipt.output.clone();
                                 stop_reason_str = format_stop_reason(&receipt.output);
                                 if !saw_usage_telemetry {
                                     *last_pressure = receipt
                                         .usage
                                         .billed_input
                                         .saturating_add(receipt.usage.billed_output);
+                                    shadow_delta_bytes = 0;
                                 }
                             }
                             ModelStreamDelta::Terminal(reason) => {
+                                stop_reason = reason.clone();
                                 stop_reason_str = format_stop_reason(reason);
                             }
                         }
@@ -965,11 +1174,69 @@ impl PersistentSession {
                 verified_symbols = sym_audit.verified_symbols.len() as u32;
                 ungrounded_symbols = sym_audit.ungrounded_symbols.len() as u32;
                 final_visible = visible.clone();
+                last_stop_reason = stop_reason.clone();
+
+                let integrity_fault =
+                    detect_output_integrity_fault(&visible, &stop_reason, transducer_enabled);
+                let transducer_repair_limit = max_turns.min(3);
+                let needs_transducer_repair = transducer_enabled
+                    && (turn_idx + 1 < transducer_repair_limit)
+                    && (!sym_audit.ungrounded_symbols.is_empty()
+                        || ic > 0
+                        || integrity_fault.is_some());
+
+                let steer_payload = if needs_transducer_repair {
+                    let bad_syms: Vec<&str> = sym_audit
+                        .ungrounded_symbols
+                        .iter()
+                        .take(10)
+                        .map(String::as_str)
+                        .collect();
+                    let mut cex_msg =
+                        String::from("[COUNTEREXAMPLE] Your draft violated grounded evidence:");
+                    if !bad_syms.is_empty() {
+                        cex_msg.push_str(&format!(" ungrounded_symbols=[{}]", bad_syms.join(", ")));
+                    }
+                    if ic > 0 {
+                        cex_msg.push_str(&format!(" invalid_citations={ic}"));
+                    }
+                    if let Some(fault) = integrity_fault {
+                        cex_msg.push_str(&format!(" output_integrity_fault={fault}"));
+                    }
+                    cex_msg.push_str(
+                        ". Rewrite a concise, complete technical synthesis citing ONLY verified `<alias>:<rel_path>` files and ONLY real symbol names present in the grounded evidence above. Remove all fabricated symbols, stay within the output token budget, and do NOT emit `<tool_call>` tags or `read_batch` pseudocode.",
+                    );
+                    let witness = hexcore_ports::blackboard::CounterexampleWitness::bounded(
+                        OracleKind::SymbolicConstraint,
+                        String::from("GROUNDING_VIOLATION"),
+                        None,
+                        None,
+                        &cex_msg,
+                        None,
+                        true,
+                    );
+                    let _ = blackboard.record_counterexample(
+                        String::from("grounded_transducer_verifier"),
+                        witness,
+                    );
+                    Some((
+                        RequestId(
+                            self.next_request_id
+                                .saturating_mul(1_000)
+                                .saturating_add(turn_idx as u128 + 1),
+                        ),
+                        cex_msg,
+                    ))
+                } else {
+                    None
+                };
+
+                let completion_verified = steer_payload.is_none();
                 if let Err(err) = kernel_step(
                     state,
                     CoreInput::InboxChecked {
-                        steer: None,
-                        completion_verified: true,
+                        steer: steer_payload,
+                        completion_verified,
                     },
                 ) {
                     last_err = Some(err);
@@ -1041,7 +1308,12 @@ impl PersistentSession {
                     model_inefficiencies: model_ineff,
                     harness_inefficiencies: harness_ineff,
                 });
-                break;
+                if completion_verified {
+                    break;
+                }
+                *prior_cached_read = turn_tokens.cached_read;
+                *prior_reasoning_present = false;
+                continue;
             }
 
             let this_turn_had_reasoning = !reasoning.is_empty();
@@ -1278,6 +1550,9 @@ impl PersistentSession {
                                 last_err = Some(err);
                                 break;
                             }
+                            shadow_delta_bytes = shadow_delta_bytes
+                                .saturating_add(res.len())
+                                .saturating_add(call.arguments_json.len());
                             (res, false, true, Some(witness.error_code))
                         } else {
                             let (mut res, ok, schema_err) = if call.name == "verify_milestone"
@@ -1315,7 +1590,24 @@ impl PersistentSession {
                             } else if let Some(extra) = extra_tools.as_deref_mut()
                                 && let Some(out) = extra.execute(&call.name, &args.canonical_json)
                             {
-                                (out.result_json, out.ok, out.schema_error)
+                                if call.name == "inspect_work_item" && out.ok {
+                                    if pinned_work_item_json.is_some() && bb_enabled {
+                                        (
+                                            String::from(
+                                                "{\"ok\":true,\"dedup_unchanged\":true,\"note\":\"Work-item metadata and seed_paths are already preserved in your context above; proceed directly to unread files, read_symbol, or final synthesis.\"}",
+                                            ),
+                                            true,
+                                            false,
+                                        )
+                                    } else {
+                                        if pinned_work_item_json.is_none() {
+                                            pinned_work_item_json = Some(out.result_json.clone());
+                                        }
+                                        (out.result_json, out.ok, out.schema_error)
+                                    }
+                                } else {
+                                    (out.result_json, out.ok, out.schema_error)
+                                }
                             } else {
                                 let default_roots = hierarchy
                                     .as_ref()
@@ -1347,6 +1639,7 @@ impl PersistentSession {
                                         }
                                     },
                                     verified_read_paths,
+                                    cfg.usable_input_tokens,
                                 )
                             };
                             if let Err(err) = step_arena.reset() {
@@ -1404,6 +1697,9 @@ impl PersistentSession {
                                 last_err = Some(err);
                                 break;
                             }
+                            shadow_delta_bytes = shadow_delta_bytes
+                                .saturating_add(res.len())
+                                .saturating_add(call.arguments_json.len());
                             (res, ok, false, (!ok).then(|| String::from("tool_error")))
                         }
                     }
@@ -1516,7 +1812,12 @@ impl PersistentSession {
         }
 
         let elapsed = t_start.elapsed();
-        let status = if last_err.is_none() && !final_visible.trim().is_empty() {
+        let final_integrity_fault =
+            detect_output_integrity_fault(&final_visible, &last_stop_reason, transducer_enabled);
+        let status = if last_err.is_none()
+            && !final_visible.trim().is_empty()
+            && final_integrity_fault.is_none()
+        {
             "ok"
         } else if last_err.is_none() {
             "partial"
@@ -1683,10 +1984,12 @@ fn drive_pre_inference_phases(
     epoch: u64,
     usable_input_tokens: u64,
     last_pressure: &mut u64,
+    shadow_delta_bytes: &mut usize,
     turn_seq: u64,
     verified_reads: &BTreeSet<String>,
     cfg: &SessionConfig,
     blackboard: Option<&EpistemicBlackboard>,
+    pinned_work_item: Option<&str>,
     session_tokens: &mut TokenBreakdown,
     task_cost: &mut u64,
     spent_nusd: &AtomicU64,
@@ -1698,7 +2001,7 @@ fn drive_pre_inference_phases(
             budget: TokenBudgetSnapshot {
                 usable_input_tokens,
                 pressure_tokens: *last_pressure,
-                shadow_delta_tokens: 0,
+                shadow_delta_tokens: (*shadow_delta_bytes as u64).div_ceil(3),
             },
         },
     )?;
@@ -1717,6 +2020,7 @@ fn drive_pre_inference_phases(
             verified_reads,
             cfg,
             blackboard,
+            pinned_work_item,
             session_tokens,
             task_cost,
             spent_nusd,
@@ -1728,6 +2032,7 @@ fn drive_pre_inference_phases(
             },
         )?;
         *last_pressure = (*last_pressure / 4).max(1);
+        *shadow_delta_bytes = 0;
     }
 
     if !lease_out
@@ -1773,6 +2078,7 @@ fn perform_sync_compaction_rollover(
     verified_reads: &BTreeSet<String>,
     cfg: &SessionConfig,
     blackboard: Option<&EpistemicBlackboard>,
+    pinned_work_item: Option<&str>,
     session_tokens: &mut TokenBreakdown,
     task_cost: &mut u64,
     spent_nusd: &AtomicU64,
@@ -1783,8 +2089,9 @@ fn perform_sync_compaction_rollover(
     };
     let covered_id = last_rec.id;
     let covered_seq = last_rec.seq;
+    let bb_cap = ((cfg.usable_input_tokens as usize) / 2).clamp(1_024, 3_072);
     let bb_slice = blackboard
-        .map(|bb| bb.project_zone3_slice(3_072))
+        .map(|bb| bb.project_zone3_slice(bb_cap))
         .filter(|s| !s.is_empty());
 
     if let Some(compressor) = router.compressor.as_deref_mut() {
@@ -1844,6 +2151,11 @@ fn perform_sync_compaction_rollover(
             *task_cost = task_cost.saturating_add(comp_cost);
             reconcile_budget_nusd(spent_nusd, cfg.limit_nusd, 0, comp_cost);
             let mut summary = receipt.output.summary_utf8;
+            if let Some(meta) = pinned_work_item {
+                summary.push_str(&format!(
+                    "\nPinned work-item metadata (already retrieved via inspect_work_item — do NOT call inspect_work_item again): {meta}"
+                ));
+            }
             if let Some(ref slice) = bb_slice {
                 summary.push_str(BLACKBOARD_ROLLOVER_HEADER);
                 summary.push_str(slice);
@@ -1876,6 +2188,11 @@ fn perform_sync_compaction_rollover(
         "Objective: {objective}\nFolded tool settlements: {settled_count}\nVerified read paths: [{}]",
         reads.join(", ")
     );
+    if let Some(meta) = pinned_work_item {
+        summary_text.push_str(&format!(
+            "\nPinned work-item metadata (already retrieved via inspect_work_item — do NOT call inspect_work_item again): {meta}"
+        ));
+    }
     if let Some(slice) = bb_slice {
         summary_text.push_str(BLACKBOARD_ROLLOVER_HEADER);
         summary_text.push_str(&slice);
@@ -1976,6 +2293,247 @@ fn failed_outcome(
         verified_read_paths: BTreeSet::new(),
         error: Some(err),
     }
+}
+
+fn extract_prompt_code_identifiers(prompt: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in prompt.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if raw.len() < 4 {
+            continue;
+        }
+        let has_underscore = raw.contains('_');
+        let upper_count = raw.bytes().filter(u8::is_ascii_uppercase).count();
+        let lower_count = raw.bytes().filter(u8::is_ascii_lowercase).count();
+        let is_pascal =
+            raw.as_bytes()[0].is_ascii_uppercase() && upper_count >= 2 && lower_count >= 1;
+        if (has_underscore || is_pascal) && seen.insert(raw.to_owned()) {
+            out.push(raw.to_owned());
+        }
+    }
+    out
+}
+
+/// Deterministic symbolic HTN pre-grounding for `NeurosymbolicArm::GROUNDED_TRANSDUCER`:
+/// reads confined `seed_paths` (plus Pass 1 `extra_files`) through `PolicyGate`, populates
+/// `EpistemicBlackboard` SPO triples and bottom-up Datalog closure, resolves exact and
+/// suffix/substring symbol matches (`verify_milestone` -> `execute_verify_milestone`), and
+/// assembles a bounded grounded evidence packet (`O(S * B_file + Q * (|I| + B_sym))`).
+fn run_grounded_transducer_pregrounding(
+    user_text: &str,
+    cfg: &SessionConfig,
+    extra_files: &[String],
+    extra_symbols: &[String],
+    gate: &mut PolicyGate,
+    verified_read_paths: &mut BTreeSet<String>,
+    blackboard: &mut EpistemicBlackboard,
+) -> String {
+    let default_alias = cfg
+        .repos
+        .keys()
+        .next()
+        .map(String::as_str)
+        .unwrap_or("repo");
+    let mut target_paths: Vec<String> =
+        Vec::with_capacity(cfg.seed_paths.len() + extra_files.len());
+    let mut seed_set: BTreeSet<String> = BTreeSet::new();
+    for raw in cfg.seed_paths.iter().chain(extra_files.iter()) {
+        let cleaned = raw
+            .trim()
+            .strip_prefix(&format!("{default_alias}:"))
+            .unwrap_or(raw.trim());
+        if !cleaned.is_empty() && is_safe_rel_path(cleaned) && seed_set.insert(cleaned.to_owned()) {
+            target_paths.push(cleaned.to_owned());
+        }
+    }
+
+    for (idx, rel_path) in target_paths.iter().enumerate() {
+        let mut start_line = 1usize;
+        for win in 0..3 {
+            let end_line = start_line + 159;
+            let mut args = String::from("{\"repo\":");
+            push_json_escaped(&mut args, default_alias);
+            args.push_str(",\"rel_path\":");
+            push_json_escaped(&mut args, rel_path);
+            args.push_str(&format!(
+                ",\"start_line\":{start_line},\"end_line\":{end_line}}}"
+            ));
+
+            let decision = gate.evaluate(ResolvedArgs {
+                tool_name: String::from("read_slice"),
+                call_id: format!("transducer_read_{idx}_{win}"),
+                canonical_json: args.clone(),
+            });
+            if !matches!(decision, GateDecision::Cleared { .. }) {
+                break;
+            }
+            let (mut res, ok, _) =
+                exec_confined_read_slice_raw(&args, &cfg.repos, verified_read_paths);
+            if !ok {
+                break;
+            }
+            let _ = update_blackboard_after_tool(
+                blackboard,
+                &cfg.repos,
+                "read_slice",
+                &args,
+                &mut res,
+                true,
+                false,
+            );
+            let Ok(parsed) = Json::parse(&res) else {
+                break;
+            };
+            let actual_end = parsed
+                .field("end_line")
+                .and_then(Json::as_u64_lenient)
+                .unwrap_or(0) as usize;
+            let total_lines = parsed
+                .field("total_lines")
+                .and_then(Json::as_u64_lenient)
+                .unwrap_or(0) as usize;
+            if actual_end == 0 || actual_end >= total_lines {
+                break;
+            }
+            start_line = actual_end + 1;
+        }
+    }
+    let _ = blackboard.derive_fixpoint();
+
+    let evidence_budget =
+        ((cfg.usable_input_tokens as usize).saturating_mul(3) / 2).clamp(1_536, 4_200);
+    let mut symbol_excerpts = String::new();
+    let mut candidate_syms: Vec<String> = Vec::new();
+    let mut seen_cand: BTreeSet<String> = BTreeSet::new();
+    for sym in extra_symbols
+        .iter()
+        .cloned()
+        .chain(extract_prompt_code_identifiers(user_text))
+    {
+        if seen_cand.insert(sym.clone()) {
+            candidate_syms.push(sym);
+        }
+    }
+
+    let mut extracted = 0usize;
+    let mut resolved_seen: BTreeSet<String> = BTreeSet::new();
+    for raw_sym in candidate_syms {
+        if extracted >= 6 || symbol_excerpts.len() >= evidence_budget {
+            break;
+        }
+        let mut resolved_syms =
+            resolve_observed_symbol_matches(&raw_sym, blackboard.observed_identifiers(), 2);
+        if resolved_syms.is_empty() && raw_sym.len() >= 4 {
+            // Deep-file fallback: query `read_symbol` directly for symbols defined past
+            // the initial bounded slice window (e.g., > 480 lines into a seed file).
+            resolved_syms.push(raw_sym.clone());
+        }
+        for sym in resolved_syms {
+            if extracted >= 6 || symbol_excerpts.len() >= evidence_budget {
+                break;
+            }
+            if !resolved_seen.insert(sym.clone()) {
+                continue;
+            }
+            let mut args = String::from("{\"repo\":");
+            push_json_escaped(&mut args, default_alias);
+            args.push_str(",\"symbol\":");
+            push_json_escaped(&mut args, &sym);
+            args.push_str(",\"max_matches\":2}");
+            let decision = gate.evaluate(ResolvedArgs {
+                tool_name: String::from("read_symbol"),
+                call_id: format!("transducer_sym_{extracted}"),
+                canonical_json: args.clone(),
+            });
+            if !matches!(decision, GateDecision::Cleared { .. }) {
+                continue;
+            }
+            let (res, ok, _) =
+                exec_confined_read_symbol_raw(&args, &cfg.repos, verified_read_paths);
+            if !ok {
+                continue;
+            }
+            let Ok(parsed) = Json::parse(&res) else {
+                continue;
+            };
+            let Some(matches) = parsed.field("matches").and_then(Json::as_array) else {
+                continue;
+            };
+            for m in matches {
+                let Some(m_path) = m.field("rel_path").and_then(Json::as_str) else {
+                    continue;
+                };
+                if !seed_set.contains(m_path) {
+                    continue;
+                }
+                let Some(content) = m.field("content").and_then(Json::as_str) else {
+                    continue;
+                };
+                // Ingest deep-file symbol excerpt into the blackboard so its identifiers are
+                // grounded for Pass 3 verification even when defined past the initial slices.
+                let path_hash = sha256_bytes(m_path.as_bytes());
+                let pre_image = confined_file_digest(&cfg.repos, Some(default_alias), m_path)
+                    .unwrap_or_else(|| sha256_bytes(content.as_bytes()));
+                let _ = blackboard.ingest_observed_code(
+                    m_path,
+                    content,
+                    DigestAnchor {
+                        repo_hash: 1,
+                        path_hash,
+                        pre_image,
+                    },
+                );
+                let sl = m
+                    .field("start_line")
+                    .and_then(Json::as_u64_lenient)
+                    .unwrap_or(1);
+                let el = m
+                    .field("end_line")
+                    .and_then(Json::as_u64_lenient)
+                    .unwrap_or(sl);
+                let header =
+                    format!("\n--- {default_alias}:{m_path} `{sym}` (lines {sl}..={el}) ---\n");
+                let rem = evidence_budget.saturating_sub(symbol_excerpts.len() + header.len());
+                if rem < 120 {
+                    break;
+                }
+                let take_cap = rem.min(900);
+                let mut cut = content.len().min(take_cap);
+                while cut > 0 && !content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                symbol_excerpts.push_str(&header);
+                symbol_excerpts.push_str(&content[..cut]);
+                if cut < content.len() {
+                    symbol_excerpts.push_str("\n// ...truncated\n");
+                }
+                extracted += 1;
+                break;
+            }
+        }
+    }
+
+    let bb_cap = ((cfg.usable_input_tokens as usize) / 2).clamp(900, 1_400);
+    let bb_slice = blackboard.project_zone3_slice(bb_cap);
+    let reads: Vec<&str> = verified_read_paths.iter().map(String::as_str).collect();
+
+    let mut out =
+        String::with_capacity(user_text.len() + bb_slice.len() + symbol_excerpts.len() + 512);
+    out.push_str(user_text);
+    out.push_str("\n\n[Symbolic Pre-Grounded Evidence — Grounded Transducer]\n");
+    out.push_str(&format!("Verified read files: [{}]\n", reads.join(", ")));
+    if !bb_slice.is_empty() {
+        out.push_str("\n[Epistemic Blackboard SPO Triples]\n");
+        out.push_str(&bb_slice);
+    }
+    if !symbol_excerpts.is_empty() {
+        out.push_str("\n[Grounded Verbatim Symbol Bodies]");
+        out.push_str(&symbol_excerpts);
+    }
+    out.push_str(
+        "\n\nSynthesize a direct, grounded technical report answering every question above. Cite ONLY verified `<alias>:<rel_path>` files and ONLY real symbol names present in the grounded evidence above. Never invent functions, fields, or types, and do NOT emit `<tool_call>` tags or `read_batch` pseudocode.",
+    );
+    out
 }
 
 const BLACKBOARD_ROLLOVER_HEADER: &str = "\n\n[Epistemic Blackboard - Verified Ground Truth (cite ONLY symbols, constants, and bounds present below or directly read; never invent constants or telemetry numbers; do NOT re-read files/ranges marked [COVERAGE] COMPLETE or already covered—use read_symbol for specific bodies, read only unread line ranges, or synthesize your final report once all required files are covered)]\n";
@@ -3394,6 +3952,398 @@ mod tests {
         );
         assert!(post_mut_res.contains("pub fn ok_mutated() -> i32"));
         assert!(!post_mut_res.contains("dedup_unchanged"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compaction_preserves_inspect_work_item_and_deduplicates_recall() {
+        struct PinTestDeliberative {
+            steps: std::collections::VecDeque<Vec<ModelStreamDelta>>,
+            prompts: Arc<Mutex<Vec<StratifiedPrompt>>>,
+            desc: ModelDescriptor,
+        }
+        impl StochasticModelPort for PinTestDeliberative {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.desc
+            }
+            fn model_fingerprint(&self) -> &str {
+                "pin-test-delib"
+            }
+        }
+        impl DeliberativeStreamPort for PinTestDeliberative {
+            type Err = ModelPortError;
+            type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelPortError>>;
+            fn stream_turn(
+                &mut self,
+                prompt: &StratifiedPrompt,
+                _tool_grammar: ToolGrammarMode<'_>,
+                _sampling: SamplingPolicy,
+            ) -> Result<Self::Stream, Self::Err> {
+                self.prompts.lock().unwrap().push(prompt.clone());
+                let items = self.steps.pop_front().unwrap_or_default();
+                Ok(items.into_iter().map(Ok).collect::<Vec<_>>().into_iter())
+            }
+        }
+
+        struct PinExtraTools {
+            metadata_json: String,
+        }
+        impl ExtraToolHandler for PinExtraTools {
+            fn tool_specs(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: String::from("inspect_work_item"),
+                    description: String::from("Inspect work-item metadata."),
+                    parameters_json: String::from(
+                        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+                    ),
+                }]
+            }
+            fn execute(&mut self, tool_name: &str, _args_json: &str) -> Option<ExtraToolOutput> {
+                if tool_name == "inspect_work_item" {
+                    Some(ExtraToolOutput {
+                        result_json: self.metadata_json.clone(),
+                        ok: true,
+                        schema_error: false,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hexcore-comp-pin-{nanos}"));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(base.join("src/lib.rs"), "pub fn pin_ok() -> i32 { 7 }\n").unwrap();
+        let canon_base = fs::canonicalize(&base).unwrap();
+
+        let padding = "x".repeat(720);
+        let meta_json = format!(
+            "{{\"ok\":true,\"id\":\"PIN-42\",\"seed_paths\":[\"src/lib.rs\"],\"summary\":\"{padding}\"}}"
+        );
+        let mut extra = PinExtraTools {
+            metadata_json: meta_json,
+        };
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut delib = PinTestDeliberative {
+            steps: std::collections::VecDeque::from([
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("p1"),
+                        tool_name: String::from("inspect_work_item"),
+                        json_args_fragment: String::from("{}"),
+                    },
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 1,
+                        call_id: String::from("p2"),
+                        tool_name: String::from("read_slice"),
+                        json_args_fragment: String::from(
+                            "{\"repo\":\"app\",\"rel_path\":\"src/lib.rs\"}",
+                        ),
+                    },
+                    // 1600 pressure + >=240 shadow_delta_tokens (>=720 tool bytes) >= 1800 (90% of 2000).
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 1_550,
+                        cached_input_tokens: 0,
+                        output_tokens: 50,
+                        reasoning_tokens: 0,
+                        pressure_tokens: 1_600,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::ToolCallFragment {
+                        index: 0,
+                        call_id: String::from("p3"),
+                        tool_name: String::from("inspect_work_item"),
+                        json_args_fragment: String::from("{}"),
+                    },
+                    ModelStreamDelta::UsageTelemetry {
+                        input_tokens: 500,
+                        cached_input_tokens: 0,
+                        output_tokens: 20,
+                        reasoning_tokens: 0,
+                        pressure_tokens: 520,
+                    },
+                    ModelStreamDelta::Terminal(StopReason::ToolUse),
+                ],
+                vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from("Verified app:src/lib.rs.")),
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ],
+            ]),
+            prompts: Arc::clone(&prompts),
+            desc: ModelDescriptor::default(),
+        };
+        let mut router = ModelRouter::new(&mut delib);
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), canon_base);
+        let mut cfg = SessionConfig::new(
+            "comp-pin-test",
+            "You are HexCore.",
+            "Inspect work item and file.",
+            "fake",
+            "llm-fake",
+            4,
+            0,
+            repos,
+            false,
+            true,
+        );
+        cfg.usable_input_tokens = 2_000;
+        cfg.neurosymbolic_arm = NeurosymbolicArm::RELATIONAL_BLACKBOARD;
+        let spent = AtomicU64::new(0);
+        let telemetry = hexcore_ports::telemetry::NoopTelemetryPort;
+
+        let out = SessionDriver::run(
+            &mut router,
+            &cfg,
+            &spent,
+            &telemetry,
+            Some(&mut extra),
+            None,
+        );
+        assert_eq!(out.status, "ok", "unexpected error: {:?}", out.error);
+        assert!(
+            out.trajectory[0].tool_executions[0]
+                .result_json
+                .contains("\"id\":\"PIN-42\"")
+        );
+
+        let captured = prompts.lock().unwrap();
+        let rollover_sys = captured[1]
+            .structured
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                ProjectedMessage::System(s) if s.contains("[Compaction Summary") => Some(s),
+                _ => None,
+            })
+            .expect("expected compaction summary in post-rollover prompt");
+        let pin_pos = rollover_sys
+            .find("Pinned work-item metadata (already retrieved via inspect_work_item — do NOT call inspect_work_item again):")
+            .expect("expected pinned work-item metadata in compaction rollover");
+        assert!(rollover_sys.contains("\"id\":\"PIN-42\""));
+        let bb_pos = rollover_sys
+            .find("[Epistemic Blackboard")
+            .expect("expected blackboard rollover header");
+        assert!(
+            pin_pos < bb_pos,
+            "pinned work-item metadata must precede BLACKBOARD_ROLLOVER_HEADER"
+        );
+
+        let recall_res = &out.trajectory[1].tool_executions[0].result_json;
+        assert!(recall_res.contains("\"dedup_unchanged\":true"));
+        assert!(!recall_res.contains("\"id\":\"PIN-42\""));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn grounded_transducer_grounds_evidence_and_repairs_ungrounded_symbols_via_counterexample() {
+        struct TransducerDelib {
+            steps: std::collections::VecDeque<Vec<ModelStreamDelta>>,
+            prompts: Arc<Mutex<Vec<StratifiedPrompt>>>,
+            desc: ModelDescriptor,
+        }
+        impl StochasticModelPort for TransducerDelib {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.desc
+            }
+            fn model_fingerprint(&self) -> &str {
+                "transducer-test-delib"
+            }
+        }
+        impl DeliberativeStreamPort for TransducerDelib {
+            type Err = ModelPortError;
+            type Stream = std::vec::IntoIter<Result<ModelStreamDelta, ModelPortError>>;
+            fn stream_turn(
+                &mut self,
+                prompt: &StratifiedPrompt,
+                _tool_grammar: ToolGrammarMode<'_>,
+                _sampling: SamplingPolicy,
+            ) -> Result<Self::Stream, Self::Err> {
+                self.prompts.lock().unwrap().push(prompt.clone());
+                let items = self.steps.pop_front().unwrap_or_default();
+                Ok(items.into_iter().map(Ok).collect::<Vec<_>>().into_iter())
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hexcore-transducer-{nanos}"));
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(
+            base.join("src/epistemic.rs"),
+            "pub struct OracleWarrantProof { _private: () }\npub fn execute_verify_milestone(exit: i32) -> bool { exit == 0 }\n",
+        )
+        .unwrap();
+        let canon_base = fs::canonicalize(&base).unwrap();
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut delib = TransducerDelib {
+            steps: std::collections::VecDeque::from([
+                // Turn 0 fabricates `hallucinated_warrant_check`, triggering counterexample repair.
+                vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from(
+                        "In `app:src/epistemic.rs`, `OracleWarrantProof` calls `hallucinated_warrant_check`.",
+                    )),
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ],
+                // Turn 1 repairs strictly to grounded symbols.
+                vec![
+                    ModelStreamDelta::VisibleTextDelta(String::from(
+                        "In `app:src/epistemic.rs`, `OracleWarrantProof` is checked by `execute_verify_milestone`.",
+                    )),
+                    ModelStreamDelta::Terminal(StopReason::EndTurn),
+                ],
+            ]),
+            prompts: Arc::clone(&prompts),
+            desc: ModelDescriptor::default(),
+        };
+        let mut router = ModelRouter::new(&mut delib);
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), canon_base);
+        let mut cfg = SessionConfig::new(
+            "transducer-1",
+            "You are HexCore.",
+            "Explain how OracleWarrantProof and verify_milestone work.",
+            "local",
+            "qwen3-4b-instruct",
+            4,
+            512,
+            repos,
+            false,
+            true,
+        );
+        cfg.usable_input_tokens = 2_600;
+        cfg.neurosymbolic_arm = NeurosymbolicArm::GROUNDED_TRANSDUCER
+            | NeurosymbolicArm::RELATIONAL_BLACKBOARD
+            | NeurosymbolicArm::CEGIS_ORACLE;
+        cfg.seed_paths = vec![String::from("src/epistemic.rs")];
+
+        let spent = AtomicU64::new(0);
+        let telemetry = hexcore_ports::telemetry::NoopTelemetryPort;
+        let out = SessionDriver::run(&mut router, &cfg, &spent, &telemetry, None, None);
+
+        assert_eq!(out.status, "ok");
+        assert_eq!(out.turns, 2);
+        assert_eq!(out.tool_calls, 0);
+        assert_eq!(out.verified_citations, 1);
+        assert_eq!(out.invalid_citations, 0);
+        assert_eq!(out.verified_symbols, 2);
+        assert_eq!(out.ungrounded_symbols, 0);
+
+        let captured = prompts.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        // Zero tools exposed in Zone 1 under GROUNDED_TRANSDUCER.
+        assert!(captured[0].structured.as_ref().unwrap().tools.is_empty());
+        // Turn 0 prompt contains grounded SPO + suffix-matched verbatim symbol body.
+        let t0_user = captured[0]
+            .structured
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                ProjectedMessage::User(u) => Some(u.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(t0_user.contains("[Symbolic Pre-Grounded Evidence"));
+        assert!(t0_user.contains("pub fn execute_verify_milestone"));
+        // Turn 1 prompt contains the formal counterexample naming the fabricated symbol.
+        let t1_has_cex = captured[1]
+            .structured
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| match m {
+                ProjectedMessage::User(u) => {
+                    u.contains("[COUNTEREXAMPLE]") && u.contains("hallucinated_warrant_check")
+                }
+                _ => false,
+            });
+        assert!(t1_has_cex);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn grounded_transducer_runs_json_schema_query_plan_and_grounded_report_passes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hexcore-transducer-schema-{nanos}"));
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::write(
+            base.join("src/epistemic.rs"),
+            "pub struct OracleWarrantProof { _private: () }\npub fn execute_verify_milestone(exit: i32) -> bool { exit == 0 }\n",
+        )
+        .unwrap();
+        let canon_base = fs::canonicalize(&base).unwrap();
+
+        let mut delib = FakeLlmAdapter::new(8);
+        let mut decider = FakeLlmAdapter::new(8);
+        // Pass 1: QueryPlan JSON.
+        decider.push_script(FakeTurnScript::text(
+            r#"{"intent":"verify","target_files":["src/epistemic.rs"],"target_symbols":["OracleWarrantProof","verify_milestone"],"questions":["How are warrants minted?"],"needs_clarification":false}"#,
+        ));
+        // Pass 3 attempt 0: includes an ungrounded symbol -> triggers deterministic counterexample.
+        decider.push_script(FakeTurnScript::text(
+            r#"{"claims":[{"topic":"Warrant","statement":"Uses fake_check.","cited_files":["app:src/epistemic.rs"],"cited_symbols":["fake_check"],"epistemic_status":"verified"}],"gaps":[],"next_checks":[]}"#,
+        ));
+        // Pass 3 attempt 1: repaired strictly to observed symbols.
+        decider.push_script(FakeTurnScript::text(
+            r#"{"claims":[{"topic":"Warrant","statement":"OracleWarrantProof is checked by execute_verify_milestone.","cited_files":["app:src/epistemic.rs"],"cited_symbols":["OracleWarrantProof","execute_verify_milestone"],"epistemic_status":"verified"}],"gaps":["No negative probe observed."],"next_checks":["Add negative_probe test."]}"#,
+        ));
+
+        let mut router = ModelRouter::new(&mut delib).with_decider(&mut decider);
+        let mut repos = BTreeMap::new();
+        repos.insert(String::from("app"), canon_base);
+        let mut cfg = SessionConfig::new(
+            "transducer-schema-1",
+            "You are HexCore.",
+            "Verify OracleWarrantProof and verify_milestone.",
+            "local",
+            "qwen3-4b-instruct",
+            4,
+            512,
+            repos,
+            false,
+            true,
+        );
+        cfg.usable_input_tokens = 2_600;
+        cfg.neurosymbolic_arm = NeurosymbolicArm::GROUNDED_TRANSDUCER
+            | NeurosymbolicArm::RELATIONAL_BLACKBOARD
+            | NeurosymbolicArm::CEGIS_ORACLE;
+
+        let spent = AtomicU64::new(0);
+        let telemetry = hexcore_ports::telemetry::NoopTelemetryPort;
+        let out = SessionDriver::run(&mut router, &cfg, &spent, &telemetry, None, None);
+
+        assert_eq!(out.status, "ok");
+        assert_eq!(out.turns, 2);
+        assert_eq!(out.tool_calls, 0);
+        assert_eq!(out.verified_citations, 1);
+        assert_eq!(out.invalid_citations, 0);
+        assert_eq!(out.verified_symbols, 2);
+        assert_eq!(out.ungrounded_symbols, 0);
+        assert!(out.final_visible.contains("`OracleWarrantProof`"));
+        assert!(out.final_visible.contains("`execute_verify_milestone`"));
 
         let _ = fs::remove_dir_all(&base);
     }

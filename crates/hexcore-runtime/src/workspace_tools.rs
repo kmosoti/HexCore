@@ -690,6 +690,7 @@ pub(crate) fn execute_workspace_tool<S, G>(
     gate_proof: RuntimeGatedProof,
     mint_extra_gate: G,
     verified_read_paths: &mut BTreeSet<String>,
+    usable_input_tokens: u64,
 ) -> (String, bool, bool)
 where
     S: OsSandboxPort,
@@ -699,8 +700,8 @@ where
         .map(|h| h.out_of_scope_prefixes.as_slice())
         .unwrap_or(&[]);
     match name {
-        "read_slice" => exec_read_slice(args_json, repos, verified_read_paths),
-        "read_batch" => exec_read_batch(args_json, repos, verified_read_paths),
+        "read_slice" => exec_read_slice(args_json, repos, verified_read_paths, usable_input_tokens),
+        "read_batch" => exec_read_batch(args_json, repos, verified_read_paths, usable_input_tokens),
         "read_outline" => exec_read_outline(args_json, repos),
         "read_symbol" => exec_read_symbol(args_json, repos, verified_read_paths),
         "workspace_manifest" => exec_workspace_manifest(repos, hierarchy),
@@ -747,10 +748,37 @@ where
     }
 }
 
+/// Confined `read_slice` helper for deterministic symbolic pre-grounding (`GROUNDED_TRANSDUCER`).
+pub(crate) fn exec_confined_read_slice_raw(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    verified_read_paths: &mut BTreeSet<String>,
+) -> (String, bool, bool) {
+    exec_read_slice(args_json, repos, verified_read_paths, u64::MAX)
+}
+
+/// Confined `read_symbol` helper for deterministic symbolic pre-grounding (`GROUNDED_TRANSDUCER`).
+pub(crate) fn exec_confined_read_symbol_raw(
+    args_json: &str,
+    repos: &BTreeMap<String, PathBuf>,
+    verified_read_paths: &mut BTreeSet<String>,
+) -> (String, bool, bool) {
+    exec_read_symbol(args_json, repos, verified_read_paths)
+}
+
+fn scaled_tool_byte_cap(usable_input_tokens: u64, default_cap: usize) -> usize {
+    if usable_input_tokens >= 12_000 {
+        default_cap
+    } else {
+        ((usable_input_tokens as usize).saturating_mul(5) / 4).clamp(1_024, default_cap)
+    }
+}
+
 fn exec_read_slice(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     verified_read_paths: &mut BTreeSet<String>,
+    usable_input_tokens: u64,
 ) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
@@ -772,6 +800,7 @@ fn exec_read_slice(
         .and_then(Json::as_u64_lenient)
         .unwrap_or((start_line + DEFAULT_SLICE_MAX_LINES - 1) as u64) as usize;
 
+    let max_bytes = scaled_tool_byte_cap(usable_input_tokens, DEFAULT_SLICE_MAX_BYTES);
     let tools = match open_tools_for_repo(root) {
         Ok(t) => t,
         Err(e) => return (json_error(&e), false, false),
@@ -782,7 +811,7 @@ fn exec_read_slice(
         start_line,
         end_line,
         DEFAULT_SLICE_MAX_LINES,
-        DEFAULT_SLICE_MAX_BYTES,
+        max_bytes,
     ) {
         Ok(res) => {
             verified_read_paths.insert(canonical_cite_key(alias, rel));
@@ -809,6 +838,7 @@ fn exec_read_batch(
     args_json: &str,
     repos: &BTreeMap<String, PathBuf>,
     verified_read_paths: &mut BTreeSet<String>,
+    usable_input_tokens: u64,
 ) -> (String, bool, bool) {
     let Ok(parsed) = Json::parse(args_json) else {
         return (json_error("invalid arguments JSON"), false, true);
@@ -817,7 +847,15 @@ fn exec_read_batch(
         return (json_error("missing `requests` array"), false, true);
     };
 
-    let mut rem_total = DEFAULT_BATCH_TOTAL_MAX_BYTES;
+    let total_cap = scaled_tool_byte_cap(usable_input_tokens, DEFAULT_BATCH_TOTAL_MAX_BYTES);
+    let per_file_cap = if usable_input_tokens < 12_000 {
+        DEFAULT_BATCH_PER_FILE_MAX_BYTES
+            .min(total_cap / reqs.len().clamp(1, 4))
+            .max(768)
+    } else {
+        DEFAULT_BATCH_PER_FILE_MAX_BYTES
+    };
+    let mut rem_total = total_cap;
     let mut out = String::from("{\"ok\":true,\"files\":[");
     for (idx, req) in reqs.iter().take(4).enumerate() {
         if idx > 0 {
@@ -844,7 +882,7 @@ fn exec_read_batch(
             .and_then(Json::as_u64_lenient)
             .unwrap_or((start_line + DEFAULT_BATCH_PER_FILE_MAX_LINES - 1) as u64)
             as usize;
-        let cap = DEFAULT_BATCH_PER_FILE_MAX_BYTES.min(rem_total);
+        let cap = per_file_cap.min(rem_total);
         let tools = match open_tools_for_repo(root) {
             Ok(t) => t,
             Err(e) => {
@@ -1639,6 +1677,7 @@ mod tests {
             proof,
             || Err(String::from("unused")),
             &mut reads,
+            u64::MAX,
         );
         assert!(re_ok);
         assert!(re_json.contains("src/lib.rs"));
@@ -1663,6 +1702,7 @@ mod tests {
             p_out,
             || Err(String::from("unused")),
             &mut reads,
+            u64::MAX,
         );
         assert!(out_ok);
         assert!(out_json.contains("beta_fn"));
@@ -1688,6 +1728,7 @@ mod tests {
             p_sym,
             || Err(String::from("unused")),
             &mut reads,
+            u64::MAX,
         );
         assert!(sym_ok);
         assert!(sym_json.contains("10"));
@@ -1716,6 +1757,7 @@ mod tests {
             p_man,
             || Err(String::from("unused")),
             &mut reads,
+            u64::MAX,
         );
         assert!(man_ok);
         assert!(man_json.contains("\"default_repo\":\"app\""));
@@ -1749,6 +1791,7 @@ mod tests {
             p2,
             || Err(String::from("unused")),
             &mut reads,
+            u64::MAX,
         );
         assert!(batch_ok);
         assert!(batch_json.contains("beta_fn"));
@@ -1776,6 +1819,7 @@ mod tests {
             p3,
             || Err(String::from("unused")),
             &mut reads,
+            u64::MAX,
         );
         assert!(val_ok);
         assert!(val_json.contains("+    99"));
@@ -1821,6 +1865,7 @@ mod tests {
                 p_bad,
                 || Err(String::from("unused")),
                 &mut reads,
+                u64::MAX,
             );
             assert!(!bad_ok, "broken C hunk should fail compile: {bad_json}");
             assert!(
@@ -1853,6 +1898,7 @@ mod tests {
                 p_good,
                 || Err(String::from("unused")),
                 &mut reads,
+                u64::MAX,
             );
             assert!(good_ok, "valid C hunk should compile: {good_json}");
             assert_eq!(
@@ -1893,6 +1939,7 @@ mod tests {
                     }
                 },
                 &mut reads,
+                u64::MAX,
             );
             assert!(prof_ok, "profile_probe failed: {prof_json}");
             assert!(prof_json.contains("\"runs\":3"));
