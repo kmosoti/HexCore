@@ -4,28 +4,29 @@
 //!
 //! Co-locates four memory tiers inside one crash-safe append-only WAL file with zero C/FFI
 //! dependencies (`< 15 MiB` active RAM on edge hosts like `g15-01`):
-//! 1. **Episodic tier:** immutable time-ordered event log (`EpisodicRecord`).
+//! 1. **Episodic tier:** bounded FIFO ring of time-ordered event records (`EpisodicRecord`).
 //! 2. **Bi-temporal relational graph tier:** typed `(subject, predicate, object)` triples with
 //!    `[valid_from, valid_to)` intervals so superseded claims close cleanly without history loss.
-//! 3. **Lexical BM25 tier:** deterministic inverted term-frequency index.
+//! 3. **Lexical BM25 tier:** deterministic inverted term-frequency index unindexed on eviction.
 //! 4. **Vector tier:** deterministic `256`-dim quantized signed projection (`[i8; 256]`, `256 B`/entry)
-//!    pre-filtered by `EpistemicStatus::is_grounded()` and `valid_to.is_none()`.
+//!    scored in pure integer `Q0.16` fixed-point arithmetic (`u128::isqrt`).
 //!
-//! Separates the fast **Write loop** (`append_episodic`, `stage_triple`) from the bounded
-//! **Manage consolidation loop** (`run_manage_consolidation`: dedup, contradiction closure,
-//! time-decay pruning of stale `Conjectured` staging rows, and atomic WAL compaction).
+//! Separates the fast **Write loop** (`append_episodic`, `stage_triple` via buffered `sync_data`)
+//! from the bounded **Manage consolidation loop** (`run_manage_consolidation`: dedup, contradiction
+//! closure, time-decay pruning of stale `Conjectured` staging rows, and atomic WAL compaction).
 //!
 //! Time complexity:
-//! - Write (`append_episodic` / `stage_triple`): `O(|text| + log N)`.
-//! - Hybrid recall (`query_hybrid`): `O(Q * P + V * 256 + K log K)`.
+//! - Write (`append_episodic` / `stage_triple`): `O(|text| * log V)` with `O(1)` ring eviction.
+//! - Hybrid recall (`query_hybrid`): `O(Q * P + |Cand| * 256 + K log K)`.
 //! - Manage consolidation (`run_manage_consolidation`): `O(T log T + E)`.
 //!
-//! Space complexity: `O(E + T + V * 256)` bounded by `MAX_EPISODIC_RECORDS` and `MAX_TRIPLES`.
+//! Space complexity: `O(E + T)` strictly bounded by `MAX_EPISODIC_RECORDS` and `MAX_TRIPLES`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use hexcore_kernel::epistemic::EpistemicStatus;
 use hexcore_kernel::json::{Json, push_json_escaped};
@@ -131,25 +132,37 @@ pub fn project_text_vector_256(text: &str) -> [i8; VECTOR_DIM] {
     out
 }
 
-/// Fixed-point cosine similarity in `Q0.16` (`0..=65_535`, clamping negative similarity to `0`, `O(256)`).
+/// Fixed-point cosine similarity in `Q0.16` (`0..=65_535`, pure integer `u128::isqrt`, `O(256)`).
 #[must_use]
 pub fn cosine_q16(a: &[i8; VECTOR_DIM], b: &[i8; VECTOR_DIM]) -> u16 {
     let mut dot = 0i64;
-    let mut na = 0i64;
-    let mut nb = 0i64;
+    let mut na = 0u64;
+    let mut nb = 0u64;
     for i in 0..VECTOR_DIM {
         let av = i64::from(a[i]);
         let bv = i64::from(b[i]);
         dot += av * bv;
-        na += av * av;
-        nb += bv * bv;
+        na += (av * av) as u64;
+        nb += (bv * bv) as u64;
     }
     if dot <= 0 || na == 0 || nb == 0 {
         return 0;
     }
-    let denom = ((na as f64).sqrt() * (nb as f64).sqrt()).max(1.0);
-    let sim = ((dot as f64) / denom).clamp(0.0, 1.0);
-    (sim * 65_535.0) as u16
+    let denom = (u128::from(na) * u128::from(nb)).isqrt().max(1);
+    let scaled = ((dot as u128) * 65_535) / denom;
+    scaled.min(65_535) as u16
+}
+
+/// Deterministic integer `log2(num / den)` in `Q16` for `num >= den >= 1` (`O(1)`).
+#[must_use]
+fn log2_ratio_q16(num: u64, den: u64) -> u32 {
+    if num <= den || den == 0 {
+        return 0;
+    }
+    let ratio_q16 = ((u128::from(num) << 16) / u128::from(den)) as u64;
+    let k = ratio_q16.ilog2().saturating_sub(16);
+    let mantissa_q16 = ((ratio_q16 >> k).saturating_sub(65_536)) as u32;
+    (k << 16).saturating_add(mantissa_q16)
 }
 
 fn tokenize_terms(text: &str) -> Vec<String> {
@@ -182,17 +195,27 @@ fn status_from_code(code: u8) -> EpistemicStatus {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct MemoryInMemorySnapshot {
+    next_seq: u64,
+    next_triple_id: u64,
+    episodic: VecDeque<EpisodicRecord>,
+    triples: BTreeMap<u64, BiTemporalTriple>,
+}
+
 /// Single-file persistent multi-tiered memory store with separate Write and Manage loops.
 #[derive(Debug, Clone)]
 pub struct PersistentMemoryStore {
     wal_path: Option<PathBuf>,
+    wal_writer: Option<Arc<Mutex<BufWriter<File>>>>,
     next_seq: u64,
     next_triple_id: u64,
-    episodic: Vec<EpisodicRecord>,
+    episodic: VecDeque<EpisodicRecord>,
     triples: BTreeMap<u64, BiTemporalTriple>,
     /// Inverted BM25 index: term -> (doc_id, tf). Episodic IDs use `seq`; triples use `1<<63 | id`.
     postings: BTreeMap<String, BTreeMap<u64, u16>>,
     doc_lens: BTreeMap<u64, u32>,
+    total_indexed_terms: u64,
     vectors: BTreeMap<u64, [i8; VECTOR_DIM]>,
 }
 
@@ -210,12 +233,14 @@ impl PersistentMemoryStore {
     pub fn in_memory() -> Self {
         Self {
             wal_path: None,
+            wal_writer: None,
             next_seq: 1,
             next_triple_id: 1,
-            episodic: Vec::new(),
+            episodic: VecDeque::new(),
             triples: BTreeMap::new(),
             postings: BTreeMap::new(),
             doc_lens: BTreeMap::new(),
+            total_indexed_terms: 0,
             vectors: BTreeMap::new(),
         }
     }
@@ -233,6 +258,7 @@ impl PersistentMemoryStore {
             {
                 fs::create_dir_all(parent).map_err(|e| MemoryStoreError::Io(e.to_string()))?;
             }
+            store.reopen_wal_writer()?;
             return Ok(store);
         }
 
@@ -290,8 +316,15 @@ impl PersistentMemoryStore {
                         status,
                     };
                     store.next_seq = store.next_seq.max(seq.saturating_add(1));
-                    store.index_episodic(&rec);
-                    store.episodic.push(rec);
+                    if store.episodic.len() >= MAX_EPISODIC_RECORDS
+                        && let Some(evicted) = store.episodic.pop_front()
+                    {
+                        store.unindex_doc(evicted.seq, &evicted.content);
+                    }
+                    if rec.status != EpistemicStatus::Invalidated {
+                        store.index_episodic(&rec);
+                    }
+                    store.episodic.push_back(rec);
                 }
                 "triple" => {
                     let id = parsed
@@ -341,7 +374,18 @@ impl PersistentMemoryStore {
                         source_seq,
                     };
                     store.next_triple_id = store.next_triple_id.max(id.saturating_add(1));
-                    store.index_triple(&triple);
+                    if store.triples.len() >= MAX_TRIPLES
+                        && !store.triples.contains_key(&id)
+                        && let Some((_, evicted)) = store.triples.pop_first()
+                    {
+                        store.unindex_triple(&evicted);
+                    }
+                    if let Some(prev) = store.triples.remove(&id) {
+                        store.unindex_triple(&prev);
+                    }
+                    if triple.valid_to.is_none() && triple.status != EpistemicStatus::Invalidated {
+                        store.index_triple(&triple);
+                    }
                     store.triples.insert(id, triple);
                 }
                 other => {
@@ -352,10 +396,42 @@ impl PersistentMemoryStore {
                 }
             }
         }
+        store.reopen_wal_writer()?;
         Ok(store)
     }
 
-    /// **Write Loop:** Appends an immutable episodic record to memory and the WAL (`O(|content| + log N)`).
+    pub(crate) fn snapshot_in_memory(&self) -> MemoryInMemorySnapshot {
+        MemoryInMemorySnapshot {
+            next_seq: self.next_seq,
+            next_triple_id: self.next_triple_id,
+            episodic: self.episodic.clone(),
+            triples: self.triples.clone(),
+        }
+    }
+
+    pub(crate) fn restore_in_memory(&mut self, snap: MemoryInMemorySnapshot) {
+        self.next_seq = snap.next_seq;
+        self.next_triple_id = snap.next_triple_id;
+        self.episodic = snap.episodic;
+        self.triples = snap.triples;
+        self.rebuild_indexes();
+    }
+
+    fn reopen_wal_writer(&mut self) -> Result<(), MemoryStoreError> {
+        let Some(ref path) = self.wal_path else {
+            self.wal_writer = None;
+            return Ok(());
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| MemoryStoreError::Io(e.to_string()))?;
+        self.wal_writer = Some(Arc::new(Mutex::new(BufWriter::new(file))));
+        Ok(())
+    }
+
+    /// **Write Loop:** Appends an immutable episodic record to memory and the WAL (`O(|content| * log V)`).
     pub fn append_episodic(
         &mut self,
         session_id: impl Into<String>,
@@ -377,15 +453,19 @@ impl PersistentMemoryStore {
             status,
         };
         self.append_wal_line(&encode_episodic_json(&rec))?;
-        self.index_episodic(&rec);
-        if self.episodic.len() >= MAX_EPISODIC_RECORDS {
-            self.episodic.remove(0);
+        if self.episodic.len() >= MAX_EPISODIC_RECORDS
+            && let Some(evicted) = self.episodic.pop_front()
+        {
+            self.unindex_doc(evicted.seq, &evicted.content);
         }
-        self.episodic.push(rec);
+        if rec.status != EpistemicStatus::Invalidated {
+            self.index_episodic(&rec);
+        }
+        self.episodic.push_back(rec);
         Ok(seq)
     }
 
-    /// **Write Loop:** Stages a bi-temporal triple in the WAL (`O(|s|+|p|+|o| + log T)`).
+    /// **Write Loop:** Stages a bi-temporal triple in the WAL (`O((|s|+|p|+|o|) * log V)`).
     #[allow(clippy::too_many_arguments)]
     pub fn stage_triple(
         &mut self,
@@ -411,24 +491,23 @@ impl PersistentMemoryStore {
             source_seq,
         };
         self.append_wal_line(&encode_triple_json(&triple))?;
-        self.index_triple(&triple);
         if self.triples.len() >= MAX_TRIPLES
-            && let Some((&oldest_id, _)) = self.triples.first_key_value()
+            && let Some((_, evicted)) = self.triples.pop_first()
         {
-            self.triples.remove(&oldest_id);
+            self.unindex_triple(&evicted);
+        }
+        if triple.status != EpistemicStatus::Invalidated {
+            self.index_triple(&triple);
         }
         self.triples.insert(id, triple);
         Ok(id)
     }
 
-    /// **Manage Loop:** Deduplicates identical active triples, closes temporal contradictions
-    /// (`(subject, predicate)` superseded by a newer grounded object), prunes decayed stale
-    /// `Conjectured` staging triples, and atomically compacts the WAL file (`O(T log T + E)`).
-    pub fn run_manage_consolidation(
+    pub(crate) fn consolidate_in_memory(
         &mut self,
         now_epoch: u64,
         conjecture_ttl_epochs: u64,
-    ) -> Result<ManageConsolidationReport, MemoryStoreError> {
+    ) -> ManageConsolidationReport {
         let mut report = ManageConsolidationReport::default();
 
         // 1. Deduplicate exact active (subject, predicate, object, status) triples (keep newest).
@@ -496,91 +575,110 @@ impl PersistentMemoryStore {
             report.decayed_conjectures_pruned += 1;
         }
 
-        // 4. Rebuild lexical + vector indexes and compact WAL atomically.
+        // 4. Rebuild active lexical + vector indexes.
         self.rebuild_indexes();
+        report
+    }
+
+    /// **Manage Loop:** Deduplicates identical active triples, closes temporal contradictions
+    /// (`(subject, predicate)` superseded by a newer grounded object), prunes decayed stale
+    /// `Conjectured` staging triples, and atomically compacts the WAL file (`O(T log T + E)`).
+    pub fn run_manage_consolidation(
+        &mut self,
+        now_epoch: u64,
+        conjecture_ttl_epochs: u64,
+    ) -> Result<ManageConsolidationReport, MemoryStoreError> {
+        let mut report = self.consolidate_in_memory(now_epoch, conjecture_ttl_epochs);
         report.wal_compacted_records = self.compact_wal_atomic()?;
         Ok(report)
     }
 
-    /// Hybrid BM25 + 256-dim pre-filtered vector recall (`O(Q * P + V * 256 + K log K)`).
+    /// Hybrid BM25 + 256-dim candidate-filtered integer `Q16` recall (`O(Q * P + |Cand| * 256 + K log K)`).
     #[must_use]
     pub fn query_hybrid(&self, query: &str, top_k: usize, grounded_only: bool) -> Vec<RecallHit> {
-        if top_k == 0 {
+        if top_k == 0 || self.doc_lens.is_empty() {
             return Vec::new();
         }
         let q_terms: BTreeSet<String> = tokenize_terms(query).into_iter().collect();
         let q_vec = project_text_vector_256(query);
-        let total_docs = self.doc_lens.len().max(1) as f64;
-        let avg_len = (self.doc_lens.values().map(|&l| u64::from(l)).sum::<u64>() as f64
-            / total_docs)
-            .max(1.0);
+        let n_docs = self.doc_lens.len() as u64;
+        let total_tokens = u128::from(self.total_indexed_terms.max(n_docs).max(1));
 
-        let mut bm25_scores: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut bm25_scores: BTreeMap<u64, u64> = BTreeMap::new();
         for term in &q_terms {
             if let Some(posting) = self.postings.get(term) {
-                let df = posting.len() as f64;
-                let idf = ((total_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
+                let df = posting.len() as u64;
+                let idf_q16 = u128::from(log2_ratio_q16(2 * n_docs + 2, 2 * df + 1).max(1));
                 for (&doc_id, &tf) in posting {
-                    let dl = f64::from(*self.doc_lens.get(&doc_id).unwrap_or(&1));
-                    let tf_f = f64::from(tf);
-                    let score = idf * (tf_f * 2.2) / (tf_f + 1.2 * (0.25 + 0.75 * dl / avg_len));
-                    *bm25_scores.entry(doc_id).or_insert(0.0) += score;
+                    let dl = u128::from(*self.doc_lens.get(&doc_id).unwrap_or(&1));
+                    let tf_u = u128::from(tf);
+                    let num = idf_q16 * 22 * tf_u * total_tokens;
+                    let den = ((10 * tf_u + 3) * total_tokens + 9 * dl * u128::from(n_docs)).max(1);
+                    let score = (num / den) as u64;
+                    let slot = bm25_scores.entry(doc_id).or_insert(0);
+                    *slot = slot.saturating_add(score);
                 }
             }
         }
-        let max_bm25 = bm25_scores
-            .values()
-            .copied()
-            .fold(0.0f64, f64::max)
-            .max(1e-6);
+        let max_bm25 = bm25_scores.values().copied().max().unwrap_or(1).max(1);
 
         let mut candidates: Vec<RecallHit> = Vec::new();
-
-        // Score active bi-temporal triples.
-        for (&id, t) in &self.triples {
-            if t.valid_to.is_some() || (grounded_only && !t.status.is_grounded()) {
-                continue;
-            }
-            let doc_id = TRIPLE_DOC_FLAG | id;
-            let bm25_norm = bm25_scores.get(&doc_id).copied().unwrap_or(0.0) / max_bm25;
-            let vec_norm = self
+        let score_doc = |doc_id: u64, bm25_raw: u64| -> u16 {
+            let bm25_q16 =
+                ((u128::from(bm25_raw) * 65_535) / u128::from(max_bm25)).min(65_535) as u32;
+            let vec_q16 = self
                 .vectors
                 .get(&doc_id)
-                .map_or(0.0, |v| f64::from(cosine_q16(&q_vec, v)) / 65_535.0);
-            let fused = (0.55 * bm25_norm + 0.45 * vec_norm).clamp(0.0, 1.0);
-            let score_q16 = (fused * 65_535.0) as u16;
-            if score_q16 > 0 {
-                candidates.push(RecallHit {
-                    doc_id,
-                    is_triple: true,
-                    score_q16,
-                    status: t.status,
-                    summary: format!("{} --[{}]--> {}", t.subject, t.predicate, t.object),
-                });
-            }
-        }
+                .map_or(0u32, |v| u32::from(cosine_q16(&q_vec, v)));
+            ((55 * bm25_q16 + 45 * vec_q16) / 100).min(65_535) as u16
+        };
 
-        // Score episodic records.
-        for rec in &self.episodic {
-            if grounded_only && !rec.status.is_grounded() {
-                continue;
-            }
-            let doc_id = rec.seq;
-            let bm25_norm = bm25_scores.get(&doc_id).copied().unwrap_or(0.0) / max_bm25;
-            let vec_norm = self
-                .vectors
-                .get(&doc_id)
-                .map_or(0.0, |v| f64::from(cosine_q16(&q_vec, v)) / 65_535.0);
-            let fused = (0.55 * bm25_norm + 0.45 * vec_norm).clamp(0.0, 1.0);
-            let score_q16 = (fused * 65_535.0) as u16;
-            if score_q16 > 0 {
-                candidates.push(RecallHit {
-                    doc_id,
-                    is_triple: false,
-                    score_q16,
-                    status: rec.status,
-                    summary: format!("[{}] {}", rec.role, rec.content),
-                });
+        if !bm25_scores.is_empty() {
+            let ep_base = self.episodic.front().map_or(0, |r| r.seq);
+            for (&doc_id, &bm25_raw) in &bm25_scores {
+                if (doc_id & TRIPLE_DOC_FLAG) != 0 {
+                    let id = doc_id & !TRIPLE_DOC_FLAG;
+                    if let Some(t) = self.triples.get(&id)
+                        && t.valid_to.is_none()
+                        && (!grounded_only || t.status.is_grounded())
+                    {
+                        let score_q16 = score_doc(doc_id, bm25_raw);
+                        if score_q16 > 0 {
+                            candidates.push(RecallHit {
+                                doc_id,
+                                is_triple: true,
+                                score_q16,
+                                status: t.status,
+                                summary: format!(
+                                    "{} --[{}]--> {}",
+                                    t.subject, t.predicate, t.object
+                                ),
+                            });
+                        }
+                    }
+                } else if let Some(rec) = (doc_id >= ep_base)
+                    .then(|| self.episodic.get((doc_id - ep_base) as usize))
+                    .flatten()
+                    .filter(|r| r.seq == doc_id)
+                    .or_else(|| {
+                        self.episodic
+                            .binary_search_by_key(&doc_id, |r| r.seq)
+                            .ok()
+                            .and_then(|idx| self.episodic.get(idx))
+                    })
+                    && (!grounded_only || rec.status.is_grounded())
+                {
+                    let score_q16 = score_doc(doc_id, bm25_raw);
+                    if score_q16 > 0 {
+                        candidates.push(RecallHit {
+                            doc_id,
+                            is_triple: false,
+                            score_q16,
+                            status: rec.status,
+                            summary: format!("[{}] {}", rec.role, rec.content),
+                        });
+                    }
+                }
             }
         }
 
@@ -603,16 +701,19 @@ impl PersistentMemoryStore {
             .collect()
     }
 
-    /// Returns all episodic records (`O(1)`).
+    /// Returns the bounded episodic ring buffer (`O(1)`).
     #[must_use]
-    pub fn episodic_records(&self) -> &[EpisodicRecord] {
+    pub const fn episodic_records(&self) -> &VecDeque<EpisodicRecord> {
         &self.episodic
     }
 
-    fn index_episodic(&mut self, rec: &EpisodicRecord) {
-        let doc_id = rec.seq;
-        let terms = tokenize_terms(&rec.content);
-        self.doc_lens.insert(doc_id, terms.len().max(1) as u32);
+    fn index_doc(&mut self, doc_id: u64, text: &str) {
+        let terms = tokenize_terms(text);
+        let len = terms.len().max(1) as u32;
+        if let Some(prev) = self.doc_lens.insert(doc_id, len) {
+            self.total_indexed_terms = self.total_indexed_terms.saturating_sub(u64::from(prev));
+        }
+        self.total_indexed_terms = self.total_indexed_terms.saturating_add(u64::from(len));
         for term in terms {
             let entry = self
                 .postings
@@ -622,76 +723,110 @@ impl PersistentMemoryStore {
                 .or_insert(0);
             *entry = entry.saturating_add(1);
         }
-        self.vectors
-            .insert(doc_id, project_text_vector_256(&rec.content));
+        self.vectors.insert(doc_id, project_text_vector_256(text));
+    }
+
+    fn unindex_doc(&mut self, doc_id: u64, text: &str) {
+        if let Some(prev) = self.doc_lens.remove(&doc_id) {
+            self.total_indexed_terms = self.total_indexed_terms.saturating_sub(u64::from(prev));
+        }
+        self.vectors.remove(&doc_id);
+        for term in tokenize_terms(text) {
+            let remove_term = if let Some(posting) = self.postings.get_mut(&term) {
+                posting.remove(&doc_id);
+                posting.is_empty()
+            } else {
+                false
+            };
+            if remove_term {
+                self.postings.remove(&term);
+            }
+        }
+    }
+
+    fn index_episodic(&mut self, rec: &EpisodicRecord) {
+        self.index_doc(rec.seq, &rec.content);
     }
 
     fn index_triple(&mut self, triple: &BiTemporalTriple) {
-        let doc_id = TRIPLE_DOC_FLAG | triple.id;
         let text = format!("{} {} {}", triple.subject, triple.predicate, triple.object);
-        let terms = tokenize_terms(&text);
-        self.doc_lens.insert(doc_id, terms.len().max(1) as u32);
-        for term in terms {
-            let entry = self
-                .postings
-                .entry(term)
-                .or_default()
-                .entry(doc_id)
-                .or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-        self.vectors.insert(doc_id, project_text_vector_256(&text));
+        self.index_doc(TRIPLE_DOC_FLAG | triple.id, &text);
+    }
+
+    fn unindex_triple(&mut self, triple: &BiTemporalTriple) {
+        let text = format!("{} {} {}", triple.subject, triple.predicate, triple.object);
+        self.unindex_doc(TRIPLE_DOC_FLAG | triple.id, &text);
     }
 
     fn rebuild_indexes(&mut self) {
         self.postings.clear();
         self.doc_lens.clear();
+        self.total_indexed_terms = 0;
         self.vectors.clear();
-        let eps = self.episodic.clone();
+        let eps: Vec<EpisodicRecord> = self.episodic.iter().cloned().collect();
         for rec in &eps {
-            self.index_episodic(rec);
+            if rec.status != EpistemicStatus::Invalidated {
+                self.index_episodic(rec);
+            }
         }
         let trips: Vec<BiTemporalTriple> = self.triples.values().cloned().collect();
         for t in &trips {
-            self.index_triple(t);
+            if t.valid_to.is_none() && t.status != EpistemicStatus::Invalidated {
+                self.index_triple(t);
+            }
         }
     }
 
-    fn append_wal_line(&self, line: &str) -> Result<(), MemoryStoreError> {
-        let Some(ref path) = self.wal_path else {
+    fn append_wal_line(&mut self, line: &str) -> Result<(), MemoryStoreError> {
+        if self.wal_path.is_none() {
+            return Ok(());
+        }
+        if self.wal_writer.is_none() {
+            self.reopen_wal_writer()?;
+        }
+        let Some(ref writer_arc) = self.wal_writer else {
             return Ok(());
         };
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
+        let mut guard = writer_arc
+            .lock()
+            .map_err(|_| MemoryStoreError::Io(String::from("WAL writer mutex poisoned")))?;
+        writeln!(guard, "{line}").map_err(|e| MemoryStoreError::Io(e.to_string()))?;
+        guard
+            .flush()
             .map_err(|e| MemoryStoreError::Io(e.to_string()))?;
-        writeln!(file, "{line}").map_err(|e| MemoryStoreError::Io(e.to_string()))?;
-        file.flush()
+        guard
+            .get_ref()
+            .sync_data()
             .map_err(|e| MemoryStoreError::Io(e.to_string()))
     }
 
-    fn compact_wal_atomic(&self) -> Result<usize, MemoryStoreError> {
+    pub(crate) fn compact_wal_atomic(&mut self) -> Result<usize, MemoryStoreError> {
         let count = self.episodic.len() + self.triples.len();
         let Some(ref path) = self.wal_path else {
             return Ok(count);
         };
         let tmp_path = path.with_extension("wal.tmp");
         {
-            let mut file =
-                File::create(&tmp_path).map_err(|e| MemoryStoreError::Io(e.to_string()))?;
+            let file = File::create(&tmp_path).map_err(|e| MemoryStoreError::Io(e.to_string()))?;
+            let mut writer = BufWriter::new(file);
             for rec in &self.episodic {
-                writeln!(file, "{}", encode_episodic_json(rec))
+                writeln!(writer, "{}", encode_episodic_json(rec))
                     .map_err(|e| MemoryStoreError::Io(e.to_string()))?;
             }
             for t in self.triples.values() {
-                writeln!(file, "{}", encode_triple_json(t))
+                writeln!(writer, "{}", encode_triple_json(t))
                     .map_err(|e| MemoryStoreError::Io(e.to_string()))?;
             }
-            file.sync_all()
+            writer
+                .flush()
+                .map_err(|e| MemoryStoreError::Io(e.to_string()))?;
+            writer
+                .get_ref()
+                .sync_all()
                 .map_err(|e| MemoryStoreError::Io(e.to_string()))?;
         }
         fs::rename(&tmp_path, path).map_err(|e| MemoryStoreError::Io(e.to_string()))?;
+        self.reopen_wal_writer()?;
         Ok(count)
     }
 }
@@ -810,6 +945,67 @@ mod tests {
         let hits = reloaded.query_hybrid("complex amplitudes qubit", 3, true);
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|h| h.status.is_grounded()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ring_eviction_unindexes_postings_and_vectors_without_memory_leak() {
+        let mut store = PersistentMemoryStore::in_memory();
+        let sentinel_seq = store
+            .append_episodic(
+                "s",
+                0,
+                "user",
+                "uniquefirsttoken alpha",
+                EpistemicStatus::Observed,
+            )
+            .unwrap();
+        assert!(store.vectors.contains_key(&sentinel_seq));
+        assert!(store.postings.contains_key("uniquefirsttoken"));
+
+        for i in 0..MAX_EPISODIC_RECORDS {
+            store
+                .append_episodic(
+                    "s",
+                    1,
+                    "user",
+                    format!("fillerrecord {i}"),
+                    EpistemicStatus::Observed,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(store.episodic_records().len(), MAX_EPISODIC_RECORDS);
+        assert_eq!(store.vectors.len(), MAX_EPISODIC_RECORDS);
+        assert_eq!(store.doc_lens.len(), MAX_EPISODIC_RECORDS);
+        assert!(!store.vectors.contains_key(&sentinel_seq));
+        assert!(!store.postings.contains_key("uniquefirsttoken"));
+        assert!(store.query_hybrid("uniquefirsttoken", 5, true).is_empty());
+    }
+
+    #[test]
+    fn query_hybrid_recalls_non_contiguous_episodic_seq_from_wal() {
+        let dir =
+            std::env::temp_dir().join(format!("hexcore-mem-gap-seq-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wal = dir.join("memory.wal");
+        fs::write(
+            &wal,
+            concat!(
+                r#"{"kind":"episodic","seq":1,"session_id":"s","epoch":1,"role":"user","status":1,"content":"initial baseline note"}"#,
+                "\n",
+                r#"{"kind":"episodic","seq":10,"session_id":"s","epoch":2,"role":"assistant","status":1,"content":"noncontiguous gapped sentinel payload"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let store = PersistentMemoryStore::open(&wal).unwrap();
+        let hits = store.query_hybrid("noncontiguous gapped sentinel", 3, true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, 10);
+        assert!(hits[0].summary.contains("noncontiguous gapped sentinel"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

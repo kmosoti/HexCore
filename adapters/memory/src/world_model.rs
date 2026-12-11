@@ -69,11 +69,30 @@ pub struct LocusProbeSpec {
     pub est_tokens: u64,
 }
 
-/// Errors emitted by [`HypothesisWorldModel`].
+/// Errors emitted by [`HypothesisWorldModel`], [`crate::FastWeightWorldModel`], and [`crate::WakeSleepWorldModel`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldModelError {
     UnknownLocus(LocusId),
     UnknownCheckpoint(WorldModelDigest),
+    MemoryStore(crate::store::MemoryStoreError),
+}
+
+impl std::fmt::Display for WorldModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownLocus(id) => write!(f, "unknown world-model locus {}", id.0),
+            Self::UnknownCheckpoint(dig) => {
+                write!(f, "unknown world-model checkpoint {:02x?}", &dig.0[..4])
+            }
+            Self::MemoryStore(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl From<crate::store::MemoryStoreError> for WorldModelError {
+    fn from(value: crate::store::MemoryStoreError) -> Self {
+        Self::MemoryStore(value)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +314,62 @@ impl HypothesisWorldModel {
             },
         );
     }
+
+    /// Crate-internal consolidation accepting a borrowed [`EpistemicGainWarrant`] so composite
+    /// substrates (`WakeSleepWorldModel`) can update multiple inner models under one affine warrant (`O(K log T)`).
+    pub(crate) fn consolidate_with_warrant_ref(
+        &mut self,
+        warrant: &EpistemicGainWarrant,
+        obs: &ObservationRef,
+    ) -> Result<WorldModelDigest, WorldModelError> {
+        let locus_id = warrant.locus_id();
+        let hyps = self
+            .hypotheses
+            .get_mut(&locus_id)
+            .ok_or(WorldModelError::UnknownLocus(locus_id))?;
+
+        let mut any_matched = false;
+        for h in hyps.iter_mut() {
+            match h.transitions.get(&obs.state_action_digest) {
+                Some(&pred) if pred == obs.observation_digest => {
+                    h.confirmations = h.confirmations.saturating_add(1);
+                    h.weight_q16 = h.weight_q16.saturating_add(8_192);
+                    any_matched = true;
+                }
+                Some(_) => {
+                    h.falsifications = h.falsifications.saturating_add(1);
+                    h.weight_q16 = (h.weight_q16 / 2).max(1);
+                }
+                None => {}
+            }
+        }
+
+        // If every surviving hypothesis missed or was falsified, revise the weakest hypothesis
+        // (or update all consensus slots) strictly with the grounded observation.
+        if !any_matched {
+            if let Some(target) = hyps
+                .iter_mut()
+                .min_by_key(|h| (h.weight_q16, h.confirmations))
+            {
+                target
+                    .transitions
+                    .insert(obs.state_action_digest, obs.observation_digest);
+                target.weight_q16 = target.weight_q16.max(40_000);
+                target.confirmations = target.confirmations.saturating_add(1);
+            }
+        } else {
+            // Propagate grounded transition into any uninitialized hypothesis slot to tighten consensus.
+            for h in hyps.iter_mut() {
+                h.transitions
+                    .entry(obs.state_action_digest)
+                    .or_insert(obs.observation_digest);
+            }
+        }
+
+        self.current_digest = self.compute_digest();
+        self.save_checkpoint(self.current_digest);
+        Ok(self.current_digest)
+    }
 }
 
 impl WorldModelPort for HypothesisWorldModel {
@@ -385,53 +460,7 @@ impl WorldModelPort for HypothesisWorldModel {
         warrant: EpistemicGainWarrant,
         obs: &ObservationRef,
     ) -> Result<WorldModelDigest, Self::Err> {
-        let locus_id = warrant.locus_id();
-        let hyps = self
-            .hypotheses
-            .get_mut(&locus_id)
-            .ok_or(WorldModelError::UnknownLocus(locus_id))?;
-
-        let mut any_matched = false;
-        for h in hyps.iter_mut() {
-            match h.transitions.get(&obs.state_action_digest) {
-                Some(&pred) if pred == obs.observation_digest => {
-                    h.confirmations = h.confirmations.saturating_add(1);
-                    h.weight_q16 = h.weight_q16.saturating_add(8_192);
-                    any_matched = true;
-                }
-                Some(_) => {
-                    h.falsifications = h.falsifications.saturating_add(1);
-                    h.weight_q16 = (h.weight_q16 / 2).max(1);
-                }
-                None => {}
-            }
-        }
-
-        // If every surviving hypothesis missed or was falsified, revise the weakest hypothesis
-        // (or update all consensus slots) strictly with the grounded observation.
-        if !any_matched {
-            if let Some(target) = hyps
-                .iter_mut()
-                .min_by_key(|h| (h.weight_q16, h.confirmations))
-            {
-                target
-                    .transitions
-                    .insert(obs.state_action_digest, obs.observation_digest);
-                target.weight_q16 = target.weight_q16.max(40_000);
-                target.confirmations = target.confirmations.saturating_add(1);
-            }
-        } else {
-            // Propagate grounded transition into any uninitialized hypothesis slot to tighten consensus.
-            for h in hyps.iter_mut() {
-                h.transitions
-                    .entry(obs.state_action_digest)
-                    .or_insert(obs.observation_digest);
-            }
-        }
-
-        self.current_digest = self.compute_digest();
-        self.save_checkpoint(self.current_digest);
-        Ok(self.current_digest)
+        self.consolidate_with_warrant_ref(&warrant, obs)
     }
 
     fn evaluate_canaries(&self, canaries: &[GroundedCanary]) -> CanaryVerdict {
