@@ -19,7 +19,19 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+pub mod fast_weight;
+pub mod store;
+pub mod wake_sleep;
 pub mod world_model;
+pub use fast_weight::{
+    FastWeightWorldModel, LATENT_DIM, MAX_FAST_WEIGHT_CHECKPOINTS, digest_to_latent,
+};
+pub use store::{
+    BiTemporalTriple, EpisodicRecord, MAX_EPISODIC_RECORDS, MAX_TRIPLES, ManageConsolidationReport,
+    MemoryStoreError, PersistentMemoryStore, RecallHit, VECTOR_DIM, cosine_q16,
+    project_text_vector_256,
+};
+pub use wake_sleep::{SLEEP_ADAPTER_RANK, SleepConsolidationReport, WakeSleepWorldModel};
 pub use world_model::{
     CausalRuleHypothesis, HypothesisWorldModel, LocusProbeSpec, MAX_CHECKPOINTS,
     MAX_HYPOTHESES_PER_LOCUS, WorldModelError,
