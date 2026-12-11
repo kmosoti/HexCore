@@ -7,8 +7,11 @@
 //! - `cargo xtask eval verify-cohort`: offline `hexcore-verification` (`floor(log2(b))`) sweep.
 //! - `cargo xtask eval forage [--llm-fake | --endpoint <url> --model <id>]`: 4-arm mystery-env
 //!   epistemic foraging ablation.
+//! - `cargo xtask eval dialogue [--llm-fake | --provider fireworks|local --model <id>]`:
+//!   long-running persistent WAL + wake-sleep scientific dialogue benchmark.
 
 pub mod catalog;
+pub mod dialogue;
 pub mod forage;
 pub mod soak;
 pub mod suite;
@@ -30,8 +33,9 @@ pub fn run_eval_cmd(root: &Path, args: &mut impl Iterator<Item = String>) -> Res
             verify_cohort::run_verify_cohort(root)
         }
         Some("forage") => forage::run_forage_cmd(args),
+        Some("dialogue") => dialogue::run_dialogue_cmd(args),
         other => Err(format!(
-            "unknown eval subcommand {other:?}; expected `suite`, `soak`, `verify-cohort`, or `forage`"
+            "unknown eval subcommand {other:?}; expected `suite`, `soak`, `verify-cohort`, `forage`, or `dialogue`"
         )),
     }
 }
