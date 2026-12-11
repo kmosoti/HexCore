@@ -353,6 +353,55 @@ pub struct ParkedToolSpec {
     pub args_json: String,
 }
 
+/// Duty-cycle lease governing opportunistic `P3: EpistemicFrontier` probing (`O(1)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CuriosityLease {
+    pub remaining_probes: u32,
+    pub remaining_tokens: u64,
+    pub interruption_credits: u8,
+}
+
+impl CuriosityLease {
+    /// Creates a bounded [`CuriosityLease`] (`O(1)`).
+    #[must_use]
+    pub const fn new(
+        remaining_probes: u32,
+        remaining_tokens: u64,
+        interruption_credits: u8,
+    ) -> Self {
+        Self {
+            remaining_probes,
+            remaining_tokens,
+            interruption_credits,
+        }
+    }
+
+    /// Returns `true` when at least one probe slot and `est_tokens` remain (`O(1)`).
+    #[must_use]
+    pub const fn can_probe(&self, est_tokens: u64) -> bool {
+        self.remaining_probes > 0 && self.remaining_tokens >= est_tokens
+    }
+
+    /// Consumes one probe slot and `actual_tokens` (saturating), returning `true` if authorized (`O(1)`).
+    pub fn consume_probe(&mut self, actual_tokens: u64) -> bool {
+        if self.remaining_probes == 0 || self.remaining_tokens < actual_tokens {
+            return false;
+        }
+        self.remaining_probes -= 1;
+        self.remaining_tokens -= actual_tokens;
+        true
+    }
+
+    /// Consumes one Tier 1 conversational curiosity credit (`O(1)`).
+    pub fn consume_interruption(&mut self) -> bool {
+        if self.interruption_credits == 0 {
+            return false;
+        }
+        self.interruption_credits -= 1;
+        true
+    }
+}
+
 /// Zero-thread durable checkpoint serialized when a turn parks at Phase 7.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParkedTurnCheckpoint {

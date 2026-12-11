@@ -13,6 +13,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::epistemic::{PredictionEnvelope, SealedPredictionProof};
 use crate::lease::ActiveLeaseProof;
 
 /// Durable work item and session tree identifier.
@@ -157,6 +158,21 @@ pub enum SessionEvent {
         to_head: EventId,
         obligation_id: u64,
     },
+    PredictionSealed {
+        probe_id: u64,
+        locus_id: u32,
+        hypothesis_id: u64,
+        expected_invariants_digest: [u8; 32],
+        prior_uncertainty_q16: u16,
+    },
+    PredictionSettled {
+        probe_id: u64,
+        locus_id: u32,
+        prediction_error_q16: u16,
+        posterior_uncertainty_q16: u16,
+        compression_gain_q16: u16,
+        falsified: bool,
+    },
 
     // --- Surface records ---
     UserMessage {
@@ -210,7 +226,9 @@ impl SessionEvent {
             | Self::TurnSealed { .. }
             | Self::FactCommitted { .. }
             | Self::FactsInvalidatedByDigest { .. }
-            | Self::SearchBranchSwitched { .. } => EventVisibility::AuditOnly,
+            | Self::SearchBranchSwitched { .. }
+            | Self::PredictionSealed { .. }
+            | Self::PredictionSettled { .. } => EventVisibility::AuditOnly,
             Self::UserMessage { .. }
             | Self::SteerInjected { .. }
             | Self::AssistantMessage { .. }
@@ -351,6 +369,43 @@ impl SessionLedger {
         child.append_with_proof(boundary, lease)?;
         child.end_seed_event_id = Some(end_seed_event_id);
         Ok(child)
+    }
+
+    /// Appends an `AuditOnly` `PredictionSealed` record under an active writer lease and mints
+    /// an unforgeable [`SealedPredictionProof`] certifying commit-before-peek ordering (`O(log N)`).
+    pub fn seal_prediction(
+        &mut self,
+        turn_id: Option<TurnId>,
+        step_id: Option<StepId>,
+        envelope: &PredictionEnvelope,
+        lease: &ActiveLeaseProof,
+    ) -> Result<(EventId, SealedPredictionProof), LedgerError> {
+        let id = self.next_event_id();
+        let record = SessionEventRecord {
+            id,
+            parent_id: self.active_head,
+            seq: self.records.len() as u64,
+            turn_id,
+            step_id,
+            composite_id: None,
+            visibility: EventVisibility::AuditOnly,
+            kind: SessionEvent::PredictionSealed {
+                probe_id: envelope.probe_id.0,
+                locus_id: envelope.locus_id.0,
+                hypothesis_id: envelope.hypothesis_id.0,
+                expected_invariants_digest: envelope.expected_invariants_digest,
+                prior_uncertainty_q16: envelope.prior_uncertainty_q16,
+            },
+        };
+        self.append_with_proof(record, lease)?;
+        Ok((
+            id,
+            SealedPredictionProof::mint(
+                envelope.probe_id,
+                envelope.locus_id,
+                envelope.state_action_digest,
+            ),
+        ))
     }
 
     /// Appends a record while holding a compile-time epoch-bound `ActiveLeaseProof`.
