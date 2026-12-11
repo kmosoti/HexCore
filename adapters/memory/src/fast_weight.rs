@@ -3,18 +3,21 @@
 //! Substrate B — MIRAS/YAAD Fast-Weight Latent Predictor (`FastWeightWorldModel`).
 //!
 //! Implements a compact, pure-Rust neural latent transition head
-//! `f_phi(z_sa) = normalize(W * z_sa + b)` (`D = 64`, `4,160` parameters, `~33 KiB` RAM,
+//! `f_phi(z_sa) = normalize(W * z_sa + b)` (`D = 64`, `4,160` parameters, `~33 KiB` base RAM,
 //! `0 B` GPU VRAM) behind [`WorldModelPort`]:
-//! - **YAAD Huber gradient clipping (`delta = 0.5`):** prevents single noisy/outlier
-//!   observations from overwriting prior latent associations.
-//! - **MEMORA retention-gated momentum (`beta = 0.85`, `eta = 0.25`, `lambda = 0.02`):**
+//! - **YAAD Huber gradient clipping (`delta = 0.5`) on `T_{z} S^{D-1}`:** projects clipped
+//!   chordal residuals onto the unit-sphere tangent plane so single noisy observations cannot
+//!   overwrite prior latent associations or cause radial norm drift.
+//! - **MEMORA retention-gated momentum (`beta = 0.85`, `eta = 0.35`, `lambda = 0.02`):**
 //!   bounds catastrophic forgetting across sequential updates.
 //! - **Plasticity quarantine & rollback:** updates strictly require a kernel
-//!   [`EpistemicGainWarrant`]; every consolidated checkpoint is anchored to a SHA-256
+//!   [`EpistemicGainWarrant`]; every consolidated checkpoint snapshots weights, slow baseline,
+//!   and bounded prototypes (`MAX_PROTOTYPES = 1_024`) anchored to a SHA-256
 //!   [`WorldModelDigest`] and reverts atomically if held-out canaries regress.
 //!
-//! Time complexity: `O(D^2 + P * D)` per forward/update step (`D = 64`).
-//! Space complexity: `O(D^2 * C + P * D)` bounded by `MAX_FAST_WEIGHT_CHECKPOINTS = 32`.
+//! Time complexity: `O(D^2 + P * D)` per forward/readout step (`D = 64`, `P <= 1_024`).
+//! Space complexity: `O(D^2 * C + P_max * D * C)` bounded by `MAX_FAST_WEIGHT_CHECKPOINTS = 32`
+//! and `MAX_PROTOTYPES = 1_024`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -34,11 +37,14 @@ use crate::world_model::{LocusProbeSpec, WorldModelError};
 pub const LATENT_DIM: usize = 64;
 /// Maximum rollback snapshots retained by [`FastWeightWorldModel`].
 pub const MAX_FAST_WEIGHT_CHECKPOINTS: usize = 32;
+/// Hard cap on stored observation prototypes (`1,024 * 288 B ≈ 288 KiB` worst-case).
+pub const MAX_PROTOTYPES: usize = 1_024;
 
 const HUBER_DELTA: f32 = 0.5;
 const MOMENTUM_BETA: f32 = 0.85;
-const LEARNING_RATE: f32 = 0.25;
+const LEARNING_RATE: f32 = 0.35;
 const RETENTION_DECAY: f32 = 0.02;
+const MIN_PREACT_NORM: f32 = 0.25;
 
 /// Deterministic unit-sphere Rademacher projection `psi: [u8; 32] -> R^64` (`O(D)`).
 #[must_use]
@@ -89,10 +95,13 @@ struct FastWeightSnapshot {
     weights: Vec<f32>,
     bias: [f32; LATENT_DIM],
     momentum: Vec<f32>,
+    slow_baseline: Vec<f32>,
+    prototypes: BTreeMap<[u8; 32], [f32; LATENT_DIM]>,
+    prototype_order: VecDeque<[u8; 32]>,
     loci: BTreeMap<LocusId, LocusEpistemicState>,
 }
 
-/// Substrate B fast-weight latent transition model (`~33 KiB` RAM, `0 B` GPU VRAM).
+/// Substrate B fast-weight latent transition model (`~33 KiB` base RAM, `0 B` GPU VRAM).
 #[derive(Debug, Clone)]
 pub struct FastWeightWorldModel {
     /// Row-major `LATENT_DIM x LATENT_DIM` fast-weight transition matrix `W`.
@@ -103,8 +112,9 @@ pub struct FastWeightWorldModel {
     momentum: Vec<f32>,
     /// Optional slow-weight rank-`r` baseline matrix merged during Sleep consolidation (Substrate C).
     slow_baseline: Vec<f32>,
-    /// Grounded observation prototypes (`obs_digest -> latent vector`) for nearest-neighbor readout.
+    /// Bounded grounded observation prototypes (`obs_digest -> latent vector`) for readout.
     prototypes: BTreeMap<[u8; 32], [f32; LATENT_DIM]>,
+    prototype_order: VecDeque<[u8; 32]>,
     loci: BTreeMap<LocusId, LocusEpistemicState>,
     probe_specs: BTreeMap<LocusId, LocusProbeSpec>,
     checkpoints: BTreeMap<WorldModelDigest, FastWeightSnapshot>,
@@ -135,6 +145,7 @@ impl FastWeightWorldModel {
             momentum: vec![0.0f32; LATENT_DIM * LATENT_DIM],
             slow_baseline,
             prototypes: BTreeMap::new(),
+            prototype_order: VecDeque::new(),
             loci: BTreeMap::new(),
             probe_specs: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
@@ -152,6 +163,9 @@ impl FastWeightWorldModel {
     pub fn register_locus(&mut self, spec: LocusProbeSpec) {
         self.loci.entry(spec.locus_id).or_default();
         self.probe_specs.insert(spec.locus_id, spec);
+        if let Some(snap) = self.checkpoints.get_mut(&self.current_digest) {
+            snap.loci = self.loci.clone();
+        }
     }
 
     /// Returns the current [`WorldModelDigest`] (`O(1)`).
@@ -178,6 +192,29 @@ impl FastWeightWorldModel {
         &self.slow_baseline
     }
 
+    /// Returns `true` when no grounded observation prototypes have been recorded (`O(1)`).
+    #[must_use]
+    pub fn prototypes_is_empty(&self) -> bool {
+        self.prototypes.is_empty()
+    }
+
+    /// Inserts or refreshes a grounded observation prototype inside the `MAX_PROTOTYPES` ring (`O(log P)`).
+    pub(crate) fn upsert_prototype(&mut self, obs_digest: [u8; 32], latent: [f32; LATENT_DIM]) {
+        if let std::collections::btree_map::Entry::Occupied(mut occ) =
+            self.prototypes.entry(obs_digest)
+        {
+            occ.insert(latent);
+            return;
+        }
+        if self.prototype_order.len() >= MAX_PROTOTYPES
+            && let Some(oldest) = self.prototype_order.pop_front()
+        {
+            self.prototypes.remove(&oldest);
+        }
+        self.prototype_order.push_back(obs_digest);
+        self.prototypes.insert(obs_digest, latent);
+    }
+
     /// Merges a rank-`r` sleep-distilled delta `B * A` into `slow_baseline` and re-anchors
     /// fast weights toward the new slow baseline (`O(D^2)`).
     pub fn merge_sleep_low_rank_delta(&mut self, delta_w: &[f32]) -> WorldModelDigest {
@@ -193,12 +230,9 @@ impl FastWeightWorldModel {
         self.current_digest
     }
 
-    /// Forward pass `f_phi(z_sa) = normalize(W * z_sa + b)` (`O(D^2)`).
-    #[must_use]
-    pub fn predict_latent(&self, state_action_digest: [u8; 32]) -> [f32; LATENT_DIM] {
-        let x = digest_to_latent(state_action_digest);
-        let mut out = self.bias;
-        for (row, slot) in out.iter_mut().enumerate() {
+    fn forward_with_norm(&self, x: &[f32; LATENT_DIM]) -> ([f32; LATENT_DIM], f32) {
+        let mut u = self.bias;
+        for (row, slot) in u.iter_mut().enumerate() {
             let base = row * LATENT_DIM;
             let mut acc = *slot;
             for col in 0..LATENT_DIM {
@@ -206,7 +240,15 @@ impl FastWeightWorldModel {
             }
             *slot = acc;
         }
-        normalize_latent(out)
+        let u_norm = dot_latent(&u, &u).sqrt();
+        (normalize_latent(u), u_norm)
+    }
+
+    /// Forward pass `f_phi(z_sa) = normalize(W * z_sa + b)` (`O(D^2)`).
+    #[must_use]
+    pub fn predict_latent(&self, state_action_digest: [u8; 32]) -> [f32; LATENT_DIM] {
+        let x = digest_to_latent(state_action_digest);
+        self.forward_with_norm(&x).0
     }
 
     /// Nearest-prototype readout mapping predicted latent vector back to a grounded observation
@@ -247,7 +289,9 @@ impl FastWeightWorldModel {
     }
 
     fn compute_digest(&self) -> WorldModelDigest {
-        let mut bytes = Vec::with_capacity((self.weights.len() + LATENT_DIM) * 2);
+        let mut bytes = Vec::with_capacity(
+            (self.weights.len() * 2 + LATENT_DIM) * 2 + self.prototypes.len() * 32,
+        );
         for &w in &self.weights {
             let q = (w.clamp(-16.0, 16.0) * 2_048.0) as i16;
             bytes.extend_from_slice(&q.to_be_bytes());
@@ -255,6 +299,13 @@ impl FastWeightWorldModel {
         for &b in &self.bias {
             let q = (b.clamp(-16.0, 16.0) * 2_048.0) as i16;
             bytes.extend_from_slice(&q.to_be_bytes());
+        }
+        for &sb in &self.slow_baseline {
+            let q = (sb.clamp(-16.0, 16.0) * 2_048.0) as i16;
+            bytes.extend_from_slice(&q.to_be_bytes());
+        }
+        for key in self.prototypes.keys() {
+            bytes.extend_from_slice(key);
         }
         WorldModelDigest(sha256_bytes(&bytes))
     }
@@ -275,9 +326,62 @@ impl FastWeightWorldModel {
                 weights: self.weights.clone(),
                 bias: self.bias,
                 momentum: self.momentum.clone(),
+                slow_baseline: self.slow_baseline.clone(),
+                prototypes: self.prototypes.clone(),
+                prototype_order: self.prototype_order.clone(),
                 loci: self.loci.clone(),
             },
         );
+    }
+
+    /// Crate-internal consolidation using exact unit-sphere tangent-plane Huber projection (`O(D^2)`).
+    pub(crate) fn consolidate_with_warrant_ref(
+        &mut self,
+        _warrant: &EpistemicGainWarrant,
+        obs: &ObservationRef,
+    ) -> Result<WorldModelDigest, WorldModelError> {
+        let x = digest_to_latent(obs.state_action_digest);
+        let y = digest_to_latent(obs.observation_digest);
+        self.upsert_prototype(obs.observation_digest, y);
+
+        // Apply 4 bounded MIRAS/YAAD Huber + MEMORA retention steps projected onto T_{z_hat} S^{D-1}.
+        for _ in 0..4 {
+            let (z_hat, u_norm) = self.forward_with_norm(&x);
+            let mut grad_raw = [0.0f32; LATENT_DIM];
+            for i in 0..LATENT_DIM {
+                let r = z_hat[i] - y[i];
+                grad_raw[i] = if r.abs() <= HUBER_DELTA {
+                    r
+                } else {
+                    HUBER_DELTA * r.signum()
+                };
+            }
+            let radial = dot_latent(&grad_raw, &z_hat);
+            let inv_norm = 1.0 / u_norm.max(MIN_PREACT_NORM);
+            let mut grad_tan = [0.0f32; LATENT_DIM];
+            for i in 0..LATENT_DIM {
+                grad_tan[i] = (grad_raw[i] - radial * z_hat[i]) * inv_norm;
+            }
+
+            for (row, &g_r) in grad_tan.iter().enumerate() {
+                let base = row * LATENT_DIM;
+                for (col, &x_c) in x.iter().enumerate() {
+                    let idx = base + col;
+                    let m = MOMENTUM_BETA * self.momentum[idx] + g_r * x_c;
+                    self.momentum[idx] = m;
+                    let anchor_pull =
+                        RETENTION_DECAY * (self.weights[idx] - self.slow_baseline[idx]);
+                    self.weights[idx] =
+                        (self.weights[idx] - anchor_pull - LEARNING_RATE * m).clamp(-4.0, 4.0);
+                }
+                self.bias[row] = (self.bias[row] - LEARNING_RATE * g_r * 0.1).clamp(-2.0, 2.0);
+            }
+        }
+
+        self.total_updates = self.total_updates.saturating_add(1);
+        self.current_digest = self.compute_digest();
+        self.save_checkpoint(self.current_digest);
+        Ok(self.current_digest)
     }
 }
 
@@ -347,44 +451,10 @@ impl WorldModelPort for FastWeightWorldModel {
 
     fn consolidate(
         &mut self,
-        _warrant: EpistemicGainWarrant,
+        warrant: EpistemicGainWarrant,
         obs: &ObservationRef,
     ) -> Result<WorldModelDigest, Self::Err> {
-        let x = digest_to_latent(obs.state_action_digest);
-        let y = digest_to_latent(obs.observation_digest);
-        self.prototypes.insert(obs.observation_digest, y);
-
-        // Apply 4 bounded MIRAS/YAAD Huber + MEMORA retention steps for fast test-time convergence.
-        for _ in 0..4 {
-            let z_hat = self.predict_latent(obs.state_action_digest);
-            let mut grad = [0.0f32; LATENT_DIM];
-            for i in 0..LATENT_DIM {
-                let r = z_hat[i] - y[i];
-                grad[i] = if r.abs() <= HUBER_DELTA {
-                    r
-                } else {
-                    HUBER_DELTA * r.signum()
-                };
-            }
-            for (row, &g_r) in grad.iter().enumerate() {
-                let base = row * LATENT_DIM;
-                for (col, &x_c) in x.iter().enumerate() {
-                    let idx = base + col;
-                    let m = MOMENTUM_BETA * self.momentum[idx] + g_r * x_c;
-                    self.momentum[idx] = m;
-                    let anchor_pull =
-                        RETENTION_DECAY * (self.weights[idx] - self.slow_baseline[idx]);
-                    self.weights[idx] =
-                        (self.weights[idx] - anchor_pull - LEARNING_RATE * m).clamp(-4.0, 4.0);
-                }
-                self.bias[row] = (self.bias[row] - LEARNING_RATE * g_r * 0.1).clamp(-2.0, 2.0);
-            }
-        }
-
-        self.total_updates = self.total_updates.saturating_add(1);
-        self.current_digest = self.compute_digest();
-        self.save_checkpoint(self.current_digest);
-        Ok(self.current_digest)
+        self.consolidate_with_warrant_ref(&warrant, obs)
     }
 
     fn evaluate_canaries(&self, canaries: &[GroundedCanary]) -> CanaryVerdict {
@@ -408,6 +478,9 @@ impl WorldModelPort for FastWeightWorldModel {
         self.weights = snap.weights;
         self.bias = snap.bias;
         self.momentum = snap.momentum;
+        self.slow_baseline = snap.slow_baseline;
+        self.prototypes = snap.prototypes;
+        self.prototype_order = snap.prototype_order;
         self.loci = snap.loci;
         self.current_digest = target;
         Ok(())
@@ -489,6 +562,29 @@ mod tests {
 
         fw.rollback(initial_digest).unwrap();
         assert_eq!(fw.current_digest(), initial_digest);
+        assert!(fw.prototypes_is_empty());
         guard.commit(&mut lease).unwrap();
+    }
+
+    #[test]
+    fn fast_weight_rollback_reverts_prototypes_and_slow_baseline_and_caps_ring() {
+        let mut fw = FastWeightWorldModel::new();
+        let init = fw.current_digest();
+
+        for i in 0..(MAX_PROTOTYPES + 16) {
+            let dig = sha256_bytes(&(i as u64).to_le_bytes());
+            fw.upsert_prototype(dig, digest_to_latent(dig));
+        }
+        assert_eq!(fw.prototypes.len(), MAX_PROTOTYPES);
+
+        let poison_delta = vec![1.25f32; LATENT_DIM * LATENT_DIM];
+        let after_sleep = fw.merge_sleep_low_rank_delta(&poison_delta);
+        assert_ne!(after_sleep, init);
+        assert!(!fw.prototypes_is_empty());
+
+        fw.rollback(init).unwrap();
+        assert!(fw.prototypes_is_empty());
+        assert_eq!(fw.slow_baseline()[0], 0.5);
+        assert_eq!(fw.current_digest(), init);
     }
 }

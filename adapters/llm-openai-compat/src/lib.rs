@@ -1735,6 +1735,7 @@ mod tests {
             let n = stream.read(&mut buf).unwrap_or(0);
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             String::from_utf8_lossy(&buf[..n]).into_owned()
         });
         (format!("http://{addr}/v1"), handle)
@@ -1783,6 +1784,7 @@ mod tests {
                 let req = read_http_request(&mut stream);
                 let _ = stream.write_all(response.as_bytes());
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
                 reqs.push(req);
             }
             reqs
@@ -1871,7 +1873,7 @@ mod tests {
     #[test]
     fn maps_429_disconnect_and_malformed_frames() {
         let (url_429, h1) = spawn_once_server(
-            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 0\r\n\r\n"
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_owned(),
         );
         let mut a1 = OpenAiCompatAdapter::new(OpenAiCompatConfig {
@@ -2038,7 +2040,7 @@ mod tests {
     fn retries_503_spot_without_silent_fallback_and_respects_explicit_fallback() {
         let ok_sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n".to_owned();
         let err_503 =
-            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n"
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_owned();
 
         // Retry succeeds on attempt 2 while staying on Spot
@@ -2095,6 +2097,39 @@ mod tests {
         assert_eq!(reqs2.len(), 2);
         assert!(reqs2[0].contains("\"service_tier\":\"spot\""));
         assert!(!reqs2[1].contains("\"service_tier\""));
+    }
+
+    #[test]
+    fn seq_server_503_keepalive_never_resets_across_50_zero_delay_bursts() {
+        let ok_sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n".to_owned();
+        let err_503 = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+        for _ in 0..50 {
+            let (url, handle) = spawn_seq_server(vec![err_503.clone(), ok_sse.clone()]);
+            let mut adapter = OpenAiCompatAdapter::new(OpenAiCompatConfig {
+                base_url: url,
+                model: String::from("m"),
+                api_key: None,
+                service_tier: ServiceTier::Spot,
+                retry_policy: RetryPolicy {
+                    max_capacity_retries: 1,
+                    base_backoff_ms: 0,
+                    max_backoff_ms: 1,
+                    spot_fallback: SpotFallback::None,
+                },
+                timeout_secs: 5,
+            })
+            .expect("adapter");
+            let deltas: Vec<_> = adapter
+                .stream(&sample_prompt(b"s", b"u", b""))
+                .expect("zero ECONNRESET on Retry-After: 0")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("stream ok");
+            assert_eq!(
+                deltas[0],
+                ModelStreamDelta::VisibleTextDelta(String::from("ok"))
+            );
+            assert_eq!(handle.join().expect("server join").len(), 2);
+        }
     }
 
     #[test]

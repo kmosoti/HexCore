@@ -11,7 +11,7 @@
 //! Time complexity:
 //! - `ingest_observed` / `record_*`: `O(log F + |s|)`
 //! - `invalidate_by_digest`: `O(|Delta| log F)` BFS cascade over provenance edges
-//! - `derive_fixpoint`: `O(F_grounded * log F)` bounded by [`MAX_BLACKBOARD_FACTS`]
+//! - `derive_fixpoint`: `O(|Delta| * d_out * log F)` delta-worklist join (`O(1)` when quiescent)
 //! - `project_zone3_slice`: `O(F log F)` deterministic priority projection
 //!
 //! Space complexity: `O(F + B_intern)` capped at [`MAX_BLACKBOARD_FACTS`].
@@ -24,7 +24,7 @@ pub mod store;
 pub mod wake_sleep;
 pub mod world_model;
 pub use fast_weight::{
-    FastWeightWorldModel, LATENT_DIM, MAX_FAST_WEIGHT_CHECKPOINTS, digest_to_latent,
+    FastWeightWorldModel, LATENT_DIM, MAX_FAST_WEIGHT_CHECKPOINTS, MAX_PROTOTYPES, digest_to_latent,
 };
 pub use store::{
     BiTemporalTriple, EpisodicRecord, MAX_EPISODIC_RECORDS, MAX_TRIPLES, ManageConsolidationReport,
@@ -108,8 +108,15 @@ pub struct EpistemicBlackboard {
     intern_map: BTreeMap<String, u32>,
     intern_strings: Vec<String>,
     facts: BTreeMap<FactId, FactRecord>,
+    fact_intern_ids: BTreeMap<FactId, (u32, u32)>,
     by_path_key: BTreeMap<(u64, [u8; 32]), Vec<FactId>>,
     dependents: BTreeMap<FactId, Vec<FactId>>,
+    calls_by_sub: BTreeMap<u32, Vec<FactId>>,
+    calls_by_obj: BTreeMap<u32, Vec<FactId>>,
+    reads_by_obj: BTreeMap<u32, Vec<FactId>>,
+    contradicts_by_sub: BTreeMap<u32, Vec<FactId>>,
+    delta_queue: VecDeque<FactId>,
+    invalidated_queue: VecDeque<FactId>,
     dedup_triples: BTreeSet<(u32, RelationKind, u32, u8)>,
     observed_identifiers: BTreeSet<String>,
     file_coverage: BTreeMap<(u64, [u8; 32]), FileCoverage>,
@@ -121,14 +128,7 @@ impl EpistemicBlackboard {
     pub fn new() -> Self {
         Self {
             next_id: 1,
-            intern_map: BTreeMap::new(),
-            intern_strings: Vec::new(),
-            facts: BTreeMap::new(),
-            by_path_key: BTreeMap::new(),
-            dependents: BTreeMap::new(),
-            dedup_triples: BTreeSet::new(),
-            observed_identifiers: BTreeSet::new(),
-            file_coverage: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
@@ -224,7 +224,7 @@ impl EpistemicBlackboard {
             if self.observed_identifiers.len() < MAX_OBSERVED_IDENTIFIERS {
                 self.observed_identifiers.insert(sym);
             }
-            if self.facts.len() >= MAX_BLACKBOARD_FACTS {
+            if self.facts.len() >= MAX_BLACKBOARD_FACTS && !self.reclaim_oldest_invalidated() {
                 break;
             }
             let sub_id = self.intern(rel_path);
@@ -327,8 +327,80 @@ impl EpistemicBlackboard {
         id
     }
 
+    fn index_grounded_edge(&mut self, id: FactId, sub_id: u32, pred: RelationKind, obj_id: u32) {
+        match pred {
+            RelationKind::Calls => {
+                self.calls_by_sub.entry(sub_id).or_default().push(id);
+                self.calls_by_obj.entry(obj_id).or_default().push(id);
+                self.delta_queue.push_back(id);
+            }
+            RelationKind::Reads => {
+                self.reads_by_obj.entry(obj_id).or_default().push(id);
+                self.delta_queue.push_back(id);
+            }
+            RelationKind::Contradicts => {
+                self.contradicts_by_sub.entry(sub_id).or_default().push(id);
+                self.delta_queue.push_back(id);
+            }
+            RelationKind::Defines | RelationKind::Supports | RelationKind::DischargedBy => {}
+        }
+    }
+
+    fn unindex_grounded_edge(&mut self, id: FactId, sub_id: u32, pred: RelationKind, obj_id: u32) {
+        let prune = |map: &mut BTreeMap<u32, Vec<FactId>>, key: u32| {
+            let empty = if let Some(vec) = map.get_mut(&key) {
+                vec.retain(|&fid| fid != id);
+                vec.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                map.remove(&key);
+            }
+        };
+        match pred {
+            RelationKind::Calls => {
+                prune(&mut self.calls_by_sub, sub_id);
+                prune(&mut self.calls_by_obj, obj_id);
+            }
+            RelationKind::Reads => prune(&mut self.reads_by_obj, obj_id),
+            RelationKind::Contradicts => prune(&mut self.contradicts_by_sub, sub_id),
+            RelationKind::Defines | RelationKind::Supports | RelationKind::DischargedBy => {}
+        }
+    }
+
+    fn reclaim_oldest_invalidated(&mut self) -> bool {
+        while let Some(fid) = self.invalidated_queue.pop_front() {
+            let Some(rec) = self
+                .facts
+                .get(&fid)
+                .filter(|r| r.status == EpistemicStatus::Invalidated)
+                .cloned()
+            else {
+                continue;
+            };
+            self.facts.remove(&fid);
+            self.fact_intern_ids.remove(&fid);
+            self.dependents.remove(&fid);
+            if let Some(anc) = rec.anchor {
+                let pkey = (anc.repo_hash, anc.path_hash);
+                let empty = if let Some(vec) = self.by_path_key.get_mut(&pkey) {
+                    vec.retain(|&x| x != fid);
+                    vec.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.by_path_key.remove(&pkey);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     fn insert_fact(&mut self, draft: FactDraft<'_>) -> Result<FactId, BlackboardError> {
-        if self.facts.len() >= MAX_BLACKBOARD_FACTS {
+        if self.facts.len() >= MAX_BLACKBOARD_FACTS && !self.reclaim_oldest_invalidated() {
             return Err(BlackboardError::CapacityExceeded {
                 max: MAX_BLACKBOARD_FACTS,
             });
@@ -347,8 +419,16 @@ impl EpistemicBlackboard {
         for &parent in draft.parents {
             self.dependents.entry(parent).or_default().push(id);
         }
-        self.dedup_triples
-            .insert((sub_id, draft.predicate, obj_id, draft.status.code()));
+        self.fact_intern_ids.insert(id, (sub_id, obj_id));
+        if draft.status != EpistemicStatus::Invalidated {
+            self.dedup_triples
+                .insert((sub_id, draft.predicate, obj_id, draft.status.code()));
+        } else {
+            self.invalidated_queue.push_back(id);
+        }
+        if draft.status.is_grounded() {
+            self.index_grounded_edge(id, sub_id, draft.predicate, obj_id);
+        }
         self.facts.insert(
             id,
             FactRecord {
@@ -425,14 +505,27 @@ impl FactBlackboardPort for EpistemicBlackboard {
         id: FactId,
         _warrant: OracleWarrantProof,
     ) -> Result<(), Self::Err> {
-        let rec = self
-            .facts
-            .get_mut(&id)
-            .ok_or(BlackboardError::UnknownFact(id))?;
-        if rec.status == EpistemicStatus::Invalidated {
-            return Err(BlackboardError::CannotPromoteInvalidated(id));
+        let (old_status, pred) = {
+            let rec = self
+                .facts
+                .get_mut(&id)
+                .ok_or(BlackboardError::UnknownFact(id))?;
+            if rec.status == EpistemicStatus::Invalidated {
+                return Err(BlackboardError::CannotPromoteInvalidated(id));
+            }
+            let prev = rec.status;
+            rec.status = EpistemicStatus::Verified;
+            (prev, rec.predicate)
+        };
+        if let Some(&(sub_id, obj_id)) = self.fact_intern_ids.get(&id) {
+            self.dedup_triples
+                .remove(&(sub_id, pred, obj_id, old_status.code()));
+            self.dedup_triples
+                .insert((sub_id, pred, obj_id, EpistemicStatus::Verified.code()));
+            if !old_status.is_grounded() {
+                self.index_grounded_edge(id, sub_id, pred, obj_id);
+            }
         }
-        rec.status = EpistemicStatus::Verified;
         Ok(())
     }
 
@@ -459,7 +552,15 @@ impl FactBlackboardPort for EpistemicBlackboard {
                 && rec.status != EpistemicStatus::Invalidated
                 && rec.anchor.is_some_and(|anc| anc.pre_image != new_digest)
             {
+                let old_status = rec.status;
+                let pred = rec.predicate;
                 rec.status = EpistemicStatus::Invalidated;
+                if let Some(&(sub_id, obj_id)) = self.fact_intern_ids.get(&fid) {
+                    self.dedup_triples
+                        .remove(&(sub_id, pred, obj_id, old_status.code()));
+                    self.unindex_grounded_edge(fid, sub_id, pred, obj_id);
+                }
+                self.invalidated_queue.push_back(fid);
                 queue.push_back(fid);
             }
         }
@@ -472,7 +573,18 @@ impl FactBlackboardPort for EpistemicBlackboard {
                     if let Some(child) = self.facts.get_mut(&child_id)
                         && child.status == EpistemicStatus::Derived
                     {
+                        let pred = child.predicate;
                         child.status = EpistemicStatus::Invalidated;
+                        if let Some(&(sub_id, obj_id)) = self.fact_intern_ids.get(&child_id) {
+                            self.dedup_triples.remove(&(
+                                sub_id,
+                                pred,
+                                obj_id,
+                                EpistemicStatus::Derived.code(),
+                            ));
+                            self.unindex_grounded_edge(child_id, sub_id, pred, obj_id);
+                        }
+                        self.invalidated_queue.push_back(child_id);
                         queue.push_back(child_id);
                     }
                 }
@@ -482,97 +594,108 @@ impl FactBlackboardPort for EpistemicBlackboard {
     }
 
     fn derive_fixpoint(&mut self) -> Result<u32, Self::Err> {
-        // Semi-naive 2-hop deductive rules over grounded (`Observed` | `Verified` | `Derived`) facts:
-        // 1. Calls(A, B) & Calls(B, C) -> Derived Calls(A, C)
+        // Delta-driven semi-naive closure (`O(|Delta| * d_out * log F)`):
+        // 1. Calls(A, B) & Calls(B, C) -> Derived Calls(A, C) (A != C)
         // 2. Reads(A, F) & Contradicts(F, W) -> Derived Contradicts(A, W)
-        let mut new_edges: Vec<(String, RelationKind, String, Vec<FactId>)> = Vec::new();
-        let grounded: Vec<&FactRecord> = self
-            .facts
-            .values()
-            .filter(|r| r.status.is_grounded())
-            .collect();
-
-        for lhs in &grounded {
-            if self.facts.len() + new_edges.len() >= MAX_BLACKBOARD_FACTS {
-                break;
-            }
-            for rhs in &grounded {
-                if self.facts.len() + new_edges.len() >= MAX_BLACKBOARD_FACTS {
-                    break;
-                }
-                if lhs.predicate == RelationKind::Calls
-                    && rhs.predicate == RelationKind::Calls
-                    && lhs.object == rhs.subject
-                    && lhs.subject != rhs.object
-                {
-                    let sub_id = *self.intern_map.get(&lhs.subject).unwrap_or(&u32::MAX);
-                    let obj_id = *self.intern_map.get(&rhs.object).unwrap_or(&u32::MAX);
-                    let already_present = self.dedup_triples.contains(&(
-                        sub_id,
-                        RelationKind::Calls,
-                        obj_id,
-                        EpistemicStatus::Derived.code(),
-                    )) || self.dedup_triples.contains(&(
-                        sub_id,
-                        RelationKind::Calls,
-                        obj_id,
-                        EpistemicStatus::Observed.code(),
-                    ));
-                    if !already_present {
-                        new_edges.push((
-                            lhs.subject.clone(),
-                            RelationKind::Calls,
-                            rhs.object.clone(),
-                            vec![lhs.id, rhs.id],
-                        ));
-                    }
-                } else if lhs.predicate == RelationKind::Reads
-                    && rhs.predicate == RelationKind::Contradicts
-                    && lhs.object == rhs.subject
-                {
-                    let sub_id = *self.intern_map.get(&lhs.subject).unwrap_or(&u32::MAX);
-                    let obj_id = *self.intern_map.get(&rhs.object).unwrap_or(&u32::MAX);
-                    let already_present = self.dedup_triples.contains(&(
-                        sub_id,
-                        RelationKind::Contradicts,
-                        obj_id,
-                        EpistemicStatus::Derived.code(),
-                    ));
-                    if !already_present {
-                        new_edges.push((
-                            lhs.subject.clone(),
-                            RelationKind::Contradicts,
-                            rhs.object.clone(),
-                            vec![lhs.id, rhs.id],
-                        ));
-                    }
-                }
-            }
-        }
-
         let mut added = 0u32;
-        for (sub, pred, obj, parents) in new_edges {
-            if self.facts.len() >= MAX_BLACKBOARD_FACTS {
-                break;
-            }
-            let sub_id = self.intern(&sub);
-            let obj_id = self.intern(&obj);
-            if self
-                .dedup_triples
-                .contains(&(sub_id, pred, obj_id, EpistemicStatus::Derived.code()))
-            {
+        while let Some(fid) = self.delta_queue.pop_front() {
+            let Some((pred, is_grounded)) = self
+                .facts
+                .get(&fid)
+                .map(|r| (r.predicate, r.status.is_grounded()))
+            else {
+                continue;
+            };
+            if !is_grounded {
                 continue;
             }
-            self.insert_fact(FactDraft {
-                status: EpistemicStatus::Derived,
-                subject: sub,
-                predicate: pred,
-                object: obj,
-                anchor: None,
-                witness: None,
-                parents: &parents,
-            })?;
-            added = added.saturating_add(1);
+            let Some(&(sub_id, obj_id)) = self.fact_intern_ids.get(&fid) else {
+                continue;
+            };
+
+            let mut pending: Vec<(u32, RelationKind, u32, [FactId; 2])> = Vec::new();
+            match pred {
+                RelationKind::Calls => {
+                    if let Some(rhs_list) = self.calls_by_sub.get(&obj_id) {
+                        for &rhs_id in rhs_list {
+                            if let Some(&(_, c_id)) = self.fact_intern_ids.get(&rhs_id)
+                                && sub_id != c_id
+                            {
+                                pending.push((sub_id, RelationKind::Calls, c_id, [fid, rhs_id]));
+                            }
+                        }
+                    }
+                    if let Some(lhs_list) = self.calls_by_obj.get(&sub_id) {
+                        for &lhs_id in lhs_list {
+                            if let Some(&(z_id, _)) = self.fact_intern_ids.get(&lhs_id)
+                                && z_id != obj_id
+                            {
+                                pending.push((z_id, RelationKind::Calls, obj_id, [lhs_id, fid]));
+                            }
+                        }
+                    }
+                }
+                RelationKind::Reads => {
+                    if let Some(rhs_list) = self.contradicts_by_sub.get(&obj_id) {
+                        for &rhs_id in rhs_list {
+                            if let Some(&(_, w_id)) = self.fact_intern_ids.get(&rhs_id) {
+                                pending.push((
+                                    sub_id,
+                                    RelationKind::Contradicts,
+                                    w_id,
+                                    [fid, rhs_id],
+                                ));
+                            }
+                        }
+                    }
+                }
+                RelationKind::Contradicts => {
+                    if let Some(lhs_list) = self.reads_by_obj.get(&sub_id) {
+                        for &lhs_id in lhs_list {
+                            if let Some(&(a_id, _)) = self.fact_intern_ids.get(&lhs_id) {
+                                pending.push((
+                                    a_id,
+                                    RelationKind::Contradicts,
+                                    obj_id,
+                                    [lhs_id, fid],
+                                ));
+                            }
+                        }
+                    }
+                }
+                RelationKind::Defines | RelationKind::Supports | RelationKind::DischargedBy => {}
+            }
+
+            for (s_id, out_pred, o_id, parents) in pending {
+                let already = [
+                    EpistemicStatus::Derived.code(),
+                    EpistemicStatus::Observed.code(),
+                    EpistemicStatus::Verified.code(),
+                ]
+                .into_iter()
+                .any(|code| self.dedup_triples.contains(&(s_id, out_pred, o_id, code)));
+                if already {
+                    continue;
+                }
+                let sub_str = self.intern_strings[s_id as usize].clone();
+                let obj_str = self.intern_strings[o_id as usize].clone();
+                match self.insert_fact(FactDraft {
+                    status: EpistemicStatus::Derived,
+                    subject: sub_str,
+                    predicate: out_pred,
+                    object: obj_str,
+                    anchor: None,
+                    witness: None,
+                    parents: &parents,
+                }) {
+                    Ok(_) => added = added.saturating_add(1),
+                    Err(BlackboardError::CapacityExceeded { .. }) => {
+                        self.delta_queue.clear();
+                        return Ok(added);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
         Ok(added)
     }
@@ -921,6 +1044,8 @@ mod tests {
             .unwrap();
         let derived_count = bb.derive_fixpoint().unwrap();
         assert_eq!(derived_count, 1);
+        // Quiescent second call drains in O(1) with 0 new edges.
+        assert_eq!(bb.derive_fixpoint().unwrap(), 0);
 
         let f3 = FactId(3);
         assert_eq!(bb.status_of(f3), Some(EpistemicStatus::Derived));
@@ -1091,5 +1216,57 @@ Fabricated `MAX_QUIESCE_STEPS`, `warrant_score`, and `ECONSTRINT_MISMATCH`.
             bb.format_file_coverage(1, [0x55; 32]),
             Some((String::from("1..=120/195"), String::from("121..=195")))
         );
+    }
+
+    #[test]
+    fn invalidated_facts_can_be_reingested_and_reclaimed_at_capacity() {
+        let mut bb = EpistemicBlackboard::new();
+        let src = "pub fn stable_helper() -> bool { true }";
+        assert_eq!(
+            bb.ingest_observed_code("src/lib.rs", src, anchor(0x77, 0x01))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            bb.invalidate_by_digest(1, [0x77; 32], [0x02; 32]).unwrap(),
+            1
+        );
+
+        // Unchanged declaration inside a modified file must re-ingest cleanly under new digest.
+        assert_eq!(
+            bb.ingest_observed_code("src/lib.rs", src, anchor(0x77, 0x02))
+                .unwrap(),
+            1
+        );
+        assert!(bb.project_zone3_slice(512).contains("stable_helper"));
+
+        // Fill blackboard to MAX_BLACKBOARD_FACTS with invalidated entries and verify reclamation.
+        let mut cap_bb = EpistemicBlackboard::new();
+        for i in 0..MAX_BLACKBOARD_FACTS {
+            cap_bb
+                .ingest_observed(
+                    format!("s_{i}"),
+                    RelationKind::Defines,
+                    String::from("item"),
+                    anchor(0x88, 0x01),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            cap_bb
+                .invalidate_by_digest(1, [0x88; 32], [0x02; 32])
+                .unwrap(),
+            MAX_BLACKBOARD_FACTS as u32
+        );
+        let fresh = cap_bb
+            .ingest_observed(
+                String::from("live_fn"),
+                RelationKind::Defines,
+                String::from("live_sig"),
+                anchor(0x88, 0x02),
+            )
+            .expect("tombstone slot reclaimed without CapacityExceeded");
+        assert_eq!(cap_bb.status_of(fresh), Some(EpistemicStatus::Observed));
+        assert_eq!(cap_bb.len(), MAX_BLACKBOARD_FACTS);
     }
 }
