@@ -13,20 +13,22 @@ use alloc::vec::Vec;
 
 use crate::context::ServingCustody;
 use crate::epistemic::{
-    DigestAnchor, EpistemicError, FactId, ObligationId, ObligationRecord, ObligationState,
+    DigestAnchor, EpistemicError, FactId, LocusId, ObligationId, ObligationRecord, ObligationState,
     mint_oracle_warrant,
 };
+use crate::lease::CuriosityLease;
 use crate::ledger::{EventId, RequestId};
 
 /// Hard per-wakeup tick cap preventing infinite internal loops in `#![no_std]` kernel code.
 pub const MAX_INTERNAL_TICKS_PER_INGEST: u32 = 1_024;
 
-/// Strict scheduling priority bands (`0` drains completely before `1` or `2`).
+/// Strict scheduling priority bands (`0` drains before `1`, `1` before `2`, and `2` before `3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AgendaPriority {
     SymbolicImmediate = 0,
     OracleVerify = 1,
-    NeuralAbduce = 2,
+    ExtrinsicGoal = 2,
+    EpistemicFrontier = 3,
 }
 
 /// Branch selection policy weighted by [`ServingCustody`] KV-cache economics.
@@ -90,6 +92,14 @@ pub enum KernelEvent {
         request_id: RequestId,
         text: String,
     },
+    EpistemicFrontierCandidate {
+        locus_id: LocusId,
+        priority_score: u32,
+        est_tokens: u64,
+    },
+    EpistemicLocusCleared {
+        locus_id: LocusId,
+    },
 }
 
 /// Declarative side-effect emitted by [`KernelAgenda::ingest`] for outer runtime execution.
@@ -115,6 +125,9 @@ pub enum AgendaEffect {
     SealTurnWithWarrant,
     HaltBudgetExhausted {
         obligation_id: ObligationId,
+    },
+    DispatchEpistemicProbe {
+        locus_id: LocusId,
     },
 }
 
@@ -155,6 +168,14 @@ enum InternalTick {
         _text: String,
     },
     TriggerDeriveFixpoint,
+    RegisterFrontierCandidate {
+        locus_id: LocusId,
+        priority_score: u32,
+        est_tokens: u64,
+    },
+    ClearFrontierCandidate {
+        locus_id: LocusId,
+    },
     // Priority 1: OracleVerify
     DispatchOracleForCandidate {
         obligation_id: ObligationId,
@@ -169,12 +190,20 @@ enum InternalTick {
     },
 }
 
-/// Quiescent 3-band deterministic event-loop agenda inside `hexcore-kernel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrontierCandidate {
+    priority_score: u32,
+    est_tokens: u64,
+}
+
+/// Quiescent 4-band deterministic event-loop agenda inside `hexcore-kernel`.
 #[derive(Clone, Debug)]
 pub struct KernelAgenda {
     policy: BranchPolicy,
     active_branch: Option<EventId>,
     obligations: BTreeMap<ObligationId, ObligationRecord>,
+    frontier: BTreeMap<LocusId, FrontierCandidate>,
+    curiosity_lease: CuriosityLease,
     p0_queue: VecDeque<InternalTick>,
     p1_queue: VecDeque<InternalTick>,
     fuel_limit: u32,
@@ -188,10 +217,23 @@ impl KernelAgenda {
             policy,
             active_branch,
             obligations: BTreeMap::new(),
+            frontier: BTreeMap::new(),
+            curiosity_lease: CuriosityLease::default(),
             p0_queue: VecDeque::new(),
             p1_queue: VecDeque::new(),
             fuel_limit: MAX_INTERNAL_TICKS_PER_INGEST,
         }
+    }
+
+    /// Configures the duty-cycle [`CuriosityLease`] governing `P3: EpistemicFrontier` (`O(1)`).
+    pub fn set_curiosity_lease(&mut self, lease: CuriosityLease) {
+        self.curiosity_lease = lease;
+    }
+
+    /// Returns the remaining [`CuriosityLease`] budget (`O(1)`).
+    #[must_use]
+    pub const fn curiosity_lease(&self) -> CuriosityLease {
+        self.curiosity_lease
     }
 
     /// Overrides the per-ingest quiescence fuel limit (useful for deterministic fuel tests).
@@ -311,6 +353,22 @@ impl KernelAgenda {
                         _text: text,
                     });
                 }
+                KernelEvent::EpistemicFrontierCandidate {
+                    locus_id,
+                    priority_score,
+                    est_tokens,
+                } => {
+                    self.p0_queue
+                        .push_back(InternalTick::RegisterFrontierCandidate {
+                            locus_id,
+                            priority_score,
+                            est_tokens,
+                        });
+                }
+                KernelEvent::EpistemicLocusCleared { locus_id } => {
+                    self.p0_queue
+                        .push_back(InternalTick::ClearFrontierCandidate { locus_id });
+                }
             }
         }
 
@@ -362,6 +420,26 @@ impl KernelAgenda {
                     needs_derive = false;
                     effects.push(AgendaEffect::DeriveBlackboardFixpoint);
                 }
+                InternalTick::RegisterFrontierCandidate {
+                    locus_id,
+                    priority_score,
+                    est_tokens,
+                } => {
+                    if priority_score == 0 {
+                        self.frontier.remove(&locus_id);
+                    } else {
+                        self.frontier.insert(
+                            locus_id,
+                            FrontierCandidate {
+                                priority_score,
+                                est_tokens,
+                            },
+                        );
+                    }
+                }
+                InternalTick::ClearFrontierCandidate { locus_id } => {
+                    self.frontier.remove(&locus_id);
+                }
                 InternalTick::RegisterObligation {
                     id,
                     branch_head,
@@ -377,8 +455,9 @@ impl KernelAgenda {
                         .insert(id, ObligationRecord::new(id, branch_head, initial_budget));
                 }
                 InternalTick::ProcessExternalSteer { .. } => {
-                    // Steering cancels pending oracle checks and reopens non-discharged obligations.
+                    // Steering cancels pending oracle checks, preempts idle curiosity, and reopens obligations.
                     self.p1_queue.clear();
+                    self.frontier.clear();
                     for rec in self.obligations.values_mut() {
                         if rec.state == ObligationState::PendingOracle {
                             rec.state = ObligationState::Open;
@@ -424,42 +503,71 @@ impl KernelAgenda {
             }
         }
 
-        // Priority 2 (NeuralAbduce): only evaluated once P0 + P1 are completely quiescent.
-        if self.obligations.is_empty() {
-            return Ok(effects);
-        }
-
-        let any_pending_oracle = self
-            .obligations
-            .values()
-            .any(|r| r.state == ObligationState::PendingOracle);
-        if any_pending_oracle {
-            return Ok(effects);
-        }
-
-        let all_discharged = self
-            .obligations
-            .values()
-            .all(|r| r.state == ObligationState::Discharged);
-        if all_discharged {
-            effects.push(AgendaEffect::SealTurnWithWarrant);
-            return Ok(effects);
-        }
-
-        if let Some((next_id, next_branch)) = self.select_next_open_obligation() {
-            if self.active_branch != Some(next_branch) {
-                self.active_branch = Some(next_branch);
-                effects.push(AgendaEffect::CheckoutLedgerBranch {
-                    target_head: next_branch,
-                });
+        // Priority 2 (ExtrinsicGoal): strictly dominates Priority 3 (EpistemicFrontier).
+        if !self.obligations.is_empty() {
+            let any_pending_oracle = self
+                .obligations
+                .values()
+                .any(|r| r.state == ObligationState::PendingOracle);
+            if any_pending_oracle {
+                return Ok(effects);
             }
-            effects.push(AgendaEffect::DispatchNeuralStep {
-                obligation_id: next_id,
-                branch_head: next_branch,
-            });
+
+            let all_discharged = self
+                .obligations
+                .values()
+                .all(|r| r.state == ObligationState::Discharged);
+            if all_discharged {
+                effects.push(AgendaEffect::SealTurnWithWarrant);
+                return Ok(effects);
+            }
+
+            if let Some((next_id, next_branch)) = self.select_next_open_obligation() {
+                if self.active_branch != Some(next_branch) {
+                    self.active_branch = Some(next_branch);
+                    effects.push(AgendaEffect::CheckoutLedgerBranch {
+                        target_head: next_branch,
+                    });
+                }
+                effects.push(AgendaEffect::DispatchNeuralStep {
+                    obligation_id: next_id,
+                    branch_head: next_branch,
+                });
+                return Ok(effects);
+            }
+        }
+
+        // Priority 3 (EpistemicFrontier): fires ONLY when P0, P1, and P2 are quiescent
+        // and CuriosityLease grants a bounded probe slot.
+        if let Some((locus_id, est_tokens)) = self.select_next_frontier_locus()
+            && self.curiosity_lease.consume_probe(est_tokens)
+        {
+            self.frontier.remove(&locus_id);
+            effects.push(AgendaEffect::DispatchEpistemicProbe { locus_id });
         }
 
         Ok(effects)
+    }
+
+    /// Selects the highest-priority `P3: EpistemicFrontier` locus affordable under `curiosity_lease` (`O(L)`).
+    fn select_next_frontier_locus(&self) -> Option<(LocusId, u64)> {
+        let mut best: Option<(u32, LocusId, u64)> = None;
+        for (&locus_id, &cand) in &self.frontier {
+            if cand.priority_score == 0 || !self.curiosity_lease.can_probe(cand.est_tokens) {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some((best_score, best_id, _)) => {
+                    cand.priority_score > best_score
+                        || (cand.priority_score == best_score && locus_id < best_id)
+                }
+            };
+            if replace {
+                best = Some((cand.priority_score, locus_id, cand.est_tokens));
+            }
+        }
+        best.map(|(_, id, tokens)| (id, tokens))
     }
 
     /// Selects the highest-priority open obligation using [`BranchPolicy`] (`O(O)`).
@@ -776,5 +884,61 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn extrinsic_p2_strictly_starves_epistemic_p3_until_quiescent() {
+        let mut agenda = KernelAgenda::new(BranchPolicy::LinearDfs, Some(EventId(1)));
+        agenda.set_curiosity_lease(CuriosityLease::new(2, 1_000, 1));
+
+        // Open P2 extrinsic obligation alongside P3 epistemic candidate -> P2 wins.
+        let eff = agenda
+            .ingest_batch([
+                KernelEvent::EpistemicFrontierCandidate {
+                    locus_id: LocusId(7),
+                    priority_score: 500,
+                    est_tokens: 100,
+                },
+                KernelEvent::ObligationOpened {
+                    id: ObligationId(1),
+                    branch_head: EventId(1),
+                    initial_budget: 4,
+                },
+            ])
+            .unwrap();
+        assert_eq!(
+            eff,
+            alloc::vec![AgendaEffect::DispatchNeuralStep {
+                obligation_id: ObligationId(1),
+                branch_head: EventId(1),
+            }]
+        );
+        assert_eq!(agenda.curiosity_lease().remaining_probes, 2);
+
+        // Fresh idle agenda with only P3 candidates picks highest priority_score and meters lease.
+        let mut idle = KernelAgenda::new(BranchPolicy::LinearDfs, Some(EventId(1)));
+        idle.set_curiosity_lease(CuriosityLease::new(1, 500, 1));
+        let eff_idle = idle
+            .ingest_batch([
+                KernelEvent::EpistemicFrontierCandidate {
+                    locus_id: LocusId(1),
+                    priority_score: 100,
+                    est_tokens: 100,
+                },
+                KernelEvent::EpistemicFrontierCandidate {
+                    locus_id: LocusId(2),
+                    priority_score: 400,
+                    est_tokens: 100,
+                },
+            ])
+            .unwrap();
+        assert_eq!(
+            eff_idle,
+            alloc::vec![AgendaEffect::DispatchEpistemicProbe {
+                locus_id: LocusId(2),
+            }]
+        );
+        assert_eq!(idle.curiosity_lease().remaining_probes, 0);
+        assert_eq!(idle.curiosity_lease().remaining_tokens, 400);
     }
 }

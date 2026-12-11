@@ -13,6 +13,35 @@ pub struct FactId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObligationId(pub u64);
 
+/// Monotonic identifier for a sealed epistemic probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProbeId(pub u64);
+
+/// Stable identifier for a causal subsystem / sensor locus in a world model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LocusId(pub u32);
+
+/// Monotonic identifier for a competing hypothesis in a world model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HypothesisId(pub u64);
+
+/// Cryptographic digest identifying an immutable checkpoint of plastic world-model state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorldModelDigest(pub [u8; 32]);
+
+/// Fixed-point `Q0.16` representation of `1.0` (`65_535`).
+pub const Q16_ONE: u16 = u16::MAX;
+/// Minimum probes before classifying a locus as `AleatoricNoise`, `EscalatedAnomaly`, or `Mastered`.
+pub const QUENCH_MIN_PROBES: u16 = 4;
+/// High realized error threshold (`0.50` in `Q0.16`).
+pub const HIGH_ERROR_Q16: u16 = 32_768;
+/// Low realized error threshold (`~0.0625` in `Q0.16`).
+pub const LOW_ERROR_Q16: u16 = 4_096;
+/// Hypothesis consensus disagreement threshold (`~0.0625` in `Q0.16`).
+pub const CONSENSUS_DISAGREEMENT_Q16: u16 = 4_096;
+/// Flat cumulative average compression-gain threshold (`~0.0156` in `Q0.16`).
+pub const FLAT_GAIN_AVG_Q16: u16 = 1_024;
+
 /// Epistemic warrant level attached to every blackboard entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EpistemicStatus {
@@ -56,13 +85,17 @@ pub struct DigestAnchor {
     pub pre_image: [u8; 32],
 }
 
-/// Errors emitted when minting [`OracleWarrantProof`] or updating [`ObligationRecord`] state.
+/// Errors emitted when minting [`OracleWarrantProof`], [`EpistemicGainWarrant`],
+/// or updating [`ObligationRecord`] state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EpistemicError {
     UnconfinedOracle,
     PositiveCheckFailed(i32),
     VacuousFalsifiabilityCheck,
     InvalidTransition,
+    UnverifiedPlasticitySource,
+    AleatoricLocusQuenched,
+    ZeroEpistemicGain,
 }
 
 /// Unforgeable zero-sized proof token required to promote a claim or obligation to
@@ -220,6 +253,306 @@ pub const fn can_deduplicate_read_range(
     covered.contains(requested)
 }
 
+/// Hash-sealed pre-action prediction emitted by a world model before an interventional probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PredictionEnvelope {
+    pub probe_id: ProbeId,
+    pub locus_id: LocusId,
+    pub hypothesis_id: HypothesisId,
+    pub state_action_digest: [u8; 32],
+    pub expected_invariants_digest: [u8; 32],
+    pub prior_uncertainty_q16: u16,
+}
+
+/// Realized post-action comparison between a sealed [`PredictionEnvelope`] and ground observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpistemicOutcome {
+    pub prediction_error_q16: u16,
+    pub posterior_uncertainty_q16: u16,
+    pub observation_digest: [u8; 32],
+    pub falsified: bool,
+}
+
+/// Unforgeable affine proof minted exclusively by [`crate::ledger::SessionLedger::seal_prediction`]
+/// before an epistemic probe is dispatched.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SealedPredictionProof {
+    probe_id: ProbeId,
+    locus_id: LocusId,
+    state_action_digest: [u8; 32],
+    _private: (),
+}
+
+impl SealedPredictionProof {
+    pub(crate) const fn mint(
+        probe_id: ProbeId,
+        locus_id: LocusId,
+        state_action_digest: [u8; 32],
+    ) -> Self {
+        Self {
+            probe_id,
+            locus_id,
+            state_action_digest,
+            _private: (),
+        }
+    }
+
+    /// Returns the probe identifier sealed before dispatch (`O(1)`).
+    #[must_use]
+    pub const fn probe_id(&self) -> ProbeId {
+        self.probe_id
+    }
+
+    /// Returns the causal locus bound to this sealed prediction (`O(1)`).
+    #[must_use]
+    pub const fn locus_id(&self) -> LocusId {
+        self.locus_id
+    }
+
+    /// Returns the `(state, do(action))` pre-action digest (`O(1)`).
+    #[must_use]
+    pub const fn state_action_digest(&self) -> [u8; 32] {
+        self.state_action_digest
+    }
+}
+
+/// Unforgeable affine warrant required by `WorldModelPort::consolidate`.
+///
+/// Constructible exclusively inside [`mint_epistemic_gain_warrant`], ensuring plastic
+/// state never trains on `Conjectured` claims, unsealed post-hoc rationalizations, or
+/// quenched `AleatoricNoise` loci.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EpistemicGainWarrant {
+    probe_id: ProbeId,
+    locus_id: LocusId,
+    compression_gain_q16: u16,
+    falsified: bool,
+    _private: (),
+}
+
+impl EpistemicGainWarrant {
+    /// Returns the probe identifier that earned this plasticity warrant (`O(1)`).
+    #[must_use]
+    pub const fn probe_id(&self) -> ProbeId {
+        self.probe_id
+    }
+
+    /// Returns the locus authorized for bounded plastic update (`O(1)`).
+    #[must_use]
+    pub const fn locus_id(&self) -> LocusId {
+        self.locus_id
+    }
+
+    /// Returns realized prequential compression gain in `Q0.16` (`O(1)`).
+    #[must_use]
+    pub const fn compression_gain_q16(&self) -> u16 {
+        self.compression_gain_q16
+    }
+
+    /// Returns `true` when the observation falsified the sealed prediction (`O(1)`).
+    #[must_use]
+    pub const fn falsified(&self) -> bool {
+        self.falsified
+    }
+}
+
+/// Epistemic regime assigned to a causal locus by prequential compression-progress tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocusClass {
+    Unexplored,
+    Learnable,
+    Mastered,
+    AleatoricNoise,
+    EscalatedAnomaly,
+}
+
+/// Fixed-point `Q0.16` prequential error and repeatability tracker for one causal locus.
+///
+/// Time complexity: `O(1)` per observation and score calculation.
+/// Space complexity: `O(1)` fixed struct footprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocusEpistemicState {
+    pub probes: u16,
+    pub fast_error_q16: u16,
+    pub slow_error_q16: u16,
+    pub cum_compression_gain_q16: u32,
+    pub disagreement_q16: u16,
+    pub last_state_action_digest: Option<[u8; 32]>,
+    pub last_observation_digest: Option<[u8; 32]>,
+    pub repeat_divergent_count: u16,
+    pub repeat_identical_count: u16,
+    pub class: LocusClass,
+}
+
+impl LocusEpistemicState {
+    /// Initializes an unexplored locus with maximum uncertainty (`O(1)`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            probes: 0,
+            fast_error_q16: Q16_ONE,
+            slow_error_q16: Q16_ONE,
+            cum_compression_gain_q16: 0,
+            disagreement_q16: Q16_ONE,
+            last_state_action_digest: None,
+            last_observation_digest: None,
+            repeat_divergent_count: 0,
+            repeat_identical_count: 0,
+            class: LocusClass::Unexplored,
+        }
+    }
+
+    /// Ingests one commit-before-peek [`EpistemicOutcome`] in `O(1)` integer `Q0.16` arithmetic,
+    /// returning realized prequential compression gain `max(0, slow_{t-1} - fast_t)`.
+    ///
+    /// Automatically reopens `Mastered` loci on non-stationary regime shifts and separates
+    /// irreducible `AleatoricNoise` (`H(O | S, do(A)) > 0`) from deterministic
+    /// `EscalatedAnomaly` (`H(O | S, do(A)) == 0`, ontology lock-in).
+    pub fn observe_outcome(
+        &mut self,
+        state_action_digest: [u8; 32],
+        outcome: &EpistemicOutcome,
+        disagreement_q16: u16,
+    ) -> u16 {
+        let err = outcome.prediction_error_q16;
+        if self.class == LocusClass::Mastered && (outcome.falsified || err >= HIGH_ERROR_Q16) {
+            self.probes = 1;
+            self.fast_error_q16 = err;
+            self.slow_error_q16 = err;
+            self.cum_compression_gain_q16 = 0;
+            self.disagreement_q16 = disagreement_q16;
+            self.last_state_action_digest = Some(state_action_digest);
+            self.last_observation_digest = Some(outcome.observation_digest);
+            self.repeat_divergent_count = 0;
+            self.repeat_identical_count = 0;
+            self.class = LocusClass::Learnable;
+            return 0;
+        }
+
+        if let (Some(prev_sa), Some(prev_obs)) =
+            (self.last_state_action_digest, self.last_observation_digest)
+            && prev_sa == state_action_digest
+        {
+            if prev_obs == outcome.observation_digest {
+                self.repeat_identical_count = self.repeat_identical_count.saturating_add(1);
+            } else {
+                self.repeat_divergent_count = self.repeat_divergent_count.saturating_add(1);
+            }
+        }
+        self.last_state_action_digest = Some(state_action_digest);
+        self.last_observation_digest = Some(outcome.observation_digest);
+
+        let gain = if self.probes == 0 {
+            self.fast_error_q16 = err;
+            self.slow_error_q16 = err;
+            0
+        } else {
+            let prev_slow = self.slow_error_q16;
+            let fast = ((u32::from(self.fast_error_q16) + u32::from(err)) >> 1) as u16;
+            let slow = ((7 * u32::from(self.slow_error_q16) + u32::from(err)) >> 3) as u16;
+            self.fast_error_q16 = fast;
+            self.slow_error_q16 = slow;
+            prev_slow.saturating_sub(fast)
+        };
+
+        self.probes = self.probes.saturating_add(1);
+        self.cum_compression_gain_q16 = self
+            .cum_compression_gain_q16
+            .saturating_add(u32::from(gain));
+        self.disagreement_q16 = disagreement_q16;
+
+        let avg_gain = (self.cum_compression_gain_q16 / u32::from(self.probes.max(1))) as u16;
+
+        self.class = if self.repeat_divergent_count >= 2
+            || (self.probes >= QUENCH_MIN_PROBES
+                && self.fast_error_q16 >= HIGH_ERROR_Q16
+                && avg_gain <= FLAT_GAIN_AVG_Q16
+                && self.repeat_identical_count == 0)
+        {
+            LocusClass::AleatoricNoise
+        } else if self.probes >= QUENCH_MIN_PROBES
+            && self.fast_error_q16 >= HIGH_ERROR_Q16
+            && avg_gain <= FLAT_GAIN_AVG_Q16
+            && self.repeat_identical_count > 0
+        {
+            LocusClass::EscalatedAnomaly
+        } else if self.probes >= QUENCH_MIN_PROBES
+            && self.fast_error_q16 <= LOW_ERROR_Q16
+            && self.disagreement_q16 <= CONSENSUS_DISAGREEMENT_Q16
+        {
+            LocusClass::Mastered
+        } else {
+            LocusClass::Learnable
+        };
+
+        gain
+    }
+
+    /// Computes integer Expected Information Gain per token cost for `P3: EpistemicFrontier` (`O(1)`).
+    ///
+    /// Returns `0` for quenched `AleatoricNoise`, `Mastered`, and `EscalatedAnomaly` loci.
+    #[must_use]
+    pub const fn frontier_priority_score(&self, cost_tokens: u32) -> u32 {
+        match self.class {
+            LocusClass::AleatoricNoise | LocusClass::Mastered | LocusClass::EscalatedAnomaly => 0,
+            LocusClass::Unexplored | LocusClass::Learnable => {
+                let denom = if cost_tokens == 0 { 1 } else { cost_tokens };
+                let avg_gain = if self.probes == 0 {
+                    0
+                } else {
+                    self.cum_compression_gain_q16 / (self.probes as u32)
+                };
+                let unexplored_bonus = if matches!(self.class, LocusClass::Unexplored) {
+                    HIGH_ERROR_Q16 as u32
+                } else {
+                    0
+                };
+                let num = ((self.disagreement_q16 as u32) * 2)
+                    .saturating_add(avg_gain)
+                    .saturating_add(unexplored_bonus);
+                let scaled = num / denom;
+                if scaled == 0 { 1 } else { scaled }
+            }
+        }
+    }
+}
+
+impl Default for LocusEpistemicState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Mints an unforgeable [`EpistemicGainWarrant`] strictly when:
+/// 1. A pre-action [`SealedPredictionProof`] is consumed affinely,
+/// 2. `source_status` is grounded (`Observed`, `Derived`, or `Verified` — never `Conjectured`),
+/// 3. The locus is not quenched as [`LocusClass::AleatoricNoise`], and
+/// 4. Either the prediction was falsified or positive compression progress occurred (`O(1)`).
+pub fn mint_epistemic_gain_warrant(
+    sealed: SealedPredictionProof,
+    source_status: EpistemicStatus,
+    outcome: &EpistemicOutcome,
+    compression_gain_q16: u16,
+    locus_class: LocusClass,
+) -> Result<EpistemicGainWarrant, EpistemicError> {
+    if !source_status.is_grounded() {
+        return Err(EpistemicError::UnverifiedPlasticitySource);
+    }
+    if locus_class == LocusClass::AleatoricNoise {
+        return Err(EpistemicError::AleatoricLocusQuenched);
+    }
+    if !outcome.falsified && compression_gain_q16 == 0 {
+        return Err(EpistemicError::ZeroEpistemicGain);
+    }
+    Ok(EpistemicGainWarrant {
+        probe_id: sealed.probe_id,
+        locus_id: sealed.locus_id,
+        compression_gain_q16,
+        falsified: outcome.falsified,
+        _private: (),
+    })
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -297,6 +630,120 @@ mod kani_proofs {
             rec_b == cur_b && cov.start_line <= req.start_line && req.end_line <= cov.end_line;
         assert_eq!(allowed, expected);
     }
+
+    #[kani::proof]
+    fn kani_locus_q16_update_never_overflows_and_bounds_gain() {
+        let mut st = LocusEpistemicState::new();
+        let e1: u16 = kani::any();
+        let e2: u16 = kani::any();
+        let d1: u16 = kani::any();
+        let d2: u16 = kani::any();
+        let sa: u8 = kani::any();
+        let obs1: u8 = kani::any();
+        let obs2: u8 = kani::any();
+        let g1 = st.observe_outcome(
+            [sa; 32],
+            &EpistemicOutcome {
+                prediction_error_q16: e1,
+                posterior_uncertainty_q16: e1,
+                observation_digest: [obs1; 32],
+                falsified: e1 > 0,
+            },
+            d1,
+        );
+        assert_eq!(g1, 0);
+        let prev_slow = st.slow_error_q16;
+        let g2 = st.observe_outcome(
+            [sa; 32],
+            &EpistemicOutcome {
+                prediction_error_q16: e2,
+                posterior_uncertainty_q16: e2,
+                observation_digest: [obs2; 32],
+                falsified: e2 > 0,
+            },
+            d2,
+        );
+        assert!(g2 <= prev_slow);
+        assert_eq!(st.probes, 2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn kani_stationary_nonrepeatable_noise_quenches_within_k_min() {
+        let mut st = LocusEpistemicState::new();
+        let err: u16 = kani::any();
+        kani::assume(err >= HIGH_ERROR_Q16);
+        let sa = [0x11; 32];
+        for step in 0..QUENCH_MIN_PROBES {
+            let obs = [step as u8; 32];
+            st.observe_outcome(
+                sa,
+                &EpistemicOutcome {
+                    prediction_error_q16: err,
+                    posterior_uncertainty_q16: err,
+                    observation_digest: obs,
+                    falsified: true,
+                },
+                HIGH_ERROR_Q16,
+            );
+        }
+        assert_eq!(st.class, LocusClass::AleatoricNoise);
+        assert_eq!(st.frontier_priority_score(100), 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn kani_deterministic_repeatable_anomaly_escalates_not_quenches() {
+        let mut st = LocusEpistemicState::new();
+        let err: u16 = kani::any();
+        kani::assume(err >= HIGH_ERROR_Q16);
+        let sa = [0x22; 32];
+        let obs = [0x33; 32];
+        for _ in 0..QUENCH_MIN_PROBES {
+            st.observe_outcome(
+                sa,
+                &EpistemicOutcome {
+                    prediction_error_q16: err,
+                    posterior_uncertainty_q16: err,
+                    observation_digest: obs,
+                    falsified: true,
+                },
+                HIGH_ERROR_Q16,
+            );
+        }
+        assert_eq!(st.class, LocusClass::EscalatedAnomaly);
+        assert_eq!(st.frontier_priority_score(100), 0);
+    }
+
+    #[kani::proof]
+    fn kani_epistemic_gain_warrant_rejects_conjectured_and_aleatoric() {
+        let status_code: u8 = kani::any();
+        let status = match status_code % 5 {
+            0 => EpistemicStatus::Conjectured,
+            1 => EpistemicStatus::Observed,
+            2 => EpistemicStatus::Derived,
+            3 => EpistemicStatus::Verified,
+            _ => EpistemicStatus::Invalidated,
+        };
+        let is_aleatoric: bool = kani::any();
+        let falsified: bool = kani::any();
+        let gain: u16 = kani::any();
+        let class = if is_aleatoric {
+            LocusClass::AleatoricNoise
+        } else {
+            LocusClass::Learnable
+        };
+        let sealed = SealedPredictionProof::mint(ProbeId(1), LocusId(1), [0xAA; 32]);
+        let outcome = EpistemicOutcome {
+            prediction_error_q16: gain,
+            posterior_uncertainty_q16: 0,
+            observation_digest: [0xBB; 32],
+            falsified,
+        };
+        let res = mint_epistemic_gain_warrant(sealed, status, &outcome, gain, class);
+        let expected_ok = status.is_grounded() && !is_aleatoric && (falsified || gain > 0);
+        assert_eq!(res.is_ok(), expected_ok);
+    }
 }
 
 #[cfg(test)]
@@ -358,5 +805,74 @@ mod tests {
         assert!(can_deduplicate_read_range([0xAA; 32], [0xAA; 32], r1, sub));
         assert!(!can_deduplicate_read_range([0xAA; 32], [0xAB; 32], r1, sub));
         assert!(!can_deduplicate_read_range([0xAA; 32], [0xAA; 32], r1, r2));
+    }
+
+    #[test]
+    fn locus_separates_aleatoric_noise_from_deterministic_anomaly_and_reopens_on_shift() {
+        // 1. Aleatoric Noisy-TV: identical (s, do(a)) yields divergent observations -> AleatoricNoise.
+        let mut noisy = LocusEpistemicState::new();
+        for step in 0..QUENCH_MIN_PROBES {
+            noisy.observe_outcome(
+                [0x10; 32],
+                &EpistemicOutcome {
+                    prediction_error_q16: 50_000,
+                    posterior_uncertainty_q16: 50_000,
+                    observation_digest: [step as u8; 32],
+                    falsified: true,
+                },
+                40_000,
+            );
+        }
+        assert_eq!(noisy.class, LocusClass::AleatoricNoise);
+        assert_eq!(noisy.frontier_priority_score(64), 0);
+
+        // 2. Deterministic Ontology Lock-In: identical (s, do(a)) yields identical observations
+        //    yet model keeps failing -> EscalatedAnomaly (not AleatoricNoise).
+        let mut anomaly = LocusEpistemicState::new();
+        for _ in 0..QUENCH_MIN_PROBES {
+            anomaly.observe_outcome(
+                [0x20; 32],
+                &EpistemicOutcome {
+                    prediction_error_q16: 50_000,
+                    posterior_uncertainty_q16: 50_000,
+                    observation_digest: [0x99; 32],
+                    falsified: true,
+                },
+                40_000,
+            );
+        }
+        assert_eq!(anomaly.class, LocusClass::EscalatedAnomaly);
+        assert_eq!(anomaly.frontier_priority_score(64), 0);
+
+        // 3. Learnable locus reaches Mastered, then reopens cleanly on a regime shift.
+        let mut learnable = LocusEpistemicState::new();
+        for err in [48_000u16, 12_000, 1_000, 0, 0] {
+            learnable.observe_outcome(
+                [0x30; 32],
+                &EpistemicOutcome {
+                    prediction_error_q16: err,
+                    posterior_uncertainty_q16: err,
+                    observation_digest: [0x44; 32],
+                    falsified: err > 0,
+                },
+                if err == 0 { 0 } else { 20_000 },
+            );
+        }
+        assert_eq!(learnable.class, LocusClass::Mastered);
+        assert_eq!(learnable.frontier_priority_score(64), 0);
+
+        // Regime shift falsifies the mastered rule -> immediately reopens.
+        learnable.observe_outcome(
+            [0x30; 32],
+            &EpistemicOutcome {
+                prediction_error_q16: Q16_ONE,
+                posterior_uncertainty_q16: Q16_ONE,
+                observation_digest: [0x55; 32],
+                falsified: true,
+            },
+            40_000,
+        );
+        assert_eq!(learnable.class, LocusClass::Learnable);
+        assert!(learnable.frontier_priority_score(64) > 0);
     }
 }

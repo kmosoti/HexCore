@@ -19,6 +19,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+pub mod world_model;
+pub use world_model::{
+    CausalRuleHypothesis, HypothesisWorldModel, LocusProbeSpec, MAX_CHECKPOINTS,
+    MAX_HYPOTHESES_PER_LOCUS, WorldModelError,
+};
+
 use hexcore_kernel::context::DerivedTurnEntry;
 use hexcore_kernel::epistemic::{
     DigestAnchor, EpistemicStatus, FactId, ObservedLineRange, OracleWarrantProof,

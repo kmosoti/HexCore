@@ -5,8 +5,11 @@
 //! - `cargo xtask eval soak [...]`: 50-task `FARM_TASKS` + JSONL manifest A/B soak runner
 //!   backed by `hexcore_runtime::SessionDriver`.
 //! - `cargo xtask eval verify-cohort`: offline `hexcore-verification` (`floor(log2(b))`) sweep.
+//! - `cargo xtask eval forage [--llm-fake | --endpoint <url> --model <id>]`: 4-arm mystery-env
+//!   epistemic foraging ablation.
 
 pub mod catalog;
+pub mod forage;
 pub mod soak;
 pub mod suite;
 pub mod verify_cohort;
@@ -26,8 +29,9 @@ pub fn run_eval_cmd(root: &Path, args: &mut impl Iterator<Item = String>) -> Res
             }
             verify_cohort::run_verify_cohort(root)
         }
+        Some("forage") => forage::run_forage_cmd(args),
         other => Err(format!(
-            "unknown eval subcommand {other:?}; expected `suite`, `soak`, or `verify-cohort`"
+            "unknown eval subcommand {other:?}; expected `suite`, `soak`, `verify-cohort`, or `forage`"
         )),
     }
 }
