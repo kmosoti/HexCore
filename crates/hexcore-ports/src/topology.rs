@@ -147,6 +147,25 @@ pub enum TopologyError {
         head_seq: u64,
     },
     BudgetExhausted,
+    EmptyWorkflowDag,
+    DuplicateDagNode {
+        node_id: u16,
+    },
+    UnknownDagEndpoint {
+        from: u16,
+        to: u16,
+    },
+    CyclicWorkflowDag {
+        cycle_nodes: Vec<u16>,
+    },
+    MaxWidthExceeded {
+        requested: usize,
+        max_allowed: usize,
+    },
+    ProtectedPathViolation {
+        node_id: u16,
+        path: String,
+    },
     BackendFailure(String),
 }
 
@@ -280,6 +299,110 @@ pub trait OrchestrationTopologyPort {
         artifact: MilestoneHandoffArtifact,
         _completion: CompletionProof,
     ) -> Result<(), Self::Err>;
+}
+
+/// Hard architectural fan-out ceiling across concurrent workflow DAG nodes.
+pub const MAX_WORKFLOW_DAG_WIDTH: usize = 4;
+
+/// Canonical multi-agent workflow composite archetype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkflowKind {
+    Generalist,
+    Planning,
+    Research,
+    Engineering,
+    BoundedRsi,
+}
+
+impl WorkflowKind {
+    /// Stable lowercase identifier for telemetry and CLI flags (`O(1)`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generalist => "generalist",
+            Self::Planning => "planning",
+            Self::Research => "research",
+            Self::Engineering => "engineering",
+            Self::BoundedRsi => "bounded_rsi",
+        }
+    }
+
+    /// Parses a workflow composite name (`O(|raw|)`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "generalist" => Some(Self::Generalist),
+            "planning" => Some(Self::Planning),
+            "research" => Some(Self::Research),
+            "engineering" => Some(Self::Engineering),
+            "bounded_rsi" | "rsi" => Some(Self::BoundedRsi),
+            _ => None,
+        }
+    }
+}
+
+/// Compact topological node identifier within a [`WorkflowDagSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DagNodeId(pub u16);
+
+/// Proof-carrying dependency contract along a directed edge `from -> to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DagEdgeKind {
+    /// Pure sequencing barrier with summary handoff.
+    ControlOnly,
+    /// Propagates only grounded (`Observed` / `Verified`) blackboard facts; drops `Conjectured`.
+    WarrantedFacts,
+    /// Transfers isolated partition/worktree outputs to a downstream integration verifier.
+    IsolationHandoff,
+    /// Supplies immutable baseline benchmark and architecture metrics to a Pareto judge.
+    BaselineReceipt,
+}
+
+/// Directed dependency edge inside an acyclic [`WorkflowDagSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DagEdge {
+    pub from: DagNodeId,
+    pub to: DagNodeId,
+    pub kind: DagEdgeKind,
+}
+
+/// Declarative specification of a single node in a [`WorkflowDagSpec`].
+///
+/// Iterative refinement is strictly intra-node via `halving_budget` (`floor(log2(b))`),
+/// keeping the outer inter-agent graph strictly acyclic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DagNodeSpec {
+    pub id: DagNodeId,
+    pub role: String,
+    pub system_directive: String,
+    pub isolation: IsolationMode,
+    pub neurosymbolic_arm_bits: u8,
+    pub halving_budget: u64,
+    pub allow_write: bool,
+    pub protected_deny_prefixes: Vec<String>,
+    pub requires_completion_proof: bool,
+    pub parks_for_human_confirm: bool,
+}
+
+/// Acyclic multi-agent workflow composite specification lowered onto `PersistentSession` workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowDagSpec {
+    pub kind: WorkflowKind,
+    pub tier: TopologyTier,
+    pub max_parallel_width: usize,
+    pub nodes: Vec<DagNodeSpec>,
+    pub edges: Vec<DagEdge>,
+}
+
+/// Complexity-aware evaluation vector compared by the ring-fenced `BoundedRsi` Pareto gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RsiParetoSample {
+    pub arch_passed: bool,
+    pub tests_passed: bool,
+    pub primary_score_q16: u16,
+    pub fama_retention_q16: u16,
+    pub net_loc_delta: i32,
+    pub max_complexity_tier: u8,
 }
 
 /// Append-only public Swarm board with zero-token sleep cursor checks.

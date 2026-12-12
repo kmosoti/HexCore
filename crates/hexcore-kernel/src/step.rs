@@ -78,6 +78,8 @@ pub enum CoreInput {
         approved: bool,
         note: Option<String>,
         epoch: u64,
+        approved_digest: Option<[u8; 32]>,
+        now_ms: u64,
     },
     LeaseReady {
         epoch: u64,
@@ -212,6 +214,14 @@ pub enum StepError {
         expected: ToolCallId,
         actual: ToolCallId,
     },
+    ConfirmDigestMismatch {
+        turn_id: TurnId,
+    },
+    ParkedCheckpointExpired {
+        turn_id: TurnId,
+        expires_at_ms: u64,
+        now_ms: u64,
+    },
     Lease(LeaseError),
     Ledger(LedgerError),
 }
@@ -291,6 +301,7 @@ pub struct CoreState {
     pub dedup: DedupIndex,
     pub lease: LeaseState,
     pub parked_checkpoint: Option<ParkedTurnCheckpoint>,
+    pub next_park_expires_at_ms: Option<u64>,
     pub zone1_prefix_hash: Option<u64>,
     pub last_zone2_tail_seq: Option<u64>,
     lease_guard: Option<LeaseGuard<fn(LeaseClaim)>>,
@@ -324,6 +335,7 @@ impl CoreState {
             dedup: DedupIndex::new(dedup_capacity),
             lease: LeaseState::new(work_item_id),
             parked_checkpoint: None,
+            next_park_expires_at_ms: None,
             zone1_prefix_hash: None,
             last_zone2_tail_seq: None,
             lease_guard: None,
@@ -469,8 +481,18 @@ pub fn step(state: &mut CoreState, input: CoreInput) -> Result<StepOutcome, Step
                 approved,
                 note,
                 epoch,
+                approved_digest,
+                now_ms,
             },
-        ) => handle_phase1_resume(state, turn_id, approved, note, epoch),
+        ) => handle_phase1_resume(
+            state,
+            turn_id,
+            approved,
+            note,
+            epoch,
+            approved_digest,
+            now_ms,
+        ),
         (StepPhase::Phase2AuditTokenPressure, CoreInput::LeaseReady { epoch, budget }) => {
             handle_phase2_lease_and_budget(state, epoch, budget)
         }
@@ -615,6 +637,8 @@ fn handle_phase1_resume(
     approved: bool,
     note: Option<String>,
     epoch: u64,
+    approved_digest: Option<[u8; 32]>,
+    now_ms: u64,
 ) -> Result<StepOutcome, StepError> {
     if state.turn_status != TurnStatus::Parked {
         return Err(StepError::TurnNotAcceptingSubmission(state.turn_status));
@@ -627,6 +651,22 @@ fn handle_phase1_resume(
             expected: cp.checkpoint_epoch,
             actual: epoch,
         }));
+    }
+    if approved {
+        if let Some(expires_at_ms) = cp.expires_at_ms
+            && now_ms > expires_at_ms
+        {
+            return Err(StepError::ParkedCheckpointExpired {
+                turn_id,
+                expires_at_ms,
+                now_ms,
+            });
+        }
+        if let ParkReason::HumanConfirm { prompt_digest, .. } = &cp.reason
+            && approved_digest != Some(*prompt_digest)
+        {
+            return Err(StepError::ConfirmDigestMismatch { turn_id });
+        }
     }
 
     state.pending_submission = Some(PendingSubmission::ResumeParked {
@@ -1264,6 +1304,7 @@ fn handle_phase7_claim_persisted(
             }),
             queued_sibling_tools,
             checkpoint_epoch,
+            expires_at_ms: state.next_park_expires_at_ms.take(),
         });
         state.phase = StepPhase::Phase1DeduplicateFence;
         return Ok(StepOutcome {
@@ -1580,6 +1621,88 @@ pub fn replay_from_log(
     Ok(bootstrap)
 }
 
+/// Rehydrates a live [`CoreState`] directly from persisted [`SessionEventRecord`] frames and an
+/// optional [`ParkedTurnCheckpoint`] without requiring the transient `CoreInput` stream (`O(N_wal)`).
+///
+/// Validates all ledger invariants and refuses recovery with [`StepError::AmbiguousToolClaim`]
+/// if any mutating `ToolCallClaimed` lacks a matching settlement or steer cancellation.
+pub fn recover_from_persisted(
+    work_item_id: WorkItemId,
+    records: &[SessionEventRecord],
+    parked_checkpoint: Option<ParkedTurnCheckpoint>,
+    dedup_capacity: usize,
+) -> Result<CoreState, ReplayError> {
+    let mut state = CoreState::new(work_item_id, dedup_capacity);
+    if records.is_empty() && parked_checkpoint.is_none() {
+        return Ok(state);
+    }
+
+    let mut temp_lease = LeaseState::new(work_item_id);
+    let guard = temp_lease
+        .claim_lease(WorkerId(0), 0)
+        .map_err(StepError::from)?;
+    let mut ledger = SessionLedger::new(work_item_id);
+    let mut max_epoch = 0u64;
+    let mut max_step_id = 0u64;
+    let mut max_turn_seq = 0u32;
+
+    for rec in records {
+        ledger.append_with_proof(rec.clone(), guard.proof())?;
+        if let Some(sid) = rec.step_id {
+            max_step_id = max_step_id.max(sid.0);
+        }
+        if let Some(cid) = rec.composite_id {
+            max_turn_seq = max_turn_seq.max(cid.turn_seq);
+        }
+        match &rec.kind {
+            SessionEvent::LeaseFenced { epoch, .. } | SessionEvent::TurnResumed { epoch, .. } => {
+                max_epoch = max_epoch.max(*epoch);
+            }
+            SessionEvent::SubmissionAccepted {
+                request_id,
+                turn_id,
+            } => {
+                state.dedup.record(
+                    *request_id,
+                    DedupReceipt {
+                        accepted_seq: rec.seq,
+                        turn_id: Some(*turn_id),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    guard.commit(&mut temp_lease).map_err(StepError::from)?;
+
+    if let Some(ambiguous) = ledger.unsettled_tool_claims().first().copied() {
+        return Err(ReplayError::Step(StepError::AmbiguousToolClaim(ambiguous)));
+    }
+
+    state.ledger = ledger;
+    state.next_step_id = max_step_id.saturating_add(1).max(1);
+    state.current_turn_seq = max_turn_seq;
+
+    if let Some(cp) = parked_checkpoint {
+        max_epoch = max_epoch.max(cp.checkpoint_epoch);
+        state.lease.epoch = max_epoch;
+        state.lease.mark_parked();
+        state.turn_status = TurnStatus::Parked;
+        state.current_step_seq = cp.step_seq;
+        state.parked_checkpoint = Some(cp);
+    } else {
+        state.lease.epoch = max_epoch;
+        state.lease.release();
+        state.turn_status = if state.ledger.is_empty() {
+            TurnStatus::Idle
+        } else {
+            TurnStatus::Sealed
+        };
+    }
+
+    Ok(state)
+}
+
 fn canonical_args_digest(tool_name: &str, args_json: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (lane, out_chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
@@ -1851,6 +1974,8 @@ mod tests {
                     approved: true,
                     note: None,
                     epoch: 0,
+                    approved_digest: Some([9u8; 32]),
+                    now_ms: 0,
                 }
             )
             .is_err()
@@ -1863,6 +1988,8 @@ mod tests {
                 approved: true,
                 note: Some(String::from("approved")),
                 epoch: 1,
+                approved_digest: Some([9u8; 32]),
+                now_ms: 0,
             },
         )
         .unwrap();
@@ -2302,6 +2429,8 @@ mod tests {
                 approved: false,
                 note: None,
                 epoch: 1,
+                approved_digest: None,
+                now_ms: 0,
             },
             CoreInput::LeaseReady {
                 epoch: 1,
@@ -2311,5 +2440,99 @@ mod tests {
             step(&mut s_park, inp).unwrap();
         }
         assert_zero_orphans(&s_park, &[ToolCallId(1), ToolCallId(2)]);
+    }
+
+    #[test]
+    fn resume_parked_enforces_confirm_digest_and_expiry_on_approval() {
+        let mut state = CoreState::new(WorkItemId(901), 8);
+        state.next_park_expires_at_ms = Some(5_000);
+        for input in [
+            CoreInput::Submit {
+                request_id: RequestId(1),
+                turn_id: TurnId(1),
+                text: String::from("guarded deploy"),
+            },
+            CoreInput::LeaseReady {
+                epoch: 0,
+                budget: ok_budget(),
+            },
+            CoreInput::ContextProjected {
+                zone1_prefix_hash: 77,
+                zone2_tail_seq: 1,
+            },
+            CoreInput::PreModelCleared,
+            CoreInput::ModelStreamFinished {
+                attempt_id: AttemptId(1),
+                proposed_tools: vec![(
+                    ToolCallId(1),
+                    String::from("deploy"),
+                    String::from("{\"env\":\"prod\"}"),
+                )],
+            },
+            CoreInput::InterventionResolved {
+                tool_call_id: ToolCallId(1),
+                verdict: InterventionVerdict::Confirm {
+                    prompt_digest: [0xAB; 32],
+                },
+            },
+            CoreInput::PreExecClaimPersisted {
+                tool_call_id: ToolCallId(1),
+            },
+        ] {
+            step(&mut state, input).unwrap();
+        }
+        assert_eq!(state.turn_status, TurnStatus::Parked);
+
+        // Wrong digest rejected on approval.
+        assert_eq!(
+            step(
+                &mut state,
+                CoreInput::ResumeParked {
+                    turn_id: TurnId(1),
+                    approved: true,
+                    note: None,
+                    epoch: 1,
+                    approved_digest: Some([0xCD; 32]),
+                    now_ms: 1_000,
+                }
+            )
+            .unwrap_err(),
+            StepError::ConfirmDigestMismatch { turn_id: TurnId(1) }
+        );
+
+        // Expired checkpoint rejected on approval.
+        assert_eq!(
+            step(
+                &mut state,
+                CoreInput::ResumeParked {
+                    turn_id: TurnId(1),
+                    approved: true,
+                    note: None,
+                    epoch: 1,
+                    approved_digest: Some([0xAB; 32]),
+                    now_ms: 5_001,
+                }
+            )
+            .unwrap_err(),
+            StepError::ParkedCheckpointExpired {
+                turn_id: TurnId(1),
+                expires_at_ms: 5_000,
+                now_ms: 5_001,
+            }
+        );
+
+        // Operator denial after expiry is still permitted so parked turns never wedge.
+        step(
+            &mut state,
+            CoreInput::ResumeParked {
+                turn_id: TurnId(1),
+                approved: false,
+                note: Some(String::from("timed out")),
+                epoch: 1,
+                approved_digest: None,
+                now_ms: 9_999,
+            },
+        )
+        .unwrap();
     }
 }

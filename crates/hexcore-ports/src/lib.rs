@@ -13,6 +13,7 @@ pub mod blackboard;
 pub mod compaction;
 pub mod containment;
 pub mod intervention;
+pub mod ledger_store;
 pub mod model;
 pub mod seam;
 pub mod surface;

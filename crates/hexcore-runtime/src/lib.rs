@@ -6,6 +6,7 @@
 //! the 9-phase Sans-I/O kernel lifecycle.
 
 pub mod catalog;
+pub mod composite;
 pub mod config;
 pub mod credentials;
 pub mod hierarchy;
@@ -16,6 +17,7 @@ pub mod surface_driver;
 pub mod transducer;
 pub mod workspace_tools;
 
+pub use composite::{CompositeOutcome, CompositeRunner, CompositeStatus};
 pub use config::{UserConfig, default_config_path, load_config, save_config};
 pub use credentials::{
     ZeroizingString, clear_provider_key, default_store_path, load_provider_secret, load_store,

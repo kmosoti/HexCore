@@ -13,6 +13,12 @@
 //! post-sample constraint validation.
 //! Space complexity: `O(B_open)` capped at `max_width <= 3`.
 
+pub mod dag;
+pub use dag::{
+    CONSTITUTIONAL_DENY_PREFIXES, DagEffect, DagInput, DagNodeArtifact, DagNodeState, DagScheduler,
+    arm_bits, canonical_workflow_dag, evaluate_rsi_pareto,
+};
+
 use std::collections::BTreeMap;
 
 use hexcore_kernel::agenda::{AgendaEffect, AgendaError, BranchPolicy, KernelAgenda, KernelEvent};

@@ -20,12 +20,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 pub mod fast_weight;
+pub mod ledger_wal;
 pub mod store;
 pub mod wake_sleep;
 pub mod world_model;
 pub use fast_weight::{
     FastWeightWorldModel, LATENT_DIM, MAX_FAST_WEIGHT_CHECKPOINTS, MAX_PROTOTYPES, digest_to_latent,
 };
+pub use ledger_wal::WalLedgerStore;
 pub use store::{
     BiTemporalTriple, EpisodicRecord, MAX_EPISODIC_RECORDS, MAX_TRIPLES, ManageConsolidationReport,
     MemoryStoreError, PersistentMemoryStore, RecallHit, VECTOR_DIM, cosine_q16,
@@ -314,6 +316,23 @@ impl EpistemicBlackboard {
     #[must_use]
     pub fn get(&self, id: FactId) -> Option<&FactRecord> {
         self.facts.get(&id)
+    }
+
+    /// Extracts strictly grounded (`Observed` / `Verified`) triples, excluding
+    /// `Conjectured` and `Invalidated` entries (`O(F)`).
+    #[must_use]
+    pub fn grounded_triples(&self) -> Vec<(String, String, String)> {
+        self.facts
+            .values()
+            .filter(|f| f.status.is_grounded())
+            .map(|f| {
+                (
+                    f.subject.clone(),
+                    String::from(f.predicate.as_str()),
+                    f.object.clone(),
+                )
+            })
+            .collect()
     }
 
     fn intern(&mut self, value: &str) -> u32 {
