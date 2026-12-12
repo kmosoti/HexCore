@@ -65,9 +65,25 @@ pub trait ModelConsumerSeam: ServiceBase {
     fn namespace(&self) -> &'static str;
 }
 
+/// Disjoint UI extension seam allowing workspace, stage-tab, timeline, or inspector
+/// facets to mount into [`SeamDirectory`] without coupling `hexcore-runtime` to UI crates.
+pub trait UiViewSeam: ServiceBase {
+    /// Target UI mount region (`"nav"`, `"stage_tab"`, `"timeline"`, or `"inspector"`).
+    fn mount_region(&self) -> &'static str;
+
+    /// Human-readable title displayed on tabs, rails, or inspector headers.
+    fn display_title(&self) -> &'static str;
+}
+
 /// Upcasts a specialized model-facing seam into a base service handle.
 #[must_use]
 pub fn as_service_base(seam: &dyn ModelConsumerSeam) -> &dyn ServiceBase {
+    seam
+}
+
+/// Upcasts a specialized UI view seam into a base service handle.
+#[must_use]
+pub fn ui_seam_as_service_base(seam: &dyn UiViewSeam) -> &dyn ServiceBase {
     seam
 }
 
@@ -211,6 +227,15 @@ impl SeamDirectory {
         any_arc.downcast::<S>().ok()
     }
 
+    /// Lists all mounted logical `service_id` keys in deterministic `BTreeMap` order (`O(S)`).
+    #[must_use]
+    pub fn service_ids(&self) -> Vec<&'static str> {
+        self.inner
+            .read()
+            .map(|g| g.by_id.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Returns the number of currently mounted services.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -277,6 +302,24 @@ mod tests {
         }
     }
 
+    struct SampleUiPanel;
+
+    impl ServiceBase for SampleUiPanel {
+        fn service_id(&self) -> &'static str {
+            "ui.inspector.metrics"
+        }
+    }
+
+    impl UiViewSeam for SampleUiPanel {
+        fn mount_region(&self) -> &'static str {
+            "inspector"
+        }
+
+        fn display_title(&self) -> &'static str {
+            "Metrics"
+        }
+    }
+
     #[test]
     fn infallible_and_fallible_seams_unify_via_never() {
         let mut echo = InfallibleEcho;
@@ -292,6 +335,12 @@ mod tests {
     fn supertrait_upcast_and_directory_lookup_work() {
         let dir = SeamDirectory::new();
         let handle = dir.mount(SampleTool { id: "tool.sample" }).unwrap();
+        let ui_handle = dir.mount(SampleUiPanel).unwrap();
+
+        assert_eq!(
+            dir.service_ids(),
+            vec!["tool.sample", "ui.inspector.metrics"]
+        );
 
         let base = dir.get_by_id("tool.sample").unwrap();
         assert_eq!(base.schema_digest(), Some("sample:v1"));
@@ -301,6 +350,14 @@ mod tests {
         assert_eq!(up_base.service_id(), "tool.sample");
         assert!(as_any(up_base).downcast_ref::<SampleTool>().is_some());
 
+        let ui_typed = dir.get_typed::<SampleUiPanel>().unwrap();
+        assert_eq!(ui_typed.mount_region(), "inspector");
+        assert_eq!(
+            ui_seam_as_service_base(&*ui_typed).service_id(),
+            "ui.inspector.metrics"
+        );
+
+        drop(ui_handle);
         drop(handle);
         assert!(dir.is_empty());
     }

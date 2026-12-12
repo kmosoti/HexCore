@@ -243,7 +243,7 @@ pub fn transduce_query_plan(
         Vec::new(),
         0,
         tail.into_bytes(),
-        256,
+        0,
         attempt_id,
     );
     prompt.dialect = dialect;
@@ -280,7 +280,11 @@ pub fn synthesize_grounded_report(
         Vec::new(),
         0,
         tail.into_bytes(),
-        max_output_tokens.max(512),
+        if max_output_tokens == 0 {
+            0
+        } else {
+            max_output_tokens.max(512)
+        },
         attempt_id,
     );
     prompt.dialect = dialect;

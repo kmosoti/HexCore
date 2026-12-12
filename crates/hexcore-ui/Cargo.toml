@@ -1,0 +1,14 @@
+[package]
+name = "hexcore-ui"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+description = "Disjoint Sans-I/O UI state machine, WCAG-audited v0.2 design tokens, Fenwick virtual viewport, and 14-component projection core."
+
+[lints]
+workspace = true
+
+[dependencies]
+hexcore-kernel.workspace = true
+hexcore-ports.workspace = true

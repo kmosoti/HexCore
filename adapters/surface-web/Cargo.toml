@@ -1,0 +1,14 @@
+[package]
+name = "hexcore-surface-web"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+description = "Zero-framework Desktop (1280x880) and Android Mobile PWA (390x844) surface adapter rendering HexCore UI Reference v0.2."
+
+[lints]
+workspace = true
+
+[dependencies]
+hexcore-ports.workspace = true
+hexcore-ui.workspace = true

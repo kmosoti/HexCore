@@ -102,11 +102,18 @@ impl Json {
         }
     }
 
-    /// Lenient unsigned integer extraction for model tool arguments (accepts `"42"` or `42`).
+    /// Lenient unsigned integer extraction for model tool arguments (accepts `42`, `"42"`, `"L42"`, or `"42.0"`).
     #[must_use]
     pub fn as_u64_lenient(&self) -> Option<u64> {
         self.as_u64().or_else(|| match self {
-            Self::Str(s) => s.trim().parse::<u64>().ok(),
+            Self::Float(f) if *f >= 0.0 && *f < (u64::MAX as f64) && ((*f as u64) as f64) == *f => {
+                Some(*f as u64)
+            }
+            Self::Str(s) => {
+                let cleaned = s.trim().trim_start_matches(['L', 'l', '#']);
+                let int_part = cleaned.strip_suffix(".0").unwrap_or(cleaned);
+                int_part.parse::<u64>().ok()
+            }
             _ => None,
         })
     }

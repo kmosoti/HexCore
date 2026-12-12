@@ -4,6 +4,7 @@ mod bootstrap;
 mod cli;
 mod config;
 mod credentials;
+mod surfaces;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -33,8 +34,8 @@ use telemetry_fabrico11y::{FabricSpindlePipeline, resolve_spindle_socket};
 
 use crate::bootstrap::CliSandboxBootstrap;
 use crate::cli::{
-    AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, ModelsOptions, RunOptions,
-    TuiOptions,
+    AuthCommand, CliAction, CliMode, ConfigCommand, ContextCommand, DaemonOptions, ModelsOptions,
+    RunOptions, TuiOptions,
 };
 
 const DEFAULT_SYSTEM_PROMPT: &str =
@@ -113,6 +114,44 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        CliAction::Execute(CliMode::AttachTui { socket }) => {
+            let saved = config::default_config_path()
+                .and_then(|p| config::load_config(&p))
+                .unwrap_or_default();
+            let model_lbl = saved.model.unwrap_or_else(|| String::from("resident"));
+            match surfaces::dispatch_attach_tui(socket.as_deref(), &model_lbl) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("hexcore attach error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliAction::Execute(CliMode::Daemon(opts)) => match dispatch_daemon(*opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hexcore daemon error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Execute(CliMode::Pair { socket, url_hint }) => {
+            match surfaces::dispatch_pair(socket.as_deref(), url_hint.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("hexcore pair error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliAction::Execute(CliMode::Desktop { install_xdg, url }) => {
+            match surfaces::dispatch_desktop(install_xdg, &url, None, false) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("hexcore desktop error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliAction::Execute(mode) => dispatch_unimplemented_surface(mode),
     }
 }
@@ -636,14 +675,33 @@ fn drive_and_render(
 }
 
 fn dispatch_tui(opts: TuiOptions) -> Result<(), String> {
+    dispatch_interactive_surface(opts, None)
+}
+
+fn dispatch_daemon(dopts: DaemonOptions) -> Result<(), String> {
+    let bind = dopts.bind_addr;
+    let sock = dopts.socket_path;
+    let req_auth = dopts.require_loopback_auth;
+    dispatch_interactive_surface(dopts.tui, Some((bind.as_str(), sock.as_deref(), req_auth)))
+}
+
+fn dispatch_interactive_surface(
+    opts: TuiOptions,
+    daemon_bind: Option<(&str, Option<&str>, bool)>,
+) -> Result<(), String> {
     let saved = config::default_config_path()
         .and_then(|p| config::load_config(&p))
         .unwrap_or_default();
 
+    let spindle_app = if daemon_bind.is_some() {
+        "hexcore-daemon"
+    } else {
+        "hexcore-tui"
+    };
     let telemetry: Arc<dyn TelemetryPort> = if opts.no_fabric {
         Arc::new(NoopTelemetryPort)
     } else if let Some(sock) = resolve_spindle_socket(opts.fabric_socket.as_deref()) {
-        match FabricSpindlePipeline::connect(&sock, "hexcore-tui") {
+        match FabricSpindlePipeline::connect(&sock, spindle_app) {
             Ok(pipeline) => Arc::new(pipeline),
             Err(err) => {
                 if opts.fabric_socket.is_some() {
@@ -692,11 +750,11 @@ fn dispatch_tui(opts: TuiOptions) -> Result<(), String> {
         let mut fake = FakeLlmAdapter::new(32);
         for idx in 1..=32u32 {
             fake.push_script(FakeTurnScript::text(format!(
-                "[hexcore tui llm-fake] response #{idx}"
+                "[hexcore interactive llm-fake] response #{idx}"
             )));
         }
         let mut session_cfg = SessionConfig::new(
-            "cli-tui",
+            spindle_app,
             system,
             "",
             "fake",
@@ -710,21 +768,36 @@ fn dispatch_tui(opts: TuiOptions) -> Result<(), String> {
         session_cfg.limit_nusd = limit_nusd;
         session_cfg.hierarchy = hierarchy;
 
-        let tui_cfg = TuiConfig {
-            work_item_id: work_item_id.0,
-            provider_label: String::from("fake"),
-            model_label: String::from("llm-fake"),
-            posture_label,
-            show_reasoning,
+        let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
+            surfaces::run_resident_daemon(
+                bind_addr,
+                sock_path,
+                req_auth,
+                "llm-fake",
+                "fake",
+                &posture_label,
+                &session_cfg,
+                &spent_nusd,
+                &*telemetry,
+                &mut fake,
+            )
+        } else {
+            let tui_cfg = TuiConfig {
+                work_item_id: work_item_id.0,
+                provider_label: String::from("fake"),
+                model_label: String::from("llm-fake"),
+                posture_label,
+                show_reasoning,
+            };
+            run_tui_with_worker(
+                &channel,
+                tui_cfg,
+                &session_cfg,
+                &spent_nusd,
+                &*telemetry,
+                &mut fake,
+            )
         };
-        let res = run_tui_with_worker(
-            &channel,
-            tui_cfg,
-            &session_cfg,
-            &spent_nusd,
-            &*telemetry,
-            &mut fake,
-        );
         let _ = telemetry.flush();
         return res;
     }
@@ -764,7 +837,7 @@ fn dispatch_tui(opts: TuiOptions) -> Result<(), String> {
     let mut adapter =
         OpenAiCompatAdapter::new(cfg).map_err(|err| format!("adapter init failed: {err:?}"))?;
     let mut session_cfg = SessionConfig::new(
-        "cli-tui",
+        spindle_app,
         system,
         "",
         &provider_url,
@@ -779,21 +852,36 @@ fn dispatch_tui(opts: TuiOptions) -> Result<(), String> {
     session_cfg.limit_nusd = limit_nusd;
     session_cfg.hierarchy = hierarchy;
 
-    let tui_cfg = TuiConfig {
-        work_item_id: work_item_id.0,
-        provider_label: preset.as_str().to_owned(),
-        model_label: requested_model,
-        posture_label,
-        show_reasoning,
+    let res = if let Some((bind_addr, sock_path, req_auth)) = daemon_bind {
+        surfaces::run_resident_daemon(
+            bind_addr,
+            sock_path,
+            req_auth,
+            &requested_model,
+            preset.as_str(),
+            &posture_label,
+            &session_cfg,
+            &spent_nusd,
+            &*telemetry,
+            &mut adapter,
+        )
+    } else {
+        let tui_cfg = TuiConfig {
+            work_item_id: work_item_id.0,
+            provider_label: preset.as_str().to_owned(),
+            model_label: requested_model,
+            posture_label,
+            show_reasoning,
+        };
+        run_tui_with_worker(
+            &channel,
+            tui_cfg,
+            &session_cfg,
+            &spent_nusd,
+            &*telemetry,
+            &mut adapter,
+        )
     };
-    let res = run_tui_with_worker(
-        &channel,
-        tui_cfg,
-        &session_cfg,
-        &spent_nusd,
-        &*telemetry,
-        &mut adapter,
-    );
     let _ = telemetry.flush();
     res
 }
@@ -831,7 +919,6 @@ where
     });
     ui_result
 }
-
 fn dispatch_unimplemented_surface(mode: CliMode) -> ExitCode {
     let label = match mode {
         CliMode::Rpc => "rpc",
