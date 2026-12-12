@@ -1,7 +1,8 @@
 //! Architecture fitness checks (`cargo xtask arch`) for HexCore.
 //!
 //! Enforces:
-//! 1. Five inward-only hexagonal dependency edge rules via `cargo metadata --format-version 1`.
+//! 1. Inward-only hexagonal dependency edge rules + Runtime <-> UI disjointness
+//!    via `cargo metadata --format-version 1`.
 //! 2. Source-level `#![no_std]` + `alloc` + `#![forbid(unsafe_code)]` invariants.
 //! 3. Seeded negative ambient-effect fixture proving `crates/hexcore-kernel/clippy.toml`
 //!    fails compilation when disallowed ambient I/O symbols are referenced.
@@ -24,6 +25,7 @@ use hexcore_kernel::json::Json;
 enum Ring {
     Kernel,
     Ports,
+    Ui,
     Adapter,
     Runtime,
     Cli,
@@ -70,7 +72,7 @@ pub fn run_arch(root: &Path) -> Result<String, String> {
     verify_single_brain_invariants(root)?;
     verify_negative_ambient_fixture(root)?;
     Ok(format!(
-        "5/5 edge rules verified across {members_count} workspace crates; inner dev-deps, unsafe allowlist, single-brain boundaries, and negative ambient-effect fixture verified"
+        "6/6 edge & UI-disjointness rules verified across {members_count} workspace crates; inner dev-deps, unsafe allowlist, single-brain boundaries, and negative ambient-effect fixture verified"
     ))
 }
 
@@ -239,6 +241,7 @@ fn classify_ring(root: &Path, name: &str, manifest: &Path) -> Result<Ring, Strin
     match name {
         "hexcore-kernel" => Ok(Ring::Kernel),
         "hexcore-ports" => Ok(Ring::Ports),
+        "hexcore-ui" => Ok(Ring::Ui),
         "hexcore-runtime" => Ok(Ring::Runtime),
         "hexcore-cli" => Ok(Ring::Cli),
         "xtask" => Ok(Ring::Xtask),
@@ -247,6 +250,10 @@ fn classify_ring(root: &Path, name: &str, manifest: &Path) -> Result<Ring, Strin
             rel.display()
         )),
     }
+}
+
+fn is_surface_adapter(name: &str) -> bool {
+    name.starts_with("hexcore-surface-")
 }
 
 fn validate_edge_rules(graph: &BTreeMap<String, MemberNode>) -> Result<(), String> {
@@ -306,10 +313,38 @@ fn validate_edge_rules(graph: &BTreeMap<String, MemberNode>) -> Result<(), Strin
                     ));
                 }
             }
+            Ring::Ui => {
+                // Rule 6: Disjoint Sans-I/O UI core (`hexcore-ui`) depends strictly on
+                // hexcore-kernel and hexcore-ports, with zero external dependencies and zero
+                // edge to hexcore-runtime or adapters/*.
+                let invalid_ws: Vec<&String> = node
+                    .workspace_deps
+                    .iter()
+                    .filter(|d| !matches!(d.as_str(), "hexcore-kernel" | "hexcore-ports"))
+                    .collect();
+                let invalid_dev: Vec<&String> = node
+                    .dev_deps
+                    .iter()
+                    .filter(|d| !matches!(d.as_str(), "hexcore-kernel" | "hexcore-ports"))
+                    .collect();
+                if !invalid_ws.is_empty()
+                    || !node.external_normal_deps.is_empty()
+                    || !invalid_dev.is_empty()
+                {
+                    return Err(format!(
+                        "rule 6 violation: disjoint UI core '{}' must depend only on hexcore-kernel/hexcore-ports with zero external deps (workspace={:?}, external={:?}, dev={:?})",
+                        node.name, node.workspace_deps, node.external_normal_deps, node.dev_deps
+                    ));
+                }
+            }
             Ring::Adapter => {
-                // Rule 3: adapters/* depend only inward on hexcore-ports and optionally hexcore-kernel.
+                // Rule 3: adapters/* depend only inward on hexcore-ports and optionally hexcore-kernel
+                // (surface-* adapters may also depend inward on disjoint hexcore-ui), never laterally or on runtime.
+                let allow_ui = is_surface_adapter(&node.name);
                 for dep in &node.workspace_deps {
-                    if !matches!(dep.as_str(), "hexcore-ports" | "hexcore-kernel") {
+                    let ok = matches!(dep.as_str(), "hexcore-ports" | "hexcore-kernel")
+                        || (allow_ui && dep == "hexcore-ui");
+                    if !ok {
                         return Err(format!(
                             "rule 3 violation: adapter '{}' has forbidden workspace edge to '{}'",
                             node.name, dep
@@ -318,20 +353,26 @@ fn validate_edge_rules(graph: &BTreeMap<String, MemberNode>) -> Result<(), Strin
                 }
             }
             Ring::Runtime => {
-                // Rule 4: hexcore-runtime may depend inward on kernel, ports, and adapters, never cli.
+                // Rule 4 & 6: hexcore-runtime may depend inward on kernel, ports, and non-UI adapters,
+                // never cli, hexcore-ui, or surface-* adapters (preserves Runtime <-> UI disjointness).
                 for dep in &node.workspace_deps {
+                    if is_surface_adapter(dep) {
+                        return Err(format!(
+                            "rule 6 violation: hexcore-runtime must remain disjoint from UI surface adapter '{dep}'"
+                        ));
+                    }
                     if let Some(target) = graph.get(dep)
                         && !matches!(target.ring, Ring::Kernel | Ring::Ports | Ring::Adapter)
                     {
                         return Err(format!(
-                            "rule 4 violation: hexcore-runtime has non-inward edge to '{}'",
+                            "rule 4 violation: hexcore-runtime has non-inward or UI-coupled edge to '{}'",
                             dep
                         ));
                     }
                 }
             }
             Ring::Cli => {
-                // Rule 4: hexcore-cli orchestrates through hexcore-runtime, ports, and adapters,
+                // Rule 4: hexcore-cli orchestrates through hexcore-runtime, ports, ui, and adapters,
                 // never depending directly on hexcore-kernel (prevents split-brain step/projection loops).
                 for dep in &node.workspace_deps {
                     if let Some(target) = graph.get(dep)
@@ -388,6 +429,17 @@ fn verify_crate_invariants(root: &Path) -> Result<(), String> {
         );
     }
 
+    let ui_lib_path = root.join("crates/hexcore-ui/src/lib.rs");
+    if ui_lib_path.is_file() {
+        let ui_lib = fs::read_to_string(&ui_lib_path)
+            .map_err(|e| format!("failed to read crates/hexcore-ui/src/lib.rs: {e}"))?;
+        if !ui_lib.contains("#![forbid(unsafe_code)]") {
+            return Err(
+                "crates/hexcore-ui/src/lib.rs must declare `#![forbid(unsafe_code)]`".into(),
+            );
+        }
+    }
+
     let clippy_toml = fs::read_to_string(root.join("crates/hexcore-kernel/clippy.toml"))
         .map_err(|e| format!("failed to read crates/hexcore-kernel/clippy.toml: {e}"))?;
     if !(clippy_toml.contains("disallowed-types") && clippy_toml.contains("disallowed-methods")) {
@@ -402,7 +454,7 @@ fn verify_crate_invariants(root: &Path) -> Result<(), String> {
 fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let rd = fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
     for entry in rd {
-        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let entry = map_io(entry, dir)?;
         let path = entry.path();
         if path.is_dir() {
             collect_rs_files_recursive(&path, out)?;
@@ -411,6 +463,10 @@ fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
         }
     }
     Ok(())
+}
+
+fn map_io<T>(res: std::io::Result<T>, dir: &Path) -> Result<T, String> {
+    res.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))
 }
 
 fn verify_unsafe_allowlist(root: &Path) -> Result<(), String> {
@@ -566,6 +622,12 @@ mod tests {
         BTreeMap::from([
             node("hexcore-kernel", Ring::Kernel, &[]),
             node("hexcore-ports", Ring::Ports, &["hexcore-kernel"]),
+            node("hexcore-ui", Ring::Ui, &["hexcore-kernel", "hexcore-ports"]),
+            node(
+                "hexcore-surface-web",
+                Ring::Adapter,
+                &["hexcore-ports", "hexcore-ui"],
+            ),
             node(
                 "llm-fake",
                 Ring::Adapter,
@@ -576,14 +638,42 @@ mod tests {
                 Ring::Runtime,
                 &["hexcore-kernel", "hexcore-ports", "llm-fake"],
             ),
-            node("hexcore-cli", Ring::Cli, &["hexcore-runtime"]),
+            node(
+                "hexcore-cli",
+                Ring::Cli,
+                &["hexcore-runtime", "hexcore-ui", "hexcore-surface-web"],
+            ),
             node("xtask", Ring::Xtask, &[]),
         ])
     }
 
     #[test]
-    fn accepts_valid_inward_graph() {
+    fn accepts_valid_inward_and_disjoint_ui_graph() {
         assert!(validate_edge_rules(&valid_graph()).is_ok());
+    }
+
+    #[test]
+    fn rejects_ui_depending_on_runtime_or_runtime_depending_on_ui() {
+        let mut g1 = valid_graph();
+        g1.get_mut("hexcore-ui")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-runtime".into());
+        assert!(validate_edge_rules(&g1).unwrap_err().contains("rule 6"));
+
+        let mut g2 = valid_graph();
+        g2.get_mut("hexcore-runtime")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-ui".into());
+        assert!(validate_edge_rules(&g2).unwrap_err().contains("rule 4"));
+
+        let mut g3 = valid_graph();
+        g3.get_mut("hexcore-runtime")
+            .unwrap()
+            .workspace_deps
+            .insert("hexcore-surface-web".into());
+        assert!(validate_edge_rules(&g3).unwrap_err().contains("rule 6"));
     }
 
     #[test]

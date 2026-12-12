@@ -1,15 +1,16 @@
 [package]
 name = "hexcore-surface-tui"
-version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Native Ratatui driving surface adapter over HexCore SubmissionPort and EventStreamPort"
+version.workspace = true
+description = "Native Ratatui 3-column terminal surface adapter rendering HexCore UI Reference v0.2 over hexcore-ui."
 
 [lints]
 workspace = true
 
 [dependencies]
-crossterm.workspace = true
 hexcore-ports.workspace = true
+hexcore-ui.workspace = true
 ratatui.workspace = true
+crossterm.workspace = true

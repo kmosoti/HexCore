@@ -1,0 +1,14 @@
+[package]
+name = "hexcore-surface-http"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+description = "Zero-third-party Unix Domain Socket (0600) and TCP HTTP/1.1 + SSE daemon surface adapter with pure-Rust HMAC-SHA256 pairing."
+
+[lints]
+workspace = true
+
+[dependencies]
+hexcore-kernel.workspace = true
+hexcore-ports.workspace = true

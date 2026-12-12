@@ -133,19 +133,56 @@ impl Default for TuiOptions {
     }
 }
 
+/// Options for resident `hexcore daemon` (`UnixListener` `0600` + HTTP/1.1 SSE + Embedded PWA).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DaemonOptions {
+    pub bind_addr: String,
+    pub socket_path: Option<String>,
+    pub require_loopback_auth: bool,
+    pub tui: TuiOptions,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            bind_addr: String::from("127.0.0.1:7420"),
+            socket_path: None,
+            require_loopback_auth: false,
+            tui: TuiOptions::default(),
+        }
+    }
+}
+
 /// Driving surface, auth/config/models/context command, or internal sandbox re-exec mode.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMode {
     Tui(Box<TuiOptions>),
+    AttachTui {
+        socket: Option<String>,
+    },
+    Daemon(Box<DaemonOptions>),
+    Pair {
+        socket: Option<String>,
+        url_hint: Option<String>,
+    },
+    Desktop {
+        install_xdg: bool,
+        url: String,
+    },
     Run(Box<RunOptions>),
-    Ci { work_item: String, llm_fake: bool },
+    Ci {
+        work_item: String,
+        llm_fake: bool,
+    },
     Auth(AuthCommand),
     Config(ConfigCommand),
     Context(ContextCommand),
     Models(ModelsOptions),
     Rpc,
     Mcp,
-    InternalSandboxReexec { pipe_fd: i32 },
+    InternalSandboxReexec {
+        pipe_fd: i32,
+    },
 }
 
 /// Default allowlisted non-secret environment variable keys propagated to sandboxed children.
@@ -168,6 +205,10 @@ where
         "-h" | "--help" | "help" => Ok(CliAction::Help),
         "-V" | "--version" => Ok(CliAction::Version),
         "tui" => parse_tui(iter),
+        "attach" => parse_attach(iter),
+        "daemon" | "serve" => parse_daemon(iter),
+        "pair" => parse_pair(iter),
+        "desktop" => parse_desktop(iter),
         "rpc" => {
             if let Some(extra) = iter.next() {
                 return Err(format!("unexpected argument for `rpc`: {extra}"));
@@ -456,11 +497,104 @@ where
     }
 }
 
+fn parse_attach<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut socket = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--socket" => {
+                socket = Some(iter.next().ok_or("--socket requires a path")?);
+            }
+            other => return Err(format!("unknown flag for `attach`: `{other}`")),
+        }
+    }
+    Ok(CliAction::Execute(CliMode::AttachTui { socket }))
+}
+
+fn parse_pair<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut socket = None;
+    let mut url_hint = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--socket" => {
+                socket = Some(iter.next().ok_or("--socket requires a path")?);
+            }
+            "--url" => {
+                url_hint = Some(iter.next().ok_or("--url requires an http(s) URL")?);
+            }
+            other => return Err(format!("unknown flag for `pair`: `{other}`")),
+        }
+    }
+    Ok(CliAction::Execute(CliMode::Pair { socket, url_hint }))
+}
+
+fn parse_desktop<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut install_xdg = false;
+    let mut url = String::from("http://127.0.0.1:7420");
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--install" => install_xdg = true,
+            "--url" => {
+                url = iter.next().ok_or("--url requires an http(s) URL")?;
+            }
+            other => return Err(format!("unknown flag for `desktop`: `{other}`")),
+        }
+    }
+    Ok(CliAction::Execute(CliMode::Desktop { install_xdg, url }))
+}
+
+fn parse_daemon<I>(mut iter: I) -> Result<CliAction, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut bind_addr = String::from("127.0.0.1:7420");
+    let mut socket_path = None;
+    let mut require_loopback_auth = false;
+    let mut passthrough = Vec::new();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--bind" => {
+                bind_addr = iter.next().ok_or("--bind requires `<ip>:<port>`")?;
+            }
+            "--socket" => {
+                socket_path = Some(iter.next().ok_or("--socket requires a path")?);
+            }
+            "--require-loopback-auth" => require_loopback_auth = true,
+            _ => passthrough.push(arg),
+        }
+    }
+    let CliAction::Execute(CliMode::Tui(tui)) = parse_tui(passthrough.into_iter())? else {
+        return Err(String::from("internal error parsing `daemon` options"));
+    };
+    Ok(CliAction::Execute(CliMode::Daemon(Box::new(
+        DaemonOptions {
+            bind_addr,
+            socket_path,
+            require_loopback_auth,
+            tui: *tui,
+        },
+    ))))
+}
+
 fn parse_tui<I>(iter: I) -> Result<CliAction, String>
 where
     I: Iterator<Item = String>,
 {
-    let CliAction::Execute(CliMode::Run(run)) = parse_run(iter, Some(String::new()))? else {
+    let vec_args: Vec<String> = iter.collect();
+    if vec_args.first().map(String::as_str) == Some("--attach") {
+        return parse_attach(vec_args.into_iter().skip(1));
+    }
+    let CliAction::Execute(CliMode::Run(run)) =
+        parse_run(vec_args.into_iter(), Some(String::new()))?
+    else {
         return Err(String::from("internal error parsing `tui` options"));
     };
     if !run.prompt.is_empty() {
@@ -775,6 +909,10 @@ pub const fn usage_text() -> &'static str {
         "              [--repo <alias>=<dir>]... [--max-turns <n>] [--allow-write]\n",
         "              [--context-dir <dir> | --no-hierarchy] [--budget-usd <usd>]\n",
         "              [--show-reasoning | --no-reasoning]\n",
+        "  hexcore daemon [--bind <ip:port>] [--socket <path>] [--llm-fake | --provider ...]\n",
+        "  hexcore attach [--socket <path>]                    # attach 3-col TUI to resident daemon\n",
+        "  hexcore pair [--socket <path>] [--url <lan-url>]    # mint one-time mobile PWA pairing code\n",
+        "  hexcore desktop [--install] [--url <url>]           # Linux XDG desktop launcher & window\n",
         "  hexcore <rpc | mcp>"
     )
 }

@@ -48,7 +48,7 @@ Synthesize: (a) Implemented Mechanisms Verified, (b) Spec-vs-Code Gaps / Failure
 const GROUNDED_TRANSDUCER_SYSTEM_PROMPT: &str = "\
 You are a principal systems auditor running inside HexCore in grounded zero-tool synthesis mode. \
 No tools are available; all verified source excerpts and symbolic blackboard facts are already provided in the prompt. \
-Never emit `read_batch`, `read_slice`, `inspect_work_item`, or `<tool_call>` markup. \
+Never emit tool invocations (`read_batch`, `read_slice`, `inspect_work_item`) or XML tool-invocation markup. \
 Cite ONLY verified `<alias>:<relative_path>` files and real symbols present in the grounded evidence. \
 If a requested symbol or behavior is absent from the provided evidence, explicitly state that it was not observed rather than guessing. \
 Synthesize concisely: (a) Implemented Mechanisms Verified, (b) Spec-vs-Code Gaps / Failure Modes, (c) Quantitative Bounds / Invariants, and (d) Falsifiable Next Checks.";
@@ -551,9 +551,16 @@ pub fn run_soak(cfg: SoakRunConfig) -> Result<(SoakSummary, bool), String> {
     } else {
         hexcore_runtime::catalog::resolve_model_dialect(&provider_label, &model_id)
     };
+    let transducer_batch = cfg
+        .neurosymbolic_arm
+        .contains(NeurosymbolicArm::GROUNDED_TRANSDUCER);
     let max_output_tokens = cfg
         .max_output_tokens
-        .or_else(|| inherit_saved.then_some(saved.max_tokens).flatten())
+        .or_else(|| {
+            (!transducer_batch && inherit_saved)
+                .then_some(saved.max_tokens)
+                .flatten()
+        })
         .unwrap_or(0);
     let pricing = hexcore_runtime::catalog::default_pricing_for_model(&model_id);
     let workers = cfg.concurrency.max(1).min(count.max(1));

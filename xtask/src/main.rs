@@ -88,9 +88,10 @@ fn main() -> ExitCode {
         Some("prove") => run_prove_cmd(&mut args),
         Some("profile") => run_profile_cmd(&mut args),
         Some("eval") => run_eval_cmd(&mut args),
+        Some("build-web") => run_build_web(),
         other => {
             eprintln!(
-                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, prove, profile, bench, eval, preflight-tag, package"
+                "xtask: unknown command {other:?}. Available commands: arch, ci, verify, build-web, prove, profile, bench, eval, preflight-tag, package"
             );
             return ExitCode::FAILURE;
         }
@@ -254,6 +255,32 @@ fn run_ci() -> Result<(), String> {
     report_results("HexCore Fast-Lane CI Receipt", &results)
 }
 
+fn run_build_web() -> Result<(), String> {
+    let root = repo_root()?;
+    let locked = env::var_os("CI").is_some();
+    let mut args = vec![
+        "check",
+        "-p",
+        "hexcore-kernel",
+        "-p",
+        "hexcore-ui",
+        "-p",
+        "hexcore-surface-web",
+        "--target",
+        "wasm32-unknown-unknown",
+    ];
+    if locked {
+        args.push("--locked");
+    }
+    run_cargo(&root, &args)?;
+    let results = vec![CheckResult {
+        name: "build_web",
+        status: Status::Passed,
+        scope: "verified wasm32-unknown-unknown target portability for hexcore-ui and hexcore-surface-web".into(),
+    }];
+    report_results("HexCore Web/PWA Build Receipt", &results)
+}
+
 fn run_verify() -> Result<(), String> {
     let root = repo_root()?;
     let locked = env::var_os("CI").is_some();
@@ -263,6 +290,10 @@ fn run_verify() -> Result<(), String> {
         "check",
         "-p",
         "hexcore-kernel",
+        "-p",
+        "hexcore-ui",
+        "-p",
+        "hexcore-surface-web",
         "--target",
         "wasm32-unknown-unknown",
     ];
@@ -273,7 +304,7 @@ fn run_verify() -> Result<(), String> {
     results.push(CheckResult {
         name: "wasm32_no_std",
         status: Status::Passed,
-        scope: "hexcore-kernel compiled for wasm32-unknown-unknown (#![no_std] + alloc)".into(),
+        scope: "hexcore-kernel, hexcore-ui, and hexcore-surface-web compiled for wasm32-unknown-unknown".into(),
     });
 
     let test_scope = run_tests(&root, &["--workspace"], locked)?;

@@ -239,7 +239,7 @@ impl PersistentSession {
                     aliases.join(", ")
                 ));
             }
-            if dialect.tool_call_prior == ToolCallPrior::SerialPrior {
+            if !tools.is_empty() && dialect.tool_call_prior == ToolCallPrior::SerialPrior {
                 sys_prompt.push_str(
                     " Use `read_batch` to read multiple discovered files per turn rather than issuing single-file serial turns.",
                 );

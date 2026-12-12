@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/hexcore-kernel",
     "crates/hexcore-ports",
+    "crates/hexcore-ui",
     "adapters/verification",
     "crates/hexcore-runtime",
     "crates/hexcore-cli",
@@ -12,7 +13,9 @@ members = [
     "adapters/arena",
     "adapters/memory",
     "adapters/sandbox",
+    "adapters/surface-http",
     "adapters/surface-tui",
+    "adapters/surface-web",
     "adapters/topology",
     "adapters/workspace",
     "xtask",
@@ -31,6 +34,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [workspace.dependencies]
 hexcore-kernel = { path = "crates/hexcore-kernel" }
 hexcore-ports = { path = "crates/hexcore-ports" }
+hexcore-ui = { path = "crates/hexcore-ui" }
 hexcore-runtime = { path = "crates/hexcore-runtime" }
 llm-fake = { path = "adapters/llm-fake" }
 llm-openai-compat = { path = "adapters/llm-openai-compat" }
@@ -38,7 +42,9 @@ telemetry-fabrico11y = { path = "adapters/telemetry-fabrico11y" }
 hexcore-arena = { path = "adapters/arena" }
 hexcore-memory = { path = "adapters/memory" }
 hexcore-sandbox = { path = "adapters/sandbox" }
+hexcore-surface-http = { path = "adapters/surface-http" }
 hexcore-surface-tui = { path = "adapters/surface-tui" }
+hexcore-surface-web = { path = "adapters/surface-web" }
 hexcore-topology = { path = "adapters/topology" }
 hexcore-verification = { path = "adapters/verification" }
 hexcore-workspace = { path = "adapters/workspace" }
