@@ -414,6 +414,7 @@ pub struct ParkedTurnCheckpoint {
     pub pending_tool: Option<ParkedToolSpec>,
     pub queued_sibling_tools: Vec<ParkedToolSpec>,
     pub checkpoint_epoch: u64,
+    pub expires_at_ms: Option<u64>,
 }
 
 #[cfg(test)]

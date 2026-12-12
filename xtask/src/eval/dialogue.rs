@@ -15,6 +15,7 @@ use std::fs;
 use std::time::Instant;
 
 use hexcore_kernel::epistemic::EpistemicStatus;
+use hexcore_kernel::json::Json;
 use hexcore_memory::WakeSleepWorldModel;
 use hexcore_ports::model::{
     CanonicalJsonSchema, SamplingPolicy, StratifiedPrompt, StructuredDecisionPort,
@@ -136,16 +137,16 @@ fn call_turn(
             .decide(&prompt, schema, SamplingPolicy::deterministic())
             .map_err(|e| format!("dialogue decide failed: {e:?}"))?;
         let tokens = resp.usage.billed_input + resp.usage.billed_output;
-        let parsed: serde_json::Value = serde_json::from_str(&resp.output.raw_json)
-            .map_err(|e| format!("invalid turn json: {e}"))?;
+        let parsed =
+            Json::parse(&resp.output.raw_json).map_err(|e| format!("invalid turn json: {e}"))?;
         let plain = parsed
-            .get("plain_english")
-            .and_then(|v| v.as_str())
+            .field("plain_english")
+            .and_then(Json::as_str)
             .unwrap_or("")
             .to_owned();
         let mech = parsed
-            .get("core_mechanism")
-            .and_then(|v| v.as_str())
+            .field("core_mechanism")
+            .and_then(Json::as_str)
             .unwrap_or("")
             .to_owned();
         Ok((plain, mech, tokens))
@@ -385,16 +386,34 @@ pub fn run_dialogue_cmd(args: &mut impl Iterator<Item = String>) -> Result<(), S
         plain5,
         mech5
     );
+    // Compute FAMA (Forgetting-Aware Memory Accuracy) in Q0.16:
+    // rewards retaining grounded triples across restart while actively ejecting decayed Conjectured myths.
+    let myth_check = reloaded.recall_grounded("faster-than-light telepathy", 4);
+    let myth_ejected = !myth_check
+        .iter()
+        .any(|h| h.summary.to_ascii_lowercase().contains("telepathy"));
+    let retention_q16 =
+        ((concept_hits as u64) * 65_535 / (concept_total.max(1) as u64)).min(65_535) as u16;
+    let ejection_q16: u16 = if myth_ejected { 65_535 } else { 0 };
+    let fama_q16 = if retention_q16 == 0 || ejection_q16 == 0 {
+        0
+    } else {
+        ((2 * u64::from(retention_q16) * u64::from(ejection_q16))
+            / (u64::from(retention_q16) + u64::from(ejection_q16))) as u16
+    };
+
     println!(
-        "\n--- Dialogue Summary: concepts={}/{}, total_tokens={}, total_wall={:.2}s ---",
+        "\n--- Dialogue Summary: concepts={}/{}, fama_q16={}, myth_ejected={}, total_tokens={}, total_wall={:.2}s ---",
         concept_hits,
         concept_total,
+        fama_q16,
+        myth_ejected,
         total_tokens,
         start_all.elapsed().as_secs_f64()
     );
 
     let _ = fs::remove_dir_all(&wal_dir);
-    if recalled.is_empty() || synth_hits < 3 {
+    if recalled.is_empty() || synth_hits < 3 || !myth_ejected {
         return Err(format!(
             "cross-restart synthesis gate failed: recalled={}, synth_hits={}/{}",
             recalled.len(),

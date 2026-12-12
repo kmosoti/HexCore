@@ -752,11 +752,29 @@ fn run_s4_confirm_park_and_epoch_fence() -> Result<String, String> {
             approved: true,
             note: None,
             epoch: 0,
+            approved_digest: Some([7u8; 32]),
+            now_ms: 100,
         },
     )
     .is_ok()
     {
         return Err(String::from("stale epoch 0 resume must be rejected"));
+    }
+
+    if step(
+        &mut state,
+        CoreInput::ResumeParked {
+            turn_id: TurnId(1),
+            approved: true,
+            note: None,
+            epoch: 1,
+            approved_digest: Some([0u8; 32]),
+            now_ms: 100,
+        },
+    )
+    .is_ok()
+    {
+        return Err(String::from("mismatched Confirm digest must be rejected"));
     }
 
     step(
@@ -766,6 +784,8 @@ fn run_s4_confirm_park_and_epoch_fence() -> Result<String, String> {
             approved: true,
             note: Some(String::from("operator approved")),
             epoch: 1,
+            approved_digest: Some([7u8; 32]),
+            now_ms: 100,
         },
     )
     .map_err(|e| format!("S4 epoch 1 resume failed: {e:?}"))?;
